@@ -1,0 +1,881 @@
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use std::net::TcpStream;
+const ID: &str = "cb697c6a-c3ee-4763-b186-19b0d45be993";
+
+fn local_endpoint(port: u16) -> Endpoint {
+    Endpoint::parse(&format!("ss://aes-128-gcm:loopback-only@127.0.0.1:{port}")).unwrap()
+}
+
+#[test]
+fn tls_record_retry_on_loopback() {
+    let exe = verify().unwrap();
+    for reality in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let target = if reality {
+            format!("vless://{ID}@127.0.0.1:{port}?security=reality&sni=www.example.org&fp=chrome&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0&sid=0123&flow=xtls-rprx-vision")
+        } else {
+            format!("trojan://synthetic@127.0.0.1:{port}?sni=www.example.org")
+        };
+        let s = Settings::default();
+        let ctl = Control::new(0).unwrap();
+        let plan = Plan::new(&Endpoint::parse(&target).unwrap(), None, &s);
+        let cancel = AtomicBool::new(false);
+        let _core = ctl.start(&exe, &plan, &s, false, &cancel).unwrap();
+        for link in &plan.0 {
+            let count = thread::scope(|scope| {
+                let result = scope.spawn(|| ctl.probe_link(link, &s.probe, &cancel));
+                let limit = Instant::now() + D::from_secs(3);
+                let mut stream = loop {
+                    if let Ok((c, _)) = listener.accept() {
+                        break c;
+                    }
+                    assert!(Instant::now() < limit);
+                    thread::sleep(D::from_millis(5));
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(D::from_secs(2))).unwrap();
+                let mut records = 0;
+                let mut data = vec![];
+                loop {
+                    let mut header = [0; 5];
+                    stream.read_exact(&mut header).unwrap();
+                    assert_eq!(header[0], 22);
+                    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                    let start = data.len();
+                    data.resize(start + len, 0);
+                    stream.read_exact(&mut data[start..]).unwrap();
+                    records += 1;
+                    if data.len() >= 4
+                        && data.len()
+                            >= 4 + u32::from_be_bytes([0, data[1], data[2], data[3]]) as usize
+                    {
+                        break;
+                    }
+                    assert!(records < 32);
+                }
+                drop(stream);
+                assert!(result.join().unwrap().is_err());
+                records
+            });
+            assert_eq!(
+                count > 1,
+                !reality && link.retry.is_some(),
+                "REALITY={reality}, records={count}"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_settings_and_strict_transport() {
+    let settings: Settings =
+        serde_json::from_value(json!({"port":35890,"mode":"Local","dns":"1.1.1.1"})).unwrap();
+    assert!(settings.strict && settings.secure_dns && settings.tls_retry);
+    assert!(!settings.network_lock && settings.reserve.is_none());
+    assert_eq!(settings.port, 35890);
+    assert_eq!(settings.routes.default, crate::routing::Path::Vpn);
+    for (i, key) in sample_keys().iter().enumerate() {
+        let e = Endpoint::parse(key).unwrap();
+        assert_eq!(
+            e.check_security(true).is_err(),
+            matches!(i, 2 | 3 | 8 | 9),
+            "{i}"
+        );
+        assert!(e.check_security(false).is_ok());
+    }
+    let mut state = crate::store::State::default();
+    let p = Profile::new("hy2://local@localhost:12345", "A").unwrap();
+    state.settings.reserve = Some(p.identity());
+    state.profiles.push(p);
+    state.profiles[0].name = "B".to_owned();
+    assert_eq!(state.reserve_index(), Some(0));
+    state.profiles[0].key = "hy2://new@localhost:12345".to_owned();
+    assert_eq!(state.reserve_index(), None);
+}
+
+#[test]
+fn grpc_retry_preserves_open_streams_only_for_the_same_profile() {
+    let control = Control::new(0).unwrap();
+    let key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=test");
+    let endpoint = Endpoint::parse(&key).unwrap();
+    let settings = Settings::default();
+    for (backup, interrupt) in [(None, false), (Some(local_endpoint(9011)), true)] {
+        let plan = Plan::new(&endpoint, backup.as_ref(), &settings);
+        let cfg = control.config(&plan, &settings, true);
+        let selector = cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ob| ob["tag"] == "vip")
+            .unwrap();
+        assert_eq!(selector["interrupt_exist_connections"], interrupt);
+        assert_eq!(
+            selector["outbounds"].as_array().unwrap().len(),
+            plan.0.len()
+        );
+        assert!(!selector["outbounds"].to_string().contains("direct"));
+        let dns_path = &cfg["dns"]["servers"][1];
+        assert_eq!(dns_path["type"], "https");
+        if interrupt {
+            assert_eq!(dns_path["detour"], "vip");
+        } else {
+            assert_eq!(dns_path["detour"], "vip-interactive");
+            let outputs = cfg["outbounds"].as_array().unwrap();
+            let find = |tag: &str| outputs.iter().find(|ob| ob["tag"] == tag).unwrap();
+            assert_eq!(
+                find("vip-interactive")["outbounds"],
+                json!(["vip", "interactive-link-0", "interactive-link-1"])
+            );
+            for link in &plan.0 {
+                let mut expected = find(&link.tag).clone();
+                let dns = format!("interactive-{}", link.tag);
+                expected["tag"] = json!(dns);
+                assert!(find(&dns) == &expected);
+            }
+        }
+        let mut check = Process::spawn(&verify().unwrap(), "check", &cfg).unwrap();
+        assert!(check.child.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn encrypted_dns_and_dedicated_health_path() {
+    use crate::routing::Path;
+    let mut s = Settings::default();
+    s.routes.default = Path::Direct;
+    s.routes
+        .insert(
+            "www.gstatic.com\nbrowser.exe\n10.0.0.0/8\nC:\\Games\\App.exe",
+            Path::Vpn,
+        )
+        .unwrap();
+    let control = Control::new(0).unwrap();
+    let keys = sample_keys();
+    let main = Endpoint::parse(&keys[0]).unwrap();
+    let other = Endpoint::parse(&keys[11]).unwrap();
+    let plan = Plan::new(&main, Some(&other), &s);
+    let cfg = control.config(&plan, &s, true);
+    assert_eq!(cfg["dns"]["final"], "via-vip");
+    assert_eq!(cfg["dns"]["servers"][0]["type"], "https");
+    assert_eq!(
+        cfg["dns"]["servers"][0]["tls"]["server_name"],
+        "dns.quad9.net"
+    );
+    assert_eq!(cfg["dns"]["servers"][1]["detour"], "vip");
+    assert_eq!(
+        cfg["outbounds"][0]["domain_resolver"]["server"],
+        "bootstrap"
+    );
+    assert_eq!(cfg["outbounds"][0]["tls"]["utls"]["fingerprint"], "chrome");
+    assert_eq!(cfg["outbounds"][1]["tls"]["utls"]["fingerprint"], "firefox");
+    assert_eq!(
+        cfg["outbounds"][0]["tls"]["reality"],
+        cfg["outbounds"][1]["tls"]["reality"]
+    );
+    assert_eq!(cfg["route"]["rules"][0]["inbound"], "health");
+    assert_eq!(cfg["route"]["final"], "direct");
+    assert_eq!(cfg["inbounds"][2]["strict_route"], true);
+    assert_eq!(cfg["inbounds"][2]["stack"], "gvisor");
+    assert_eq!(cfg["inbounds"][2]["address"], json!(["172.30.250.1/30"]));
+    assert_eq!(cfg["dns"]["strategy"], "ipv4_only");
+    assert_eq!(cfg["dns"]["servers"][2]["type"], "hosts");
+    assert_eq!(cfg["dns"]["rules"][0]["domain"], json!(["localhost"]));
+    assert_eq!(plan.0.len(), 3);
+    let mut check = Process::spawn(&verify().unwrap(), "check", &cfg).unwrap();
+    assert!(check.child.wait().unwrap().success());
+    s.secure_dns = false;
+    s.tls_retry = false;
+    let cfg = control.config(&Plan::new(&main, None, &s), &s, true);
+    assert_eq!(cfg["dns"]["servers"][0]["type"], "local");
+    assert_eq!(cfg["dns"]["servers"][1]["type"], "tcp");
+    assert!(!cfg.to_string().contains("record_fragment"));
+}
+
+fn relay_process(exe: &std::path::Path, rules: Value) -> (Process, Endpoint) {
+    let p = port_available(0).unwrap();
+    let cfg = json!({"log":{"disabled":true},
+        "inbounds":[{"type":"shadowsocks","listen":"127.0.0.1","listen_port":p,
+            "method":"aes-128-gcm","password":"loopback-only"}],
+        "route":{"rules":rules},"outbounds":[{"type":"direct","tag":"deliver"}]});
+    let mut relay = Process::spawn(exe, "run", &cfg).unwrap();
+    for _ in 0..80 {
+        if TcpStream::connect(("127.0.0.1", p)).is_ok() {
+            break;
+        }
+        thread::sleep(D::from_millis(25));
+    }
+    assert!(relay.running());
+    (relay, local_endpoint(p))
+}
+
+#[test]
+fn switching_grpc_selector_keeps_existing_tcp_stream() {
+    let exe = verify().unwrap();
+    let ctl = Control::new(0).unwrap();
+    let key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=test");
+    let endpoint = Endpoint::parse(&key).unwrap();
+    let settings = Settings::default();
+    let plan = Plan::new(&endpoint, None, &settings);
+    let mut cfg = ctl.config(&plan, &settings, false);
+    // Проверяем поведение селектора реального ядра без внешнего трафика.
+    // Вместо двух удалённых выходов используются два локальных приёмника.
+    let listener = || {
+        let s = TcpListener::bind("127.0.0.1:0").unwrap();
+        s.set_nonblocking(true).unwrap();
+        s
+    };
+    let targets = [listener(), listener()];
+    let mut relays = vec![];
+    for (i, target) in targets.iter().enumerate() {
+        let port = target.local_addr().unwrap().port();
+        let (relay, local) = relay_process(
+            &exe,
+            json!([{
+                "action":"route","outbound":"deliver","override_address":"127.0.0.1","override_port":port
+            }]),
+        );
+        relays.push(relay);
+        cfg["outbounds"][i] = local.outbound;
+        cfg["outbounds"][i]["tag"] = json!(plan.0[i].tag);
+    }
+    let mut core = Process::spawn(&exe, "run", &cfg).unwrap();
+    for _ in 0..80 {
+        if ctl.stats().is_some() {
+            break;
+        }
+        thread::sleep(D::from_millis(25));
+    }
+    assert!(core.running() && ctl.stats().is_some());
+    let connect = |target: &TcpListener| {
+        let mut client = TcpStream::connect(("127.0.0.1", ctl.port)).unwrap();
+        client
+            .write_all(b"CONNECT test.example:443 HTTP/1.1\r\nHost: test.example:443\r\n\r\nA")
+            .unwrap();
+        let until = Instant::now() + D::from_secs(3);
+        let mut stream = loop {
+            if let Ok((s, _)) = target.accept() {
+                break s;
+            }
+            assert!(Instant::now() < until);
+            thread::sleep(D::from_millis(5));
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(D::from_secs(2))).unwrap();
+        let mut buf = [0];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, *b"A");
+        (client, stream)
+    };
+    let (mut original, mut server) = connect(&targets[0]);
+    ctl.select(&plan.0[1].tag).unwrap();
+    let _next = connect(&targets[1]);
+    original.write_all(b"B").unwrap();
+    let mut buf = [0];
+    server.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, *b"B");
+}
+
+#[test]
+fn game_udp_web_quic_and_direct_take_their_own_paths() {
+    use crate::routing::Path;
+    use std::net::UdpSocket;
+    let exe = verify().unwrap();
+    let ctl = Control::new(0).unwrap();
+    let mut s = Settings::default();
+    s.routes.default = Path::Direct;
+    s.routes.insert("127.0.0.0/8", Path::Vpn).unwrap();
+    s.routes.insert("127.0.0.1/32", Path::Direct).unwrap();
+    let key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=test");
+    let endpoint = Endpoint::parse(&key).unwrap();
+    let plan = Plan::new(&endpoint, None, &s);
+    let mut cfg = ctl.config(&plan, &s, true);
+    // Убираем TUN до запуска. Три входа и три приёмника только на loopback.
+    let targets: Vec<_> = (0..3)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<_> = targets
+        .iter()
+        .map(|s| s.local_addr().unwrap().port())
+        .collect();
+    let listeners: Vec<_> = (0..3)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut inputs = vec![];
+    let mut entries = vec![];
+    for (i, (addr, port)) in [
+        ("127.0.0.2", 50235),
+        ("127.0.0.2", 443),
+        ("127.0.0.1", ports[2]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let listen = listeners[i].local_addr().unwrap();
+        entries.push(listen);
+        inputs.push(json!({"type":"direct","tag":format!("udp-{i}"),"network":"udp",
+            "listen":"127.0.0.1","listen_port":listen.port(),"override_address":addr,"override_port":port}));
+    }
+    cfg["inbounds"] = json!(inputs);
+    cfg["route"]["auto_detect_interface"] = json!(false);
+    cfg["route"]["rules"] = json!(s.routes.compile(false, Some("vip-interactive")));
+    let mut relays = vec![];
+    for (i, tag) in ["interactive-link-0", "link-0"].iter().enumerate() {
+        let (relay, mut local) = relay_process(
+            &exe,
+            json!([{"network":"udp","action":"route",
+            "outbound":"deliver","override_address":"127.0.0.1","override_port":ports[i]}]),
+        );
+        relays.push(relay);
+        local.outbound["tag"] = json!(tag);
+        *cfg["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|ob| ob["tag"] == *tag)
+            .unwrap() = local.outbound;
+    }
+    drop(listeners);
+    let mut core = Process::spawn(&exe, "run", &cfg).unwrap();
+    for _ in 0..80 {
+        if ctl.stats().is_some() {
+            break;
+        }
+        thread::sleep(D::from_millis(25));
+    }
+    assert!(core.running() && ctl.stats().is_some());
+    ctl.set_dns_path(Some(&plan.0[0])).unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for (i, entry) in entries.iter().enumerate() {
+        sender.send_to(&[i as u8], entry).unwrap();
+    }
+    for (i, listener) in targets.iter().enumerate() {
+        listener.set_read_timeout(Some(D::from_secs(3))).unwrap();
+        let mut buf = [0; 16];
+        let (n, _) = listener
+            .recv_from(&mut buf)
+            .unwrap_or_else(|e| panic!("UDP {i}: {e}"));
+        assert_eq!(&buf[..n], &[i as u8]);
+    }
+}
+
+#[test]
+fn real_split_routing_and_selector() {
+    use crate::routing::Path;
+    let exe = verify().unwrap();
+    let direct = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vpn = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = direct.local_addr().unwrap().port();
+    let vip_port = vpn.local_addr().unwrap().port();
+    direct.set_nonblocking(true).unwrap();
+    vpn.set_nonblocking(true).unwrap();
+    let (_relay, main) = relay_process(
+        &exe,
+        json!([{"action":"route","outbound":"deliver",
+        "network":"tcp","override_address":"127.0.0.1","override_port":vip_port}]),
+    );
+    let mut s = Settings::default();
+    s.routes
+        .insert("test.example\n127.0.0.1", Path::Direct)
+        .unwrap();
+    s.routes
+        .insert("=via.test.example\n127.0.0.0/8", Path::Vpn)
+        .unwrap();
+    let ctl = Control::new(0).unwrap();
+    let plan = Plan::new(&main, None, &s);
+    let mut cfg = ctl.config(&plan, &s, false);
+    // Эти два фиктивных домена разрешаются внутри тестового ядра. Сокеты
+    // принимают разные запросы, поэтому проверяется маршрут самого пакета.
+    cfg["dns"]["servers"][1] = json!({"type":"hosts","tag":"via-vip","predefined":{
+        "test.example":"127.0.0.1","direct.test.example":"127.0.0.1"}});
+    let mut core = Process::spawn(&exe, "run", &cfg).unwrap();
+    for _ in 0..80 {
+        if ctl.stats().is_some() {
+            break;
+        }
+        thread::sleep(D::from_millis(25));
+    }
+    assert!(core.running() && ctl.stats().is_some());
+    for (host, via_vpn) in [
+        ("test.example", false),
+        ("direct.test.example", false),
+        ("via.test.example", true),
+        ("nottest.example", true),
+        ("127.0.0.1", false),
+        ("127.0.0.2", true),
+    ] {
+        let mut client = TcpStream::connect(("127.0.0.1", ctl.port)).unwrap();
+        client.set_read_timeout(Some(D::from_secs(3))).unwrap();
+        write!(
+            client,
+            "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\nVIP"
+        )
+        .unwrap();
+        let limit = Instant::now() + D::from_secs(3);
+        let (actual, mut accepted) = loop {
+            if let Ok((s, _)) = direct.accept() {
+                break (false, s);
+            }
+            if let Ok((s, _)) = vpn.accept() {
+                break (true, s);
+            }
+            assert!(Instant::now() < limit, "no data for {host}");
+            thread::sleep(D::from_millis(5));
+        };
+        assert_eq!(actual, via_vpn, "wrong route for {host}");
+        accepted.set_read_timeout(Some(D::from_secs(2))).unwrap();
+        let mut bytes = [0; 3];
+        accepted.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"VIP");
+    }
+}
+
+#[test]
+fn windows_process_route_on_loopback() {
+    use crate::routing::Path;
+    let exe = verify().unwrap();
+    let direct = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dst = direct.local_addr().unwrap().port();
+    direct.set_nonblocking(true).unwrap();
+    let current = std::env::current_exe().unwrap();
+    let main = local_endpoint(port_available(0).unwrap());
+    for application in [
+        current.file_name().unwrap().to_str().unwrap(),
+        current.to_str().unwrap(),
+    ] {
+        let mut s = Settings::default();
+        s.routes
+            .insert(&application.to_uppercase(), Path::Direct)
+            .unwrap();
+        let ctl = Control::new(0).unwrap();
+        let plan = Plan::new(&main, None, &s);
+        let mut cfg = ctl.config(&plan, &s, false);
+        // Используем доменное имя, чтобы сработало именно правило процесса,
+        // а не автоматический обход частных адресов (ip_is_private -> direct).
+        cfg["dns"]["servers"][1] = json!({"type":"hosts","tag":"via-vip","predefined":{
+            "process-check.example":"127.0.0.1"}});
+        let mut core = Process::spawn(&exe, "run", &cfg).unwrap();
+        for _ in 0..80 {
+            if ctl.stats().is_some() {
+                break;
+            }
+            thread::sleep(D::from_millis(25));
+        }
+        assert!(core.running() && ctl.stats().is_some());
+        let mut c = TcpStream::connect(("127.0.0.1", ctl.port)).unwrap();
+        write!(
+            c,
+            "CONNECT process-check.example:{dst} HTTP/1.1\r\nHost: process-check.example:{dst}\r\n\r\nOK"
+        )
+        .unwrap();
+        let limit = Instant::now() + D::from_secs(3);
+        let mut dest = loop {
+            if let Ok((stream, _)) = direct.accept() {
+                break stream;
+            }
+            assert!(
+                Instant::now() < limit,
+                "Windows process rule didn't match: {application}"
+            );
+            thread::sleep(D::from_millis(5));
+        };
+        dest.set_read_timeout(Some(D::from_secs(3))).unwrap();
+        let mut bytes = [0; 2];
+        dest.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"OK");
+    }
+}
+
+#[test]
+fn private_ip_bypasses_process_vpn_rule() {
+    use crate::routing::Path;
+    let exe = verify().unwrap();
+    let direct = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vpn = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dst = direct.local_addr().unwrap().port();
+    let vip_port = vpn.local_addr().unwrap().port();
+    direct.set_nonblocking(true).unwrap();
+    vpn.set_nonblocking(true).unwrap();
+    let (_relay, main) = relay_process(
+        &exe,
+        json!([{"action":"route","outbound":"deliver",
+        "network":"tcp","override_address":"127.0.0.1","override_port":vip_port}]),
+    );
+    let current = std::env::current_exe().unwrap();
+    let mut s = Settings::default();
+    s.routes.default = Path::Direct;
+    s.routes
+        .insert(current.file_name().unwrap().to_str().unwrap(), Path::Vpn)
+        .unwrap();
+    let ctl = Control::new(0).unwrap();
+    let plan = Plan::new(&main, None, &s);
+    let mut core = ctl
+        .start(&exe, &plan, &s, false, &AtomicBool::new(false))
+        .unwrap();
+    assert!(core.running() && ctl.stats().is_some());
+    let mut c = TcpStream::connect(("127.0.0.1", ctl.port)).unwrap();
+    write!(
+        c,
+        "CONNECT 127.0.0.1:{dst} HTTP/1.1\r\nHost: 127.0.0.1:{dst}\r\n\r\nLO"
+    )
+    .unwrap();
+    let limit = Instant::now() + D::from_secs(3);
+    let mut dest = loop {
+        if let Ok((stream, _)) = direct.accept() {
+            break stream;
+        }
+        assert!(vpn.accept().is_err(), "127.0.0.1 leaked into VPN rule");
+        assert!(Instant::now() < limit, "no local delivery");
+        thread::sleep(D::from_millis(5));
+    };
+    dest.set_read_timeout(Some(D::from_secs(3))).unwrap();
+    let mut bytes = [0; 2];
+    dest.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"LO");
+}
+
+#[test]
+#[ignore = "Два локальных узла и проверка HTTPS при отказе основного"]
+fn real_failover_with_direct_default() {
+    let exe = verify().unwrap();
+    let (mut first, primary) = relay_process(&exe, json!([]));
+    let (_second, backup) = relay_process(&exe, json!([]));
+    let mut s = Settings::default();
+    s.routes.default = crate::routing::Path::Direct;
+    let ctl = Control::new(0).unwrap();
+    let plan = Plan::new(&primary, Some(&backup), &s);
+    let cancel = AtomicBool::new(false);
+    let mut core = ctl.start(&exe, &plan, &s, false, &cancel).unwrap();
+    assert_eq!(ctl.choose(&plan, &s.probe, 0, false, &cancel).unwrap().0, 0);
+    first.stop();
+    assert!(ctl.probe_link(&plan.0[0], &s.probe, &cancel).is_err());
+    assert_eq!(ctl.choose(&plan, &s.probe, 0, true, &cancel).unwrap().0, 1);
+    assert!(core.running());
+    let query = format!("http://127.0.0.1:{}/proxies/vip", ctl.api);
+    assert!(ctl.agent.get(&query).call().is_err());
+    let r = ctl
+        .agent
+        .get(&query)
+        .set("Authorization", &format!("Bearer {}", ctl.secret))
+        .call()
+        .unwrap();
+    let selection: Value = serde_json::from_reader(r.into_reader()).unwrap();
+    assert_eq!(selection["now"], "link-1");
+    // При повторном запуске основной уже недоступен.
+    core.stop();
+    let ctl = Control::new(0).unwrap();
+    let _core = ctl.start(&exe, &plan, &s, false, &cancel).unwrap();
+    assert_eq!(ctl.choose(&plan, &s.probe, 0, false, &cancel).unwrap().0, 1);
+}
+
+#[test]
+#[ignore = "Проверка DNS через HTTPS внутри локального Shadowsocks, без TUN"]
+fn real_dns_over_https() {
+    let exe = verify().unwrap();
+    let (_relay, primary) = relay_process(&exe, json!([]));
+    let s = Settings::default();
+    let ctl = Control::new(0).unwrap();
+    let mut cfg = ctl.config(&Plan::new(&primary, None, &s), &s, false);
+    let port = port_available(0).unwrap();
+    cfg["inbounds"].as_array_mut().unwrap().push(json!({
+        "type":"direct","tag":"test-dns","listen":"127.0.0.1","listen_port":port,"network":"udp"}));
+    cfg["route"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"inbound":"test-dns","action":"hijack-dns"}));
+    let mut core = Process::spawn(&exe, "run", &cfg).unwrap();
+    for _ in 0..80 {
+        if ctl.stats().is_some() {
+            break;
+        }
+        thread::sleep(D::from_millis(25));
+    }
+    assert!(core.running() && ctl.stats().is_some());
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.connect(("127.0.0.1", port)).unwrap();
+    client.set_read_timeout(Some(D::from_secs(8))).unwrap();
+    let mut response = [0; 512];
+    for _ in 0..2 {
+        let start = Instant::now();
+        let question = b"\x16\x13\x01\0\0\x01\0\0\0\0\0\0\x07example\x03org\0\0\x01\0\x01";
+        client.send(question).unwrap();
+        let n = client.recv(&mut response).unwrap();
+        assert!(n > 12 && response[..2] == question[..2]);
+        assert_eq!(response[3] & 15, 0, "DNS error");
+        assert!(u16::from_be_bytes([response[6], response[7]]) > 0);
+        println!("DoH {} мкс", start.elapsed().as_micros());
+    }
+}
+
+#[test]
+fn all_manual_protocols() {
+    use crate::profile::{Form, TYPES};
+    for (kind, expected) in TYPES.iter().enumerate() {
+        let form = Form {
+            kind,
+            host: "2001:db8::1",
+            port: "443",
+            user: match kind {
+                3 => "aes-128-gcm",
+                4..=6 => "test@home",
+                _ => ID,
+            },
+            pass: "Pa:ss/?# %+",
+            sni: "server.example",
+            security: 0,
+            public_key: "",
+            short_id: "",
+            vision: false,
+            transport: 1,
+            path: "/socket#1",
+            header: "front.example",
+        };
+        let e =
+            Endpoint::parse(&form.key().unwrap()).unwrap_or_else(|err| panic!("{expected}: {err}"));
+        assert_eq!(&e.protocol, expected);
+        assert_eq!(e.address(), "[2001:db8::1]:443");
+        if !matches!(kind, 0 | 8) {
+            assert_eq!(e.outbound["password"], form.pass);
+        }
+        if matches!(kind, 0 | 2 | 8) {
+            assert_eq!(e.outbound["transport"]["path"], form.path);
+        }
+    }
+}
+#[test]
+fn busy_port_is_not_reused() {
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    assert!(Control::new(busy.local_addr().unwrap().port()).is_err());
+}
+
+#[test]
+fn fail_closed_for_subscription_and_secrets() {
+    for uri in [
+        "https://example.org/user/token",
+        "https://example.org/?token=test-password",
+        "hy2://test-password@localhost?obfs=unknown",
+        "vless://test-password@localhost:443",
+    ] {
+        let err = Endpoint::parse(uri).err().unwrap().to_string();
+        assert!(!err.contains("test-password"));
+    }
+}
+
+#[test]
+fn cancelled_worker_exits_cleanly() {
+    let p = Profile::new("hy2://demo@127.0.0.1:39812", "").unwrap();
+    let worker = Worker::spawn(p, None, Settings::default(), true);
+    worker.stop();
+    loop {
+        if let Event::End(error) = worker.recv.recv_timeout(D::from_secs(8)).unwrap() {
+            assert!(error.is_none());
+            break;
+        }
+    }
+}
+
+fn sample_keys() -> Vec<String> {
+    vec![
+        format!("vless://{ID}@example.org:443?security=reality&sni=www.example.org&fp=chrome&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0&sid=0123&flow=xtls-rprx-vision#test"),
+        format!("vless://{ID}@example.org:443?type=ws&path=%2Fa&host=example.org&security=tls"),
+        format!("vless://{ID}@[::1]:8000?security=none"),
+        "hy2://test@localhost:443?insecure=1&obfs=salamander&obfs-password=test".into(),
+        "hysteria2://test@localhost:443?sni=example.org".into(),
+        format!("ss://{}@localhost:8080#Example",STANDARD.encode("aes-128-gcm:pass")),
+        format!("ss://{}",STANDARD.encode("aes-256-gcm:pa:ss@localhost:8080")),
+        "trojan://pass@localhost:443?type=grpc&serviceName=test".into(),
+        "socks5://user:pass@127.0.0.1:8888".into(),
+        "http://localhost:9000".into(),
+        "https://user:pass@example.org:443".into(),
+        format!("tuic://{ID}:pass@localhost:8081"),
+        format!("vmess://{}",STANDARD.encode(json!({"add":"example.org","port":443,"id":ID,"aid":"0","net":"ws","path":"/abc","tls":"tls","ps":"Мой сервер"}).to_string())),
+        format!("[Interface]\nAddress = 10.1.1.1/32\nPrivateKey = {}\n[Peer]\nPublicKey={}\nEndpoint = example.org:443\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive=25",STANDARD.encode([1;32]),STANDARD.encode([2;32])),
+    ]
+}
+
+#[test]
+fn validate_supported_configs_with_real_core() {
+    let exe = verify().unwrap();
+    let control = Control::new(0).unwrap();
+    for (i, key) in sample_keys().iter().enumerate() {
+        let e = Endpoint::parse(key).unwrap_or_else(|err| panic!("{i}: {err}"));
+        for tun in [false, true] {
+            let cfg = control.config(
+                &Plan::new(&e, None, &Settings::default()),
+                &Settings::default(),
+                tun,
+            );
+            let mut child = Command::new(&exe)
+                .args(["check", "-c", "stdin"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(cfg.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{} {i} tun={tun} {}",
+                e.protocol,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn reject_invalid_keys_and_fail_closed() {
+    for raw in [
+        "hy2://x@example.org?pinSHA256=test",
+        "vless://a@example.org:443",
+        "https://",
+        "ftp://x.org",
+        "hy2://@a.org",
+        "ss://hello",
+        "socks://x:0",
+        "vless://cb697c6a-c3ee-4763-b186-19b0d45be993@example.org:443?security=reality",
+        "trojan://abc@example.org?type=xhttp",
+        "trojan://abc@example.org?security=none",
+    ] {
+        assert!(Endpoint::parse(raw).is_err(), "unexpected acceptance {raw}");
+    }
+}
+
+#[test]
+fn keys_and_subscription() {
+    let keys = sample_keys();
+    let list = Profile::list(&STANDARD.encode(keys[..13].join("\n"))).unwrap();
+    assert_eq!(list.len(), 13);
+    assert_eq!(list.last().unwrap().name, "Мой сервер");
+    let e = Endpoint::parse("hy2://p%40ss%3Aword@host.org:8443#%D0%94%D0%BE%D0%BC").unwrap();
+    assert_eq!(e.outbound["password"], "p@ss:word");
+    assert_eq!(e.title, "Дом");
+    assert!(Endpoint::parse("hy2://x@host.org").unwrap().outbound["tls"]["insecure"].is_null());
+}
+
+fn local_pair() -> (Process, Process, Control) {
+    let exe = verify().unwrap();
+    let port = port_available(0).unwrap();
+    let server = json!({"log":{"disabled":true},"inbounds":[{"type":"shadowsocks","listen":"127.0.0.1","listen_port":port,"method":"aes-128-gcm","password":"loopback-only"}],"outbounds":[{"type":"direct"}]});
+    let mut relay = Process::spawn(&exe, "run", &server).unwrap();
+    for _ in 0..60 {
+        if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), D::from_millis(100)).is_ok() {
+            break;
+        }
+        thread::sleep(D::from_millis(25));
+    }
+    assert!(relay.running());
+    let e = Endpoint::parse(&format!("ss://aes-128-gcm:loopback-only@127.0.0.1:{port}")).unwrap();
+    let mut s = Settings::default();
+    s.routes
+        .insert("127.0.0.1", crate::routing::Path::Vpn)
+        .unwrap();
+    let ctl = Control::new(0).unwrap();
+    let local = ctl
+        .start(
+            &exe,
+            &Plan::new(&e, None, &s),
+            &s,
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    (relay, local, ctl)
+}
+
+#[test]
+fn round_trip_socks_and_http_over_shadowsocks() {
+    let (_relay, mut local, ctl) = local_pair();
+    let dst = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = dst.local_addr().unwrap().port();
+    dst.set_nonblocking(true).unwrap();
+    for use_http in [false, true] {
+        let mut client = TcpStream::connect(("127.0.0.1", ctl.port)).unwrap();
+        client.set_read_timeout(Some(D::from_secs(3))).unwrap();
+        if use_http {
+            write!(
+                client,
+                "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            )
+            .unwrap();
+            let mut r = vec![];
+            while !r.ends_with(b"\r\n\r\n") {
+                let mut b = [0];
+                client.read_exact(&mut b).unwrap();
+                r.push(b[0]);
+            }
+            assert!(String::from_utf8_lossy(&r).contains("200"));
+        } else {
+            client.write_all(&[5, 1, 0]).unwrap();
+            let mut resp = [0u8; 2];
+            client.read_exact(&mut resp).unwrap();
+            assert_eq!(resp, [5, 0]);
+            client
+                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, (port >> 8) as u8, port as u8])
+                .unwrap();
+            let mut ok = [0u8; 10];
+            client.read_exact(&mut ok).unwrap();
+            assert_eq!(ok[1], 0);
+        }
+        client.write_all(b"vip?").unwrap();
+        let limit = Instant::now() + D::from_secs(3);
+        let mut dest = loop {
+            if let Ok((stream, _)) = dst.accept() {
+                break stream;
+            }
+            assert!(Instant::now() < limit);
+            thread::sleep(D::from_millis(20));
+        };
+        dest.set_read_timeout(Some(D::from_secs(3))).unwrap();
+        let mut req = [0; 4];
+        dest.read_exact(&mut req).unwrap();
+        assert_eq!(&req, b"vip?");
+        dest.write_all(b"vip!").unwrap();
+        client.read_exact(&mut req).unwrap();
+        assert_eq!(&req, b"vip!");
+    }
+    let (a, b) = ctl.stats().unwrap();
+    assert!(a > 0 && b > 0);
+    local.stop();
+    assert!(
+        TcpStream::connect_timeout(&([127, 0, 0, 1], ctl.port).into(), D::from_millis(150))
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "Делает HTTPS-запрос через временный локальный сервер"]
+fn real_https() {
+    let (_relay, _local, ctl) = local_pair();
+    let ms = probe(
+        &format!("http://127.0.0.1:{}", ctl.port),
+        &Settings::default().probe,
+        &AtomicBool::new(false),
+        D::from_secs(10),
+    )
+    .unwrap();
+    println!("HTTPS: {ms} ms");
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn restores_packed_core_in_isolation() {
+    let dir = std::env::temp_dir().join(format!("vip-vpn-test-{:016x}", getrandom::u64().unwrap()));
+    assert!(!dir.exists());
+    let path = unpack_core(&dir).unwrap();
+    assert!(valid_core(&path).unwrap());
+    assert_eq!(path, unpack_core(&dir).unwrap());
+    std::fs::write(&path, b"invalid test file").unwrap();
+    assert_eq!(path, unpack_core(&dir).unwrap());
+    assert!(valid_core(&path).unwrap());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

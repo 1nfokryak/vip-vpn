@@ -1,0 +1,16 @@
+/target/
+/dist/
+/core/*.exe
+/core/*.dll
+*.pdb
+*.dpapi
+*.log
+*.zip
+*.local
+*.conf
+__pycache__/
+*.pyc
+/vault/
+*.vipvpn
+*.old
+*.tmp

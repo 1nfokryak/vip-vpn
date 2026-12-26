@@ -1,0 +1,403 @@
+//! Правила хранятся вместе с профилями под DPAPI. Ядро получает уже сгруппированные
+//! списки, а не отдельный объект на каждый домен или имя процесса.
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
+use url::{Host, Url};
+
+const MAX_RULES: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, Debug)]
+pub enum Path {
+    #[default]
+    Vpn,
+    Direct,
+}
+impl Path {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vpn => "Через VPN",
+            Self::Direct => "Напрямую",
+        }
+    }
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Vpn => "vip",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Debug)]
+pub enum Target {
+    Domain(String),
+    Exact(String),
+    Network(String, u8),
+    Program(String),
+    File(String),
+}
+
+impl Target {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim().trim_matches('"').trim();
+        ensure!(
+            !s.is_empty() && s.len() <= 2048 && !s.chars().any(char::is_control),
+            "Введите сайт, IP, сеть или приложение .exe."
+        );
+        if !s.contains("://") && s.to_ascii_lowercase().ends_with(".exe") {
+            let path = s.replace('/', "\\");
+            let name = path.rsplit('\\').next().unwrap_or_default();
+            ensure!(
+                name.len() > 4 && !path.contains(['*', '?', '<', '>', '|', '"']),
+                "Проверьте имя приложения .exe."
+            );
+            if path.contains('\\') {
+                ensure!(
+                    path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                        && path.get(1..3) == Some(":\\")
+                        && !path[2..].contains(':')
+                        && !path[3..].split('\\').any(|p| matches!(p, "" | "." | "..")),
+                    "Выберите локальный файл .exe или введите имя без пути."
+                );
+                return Ok(Self::File(path));
+            }
+            ensure!(!path.contains(':'), "Проверьте имя .exe.");
+            return Ok(Self::Program(path));
+        }
+        let exact = s.starts_with('=');
+        let s = s.strip_prefix('=').unwrap_or(s);
+        let s = s.strip_prefix("*.").unwrap_or(s);
+        ensure!(
+            !s.contains(['\\', '*']) && !s.chars().any(char::is_whitespace),
+            "Укажите один адрес в строке. Для поддоменов достаточно основного домена."
+        );
+        if let Ok(ip) = s.parse::<IpAddr>() {
+            return Self::network(ip, None);
+        }
+        if let Some((address, prefix)) = s.split_once('/') {
+            if let Ok(ip) = address.parse::<IpAddr>() {
+                if !prefix.is_empty() {
+                    return Self::network(
+                        ip,
+                        Some(prefix.parse().ok().context("Проверьте длину маски CIDR.")?),
+                    );
+                }
+            }
+        }
+        let with_scheme = if s.contains("://") {
+            s.to_owned()
+        } else {
+            format!("https://{s}")
+        };
+        let url = Url::parse(&with_scheme)
+            .ok()
+            .context("Проверьте адрес сайта или IP.")?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "Укажите сайт без логина и пароля."
+        );
+        match url.host().context("Адрес сайта пуст.")? {
+            Host::Ipv4(ip) => Self::network(ip.into(), None),
+            Host::Ipv6(ip) => Self::network(ip.into(), None),
+            Host::Domain(host) => {
+                let name = host.strip_suffix('.').unwrap_or(host);
+                ensure!(
+                    name.len() <= 253
+                        && name.contains('.')
+                        && name.split('.').all(|label| (1..=63).contains(&label.len())
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|c| c == b'-' || c.is_ascii_alphanumeric())),
+                    "Введите полное имя сайта, например example.org."
+                );
+                Ok(if exact {
+                    Self::Exact(name.to_owned())
+                } else {
+                    Self::Domain(name.to_owned())
+                })
+            }
+        }
+    }
+
+    fn network(ip: IpAddr, prefix: Option<u8>) -> Result<Self> {
+        let (bits, trailing) = match ip {
+            IpAddr::V4(v) => (32, u32::from(v).trailing_zeros()),
+            IpAddr::V6(v) => (128, u128::from(v).trailing_zeros()),
+        };
+        let n = prefix.unwrap_or(bits);
+        ensure!(n > 0 && n <= bits && u32::from(bits - n) <= trailing,
+            "Проверьте маску и начальный адрес сети. Для всего трафика выберите маршрут по умолчанию.");
+        Ok(Self::Network(ip.to_string(), n))
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Domain(_) => "Сайт",
+            Self::Exact(_) => "Точно",
+            Self::Network(..) => "IP / сеть",
+            Self::Program(_) => "Процесс",
+            Self::File(_) => "Файл",
+        }
+    }
+    pub fn display(&self) -> String {
+        match self {
+            Self::Domain(s) | Self::Program(s) | Self::File(s) => s.clone(),
+            Self::Exact(s) => format!("={s}"),
+            Self::Network(ip, bits) => format!("{ip}/{bits}"),
+        }
+    }
+
+    // Сначала точный хост и самые узкие домены, затем самые узкие сети,
+    // затем путь к файлу и только потом общее имя процесса.
+    fn group(&self) -> (u8, u8, &'static str) {
+        match self {
+            Self::Exact(_) => (0, 0, "domain"),
+            Self::Domain(s) => (1, 255 - s.matches('.').count() as u8, "domain_suffix"),
+            Self::Network(_, bits) => (2, 128 - bits, "ip_cidr"),
+            Self::File(_) => (3, 0, "process_path"),
+            Self::Program(_) => (4, 0, "process_name"),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Rule {
+    pub target: Target,
+    pub path: Path,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Policy {
+    pub default: Path,
+    pub rules: Vec<Rule>,
+}
+
+impl Policy {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.rules.len() <= MAX_RULES,
+            "Не более {MAX_RULES} правил."
+        );
+        let mut seen = HashSet::new();
+        for r in &self.rules {
+            let value = r.target.display();
+            ensure!(
+                Target::parse(&value)? == r.target && seen.insert(value.to_lowercase()),
+                "В списке маршрутов есть неверное или повторяющееся правило."
+            );
+        }
+        Ok(())
+    }
+
+    pub fn insert(&mut self, input: &str, path: Path) -> Result<usize> {
+        let mut next = self.rules.clone();
+        let mut known: std::collections::HashMap<_, _> = next
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.target.display().to_lowercase(), i))
+            .collect();
+        let mut last = None;
+        for (i, line) in input
+            .lines()
+            .enumerate()
+            .filter(|(_, s)| !s.trim().is_empty())
+        {
+            let target =
+                Target::parse(line).map_err(|e| anyhow::anyhow!("Строка {}. {e}", i + 1))?;
+            let key = target.display().to_lowercase();
+            let index = *known.entry(key).or_insert(next.len());
+            if index < next.len() {
+                next[index].path = path;
+            } else {
+                ensure!(next.len() < MAX_RULES, "Не более {MAX_RULES} правил.");
+                next.push(Rule { target, path });
+            }
+            last = Some(index);
+        }
+        let Some(last) = last else {
+            bail!("Введите адрес или выберите приложение.")
+        };
+        self.rules = next;
+        Ok(last)
+    }
+
+    pub fn compile(&self, tun: bool, interactive: Option<&str>) -> Vec<Value> {
+        let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut domains = false;
+        for r in &self.rules {
+            let (priority, depth, field) = r.target.group();
+            domains |= priority < 2;
+            let value = match &r.target {
+                Target::Exact(domain) => domain.clone(),
+                _ => r.target.display(),
+            };
+            groups
+                .entry((priority, depth, field, r.path))
+                .or_default()
+                .push(value);
+        }
+        let mut rules = Vec::new();
+        if tun {
+            rules.push(json!({"inbound":"vpn-in","port":53,"action":"hijack-dns"}));
+            // Никогда не отправляем адрес собственного адаптера в direct.
+            rules.push(json!({"inbound":"vpn-in","ip_cidr":["172.30.250.0/30"],"action":"reject"}));
+        }
+        if domains {
+            // Если прокси уже получил имя, ждать первых байтов не требуется.
+            rules.push(
+                json!({"ip_cidr":["0.0.0.0/0","::/0"],"network":"tcp","port":[80,443,8080,8443],
+                "action":"sniff","sniffer":["http","tls"],"timeout":"300ms"}),
+            );
+            rules.push(
+                json!({"ip_cidr":["0.0.0.0/0","::/0"],"network":"udp","port":443,
+                "action":"sniff","sniffer":["quic"],"timeout":"300ms"}),
+            );
+        }
+        // Ставим вариант UDP только перед соответствующим правилом VPN,
+        // сохраняя все более приоритетные решения. Веб-QUIC остаётся с HTTPS.
+        let udp = |tag: &str| {
+            json!({"network":"udp","port_range":["1:442","444:65535"],
+                "action":"route","outbound":tag})
+        };
+        // Явные пользовательские сети важнее автоправила, а локальные и частные
+        // адреса не должны уходить в VPN из-за правил процессов или default = vpn.
+        let mut private_inserted = false;
+        for ((priority, _, field, path), values) in groups {
+            if !private_inserted && priority >= 3 {
+                rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
+                private_inserted = true;
+            }
+            if let Some(tag) = interactive.filter(|_| path == Path::Vpn) {
+                let mut rule = udp(tag);
+                rule[field] = json!(values);
+                rules.push(rule);
+            }
+            rules.push(json!({(field):values,"action":"route","outbound":path.tag()}));
+        }
+        if !private_inserted {
+            rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
+        }
+        if let Some(tag) = interactive.filter(|_| self.default == Path::Vpn) {
+            rules.push(udp(tag));
+        }
+        rules
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_and_serialize() {
+        let mut policy = Policy::default();
+        policy.insert("https://пример.рф:443/путь?q=private#abc\n*.Example.org.\n=Example.org\n[2001:db8::1]\n192.0.2.0/24\nFirefox.exe\n\"C:\\Games\\First App.exe\"",Path::Direct).unwrap();
+        policy
+            .insert("EXAMPLE.ORG\nfirefox.EXE", Path::Vpn)
+            .unwrap();
+        policy.validate().unwrap();
+        assert_eq!(policy.rules.len(), 7);
+        assert_eq!(policy.rules[0].target.display(), "xn--e1afmkfd.xn--p1ai");
+        assert_eq!(policy.rules[1].path, Path::Vpn);
+        assert_eq!(policy.rules[2].path, Path::Direct);
+        assert_eq!(policy.rules[3].target.display(), "2001:db8::1/128");
+        assert_eq!(policy.rules[5].path, Path::Vpn);
+        assert!(!serde_json::to_string(&policy).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn invalid_batch_is_atomic() {
+        let mut policy = Policy::default();
+        for invalid in [
+            "*",
+            "https://a:b@s.example",
+            "127.0.0.1/24",
+            "2001:db8::/129",
+            "0.0.0.0/0",
+            "*.org",
+            "https://a..org/",
+            "a*b.exe",
+            "C:\\Games\\..\\Test.exe",
+            "..\\x.exe",
+            "mailto:user@example.org",
+        ] {
+            assert!(
+                policy
+                    .insert(&format!("foo.example\n{invalid}"), Path::Direct)
+                    .is_err(),
+                "{invalid}"
+            );
+            assert!(policy.rules.is_empty());
+        }
+    }
+    #[test]
+    fn priority_and_batching() {
+        let mut policy = Policy::default();
+        policy
+            .insert("example.org\n10.0.0.0/8\nbrowser.exe", Path::Direct)
+            .unwrap();
+        policy
+            .insert(
+                "sub.example.org\n=example.org\n10.0.1.0/24\nC:\\Programs\\browser.exe",
+                Path::Vpn,
+            )
+            .unwrap();
+        let rules = policy.compile(true, None);
+        let order: Vec<&str> = rules
+            .iter()
+            .filter_map(|r| r["outbound"].as_str())
+            .collect();
+        assert_eq!(
+            order,
+            ["vip", "vip", "direct", "vip", "direct", "direct", "vip", "direct"]
+        );
+        assert_eq!(rules[0]["action"], "hijack-dns");
+        assert_eq!(rules[1]["action"], "reject");
+        assert_eq!(rules[2]["action"], "sniff");
+        let split = policy.compile(true, Some("interactive"));
+        let original: Vec<_> = split
+            .iter()
+            .filter(|r| r["outbound"] != "interactive")
+            .cloned()
+            .collect();
+        assert_eq!(original, rules);
+        for pair in split
+            .windows(2)
+            .filter(|p| p[0]["outbound"] == "interactive")
+        {
+            let mut first = pair[0].clone();
+            let obj = first.as_object_mut().unwrap();
+            assert_eq!(obj.remove("network"), Some(json!("udp")));
+            assert_eq!(
+                obj.remove("port_range"),
+                Some(json!(["1:442", "444:65535"]))
+            );
+            first["outbound"] = json!("vip");
+            assert_eq!(first, pair[1]);
+        }
+        assert!(format!("{:?}", policy.compile(false, None)).contains("process_"));
+        let mut many = Policy::default();
+        let sites: Vec<_> = (0..4096).map(|i| format!("site{i}.example")).collect();
+        many.insert(&sites.join("\n"), Path::Direct).unwrap();
+        assert_eq!(
+            many.compile(false, None)
+                .iter()
+                .filter(|v| v.get("domain_suffix").is_some())
+                .count(),
+            1
+        );
+        assert!(many.insert("overflow.example", Path::Vpn).is_err());
+        assert_eq!(many.rules.len(), 4096);
+        let default_rules = Policy::default().compile(true, None);
+        assert_eq!(default_rules.len(), 3);
+        assert_eq!(default_rules[2]["ip_is_private"], true);
+        assert_eq!(default_rules[2]["outbound"], "direct");
+    }
+}
