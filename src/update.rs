@@ -11,8 +11,10 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 pub const REPO: &str = "1nfokryak/vip-vpn";
-pub const ASSET_EXE: &str = "VIP VPN by mistmanager.exe";
-pub const ASSET_SHA: &str = "VIP VPN by mistmanager.exe.sha256";
+pub const ASSET_EXE: &str = "VIP.VPN.by.mistmanager.exe";
+pub const ASSET_SHA: &str = "VIP.VPN.by.mistmanager.exe.sha256";
+const ASSET_EXE_SPACED: &str = "VIP VPN by mistmanager.exe";
+const ASSET_SHA_SPACED: &str = "VIP VPN by mistmanager.exe.sha256";
 
 const TRUSTED_HOSTS: &[&str] = &[
     "api.github.com",
@@ -294,14 +296,14 @@ pub fn check(proxy: Option<&str>) -> Result<CheckResult> {
     let exe_url = payload
         .assets
         .iter()
-        .find(|a| a.name == ASSET_EXE)
+        .find(|a| a.name == ASSET_EXE || a.name == ASSET_EXE_SPACED)
         .map(|a| a.browser_download_url.clone())
         .ok_or_else(|| anyhow!("В релизе {version} отсутствует файл {ASSET_EXE}"))?;
 
     let sha_url = payload
         .assets
         .iter()
-        .find(|a| a.name == ASSET_SHA)
+        .find(|a| a.name == ASSET_SHA || a.name == ASSET_SHA_SPACED)
         .map(|a| a.browser_download_url.clone())
         .ok_or_else(|| anyhow!("В релизе {version} отсутствует файл {ASSET_SHA}"))?;
 
