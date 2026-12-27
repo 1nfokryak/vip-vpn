@@ -14,6 +14,7 @@ sealed interface VpnStatus {
         val activeNote: String? = null,
     ) : VpnStatus
     data class Degraded(val message: String) : VpnStatus
+    data class Paused(val appPackage: String, val appLabel: String) : VpnStatus
     data class Error(val message: String) : VpnStatus
 }
 
@@ -32,6 +33,7 @@ sealed interface ActiveDialog {
     data class EditProfile(val index: Int) : ActiveDialog
     data object QrScanner : ActiveDialog
     data object Settings : ActiveDialog
+    data object AutoPauseApps : ActiveDialog
     data object Routes : ActiveDialog
     data object Log : ActiveDialog
     data object About : ActiveDialog
@@ -83,6 +85,7 @@ data class UiState(
     val logs: List<String> = emptyList(),
     val activeDialog: ActiveDialog = ActiveDialog.None,
     val installedApps: List<InstalledAppInfo> = emptyList(),
+    val hasUsageAccess: Boolean = false,
     val loadingSubscription: Boolean = false,
     val testingIndex: Int? = null,
     val bannerNotice: String? = null,
@@ -92,7 +95,7 @@ data class UiState(
 ) {
     val isConnected: Boolean get() = status is VpnStatus.Connected
     val isConnecting: Boolean get() = status is VpnStatus.Connecting
-    val isBusy: Boolean get() = status is VpnStatus.Connecting || status is VpnStatus.Connected || status is VpnStatus.Degraded || testingIndex != null
+    val isBusy: Boolean get() = status is VpnStatus.Connecting || status is VpnStatus.Connected || status is VpnStatus.Degraded || status is VpnStatus.Paused || testingIndex != null
 }
 
 interface UiActions {
@@ -111,6 +114,9 @@ interface UiActions {
     fun onExportFullBundle()
     fun onSaveSettings(settings: Settings): String?
     fun onOpenAlwaysOnVpnSettings()
+    fun onOpenUsageAccessSettings()
+    fun onResumeFromPause()
+    fun onSaveAutoPausePackages(packages: List<String>)
     fun onLoadInstalledApps()
     fun onCopyLogs()
     fun onClearLogs()

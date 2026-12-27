@@ -11,6 +11,7 @@ import com.mistmanager.vipvpn.core.ProfileParser
 import com.mistmanager.vipvpn.core.Settings
 import com.mistmanager.vipvpn.core.SubscriptionClient
 import com.mistmanager.vipvpn.core.UpdateManager
+import com.mistmanager.vipvpn.engine.UsageAccess
 import com.mistmanager.vipvpn.engine.VipVpnService
 import com.mistmanager.vipvpn.engine.VpnEngineBus
 import com.mistmanager.vipvpn.ui.ActiveDialog
@@ -47,6 +48,8 @@ sealed interface UiEffect {
     data object OpenQrImageImport : UiEffect
     data class ExportJson(val suggestedName: String, val content: String) : UiEffect
     data object OpenAlwaysOnVpnSettings : UiEffect
+    data object OpenUsageAccessSettings : UiEffect
+    data object ResumeFromPause : UiEffect
     data class CopyText(val label: String, val text: String) : UiEffect
     data class OpenUrl(val url: String) : UiEffect
     data class InstallApk(val apkPath: String) : UiEffect
@@ -55,6 +58,7 @@ sealed interface UiEffect {
 private data class TransientUiState(
     val activeDialog: ActiveDialog = ActiveDialog.None,
     val installedApps: List<InstalledAppInfo> = emptyList(),
+    val hasUsageAccess: Boolean = false,
     val loadingSubscription: Boolean = false,
     val testingIndex: Int? = null,
     val bannerNotice: String? = null,
@@ -109,6 +113,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             logs = logs,
             activeDialog = transient.activeDialog,
             installedApps = transient.installedApps,
+            hasUsageAccess = transient.hasUsageAccess,
             loadingSubscription = transient.loadingSubscription,
             testingIndex = transient.testingIndex,
             bannerNotice = transient.bannerNotice,
@@ -124,6 +129,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
 
     init {
         loadSavedState()
+        refreshUsageAccess()
         viewModelScope.launch(Dispatchers.IO) {
             UpdateManager.cleanupOldUpdates(app.cacheDir)
         }
@@ -153,10 +159,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         }
     }
 
-    private fun persistState(next: AppState) {
+    private fun persistState(next: AppState, onSaved: (() -> Unit)? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 store.saveState(next)
+                onSaved?.invoke()
             } catch (e: Exception) {
                 val msg = e.message ?: "Не удалось сохранить настройки."
                 VpnEngineBus.appendLog("Ошибка сохранения: $msg")
@@ -165,10 +172,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         }
     }
 
-    private fun updateAppState(transform: (AppState) -> AppState): AppState {
+    private fun updateAppState(
+        onSaved: (() -> Unit)? = null,
+        transform: (AppState) -> AppState,
+    ): AppState {
         val next = transform(_appState.value).normalizedSelection()
         _appState.value = next
-        persistState(next)
+        persistState(next, onSaved)
         return next
     }
 
@@ -304,11 +314,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         updateAppState { it.copy(selected = index) }
     }
 
+    fun refreshUsageAccess() {
+        val granted = UsageAccess.hasPermission(app)
+        _transient.update { current ->
+            if (current.hasUsageAccess == granted) current else current.copy(hasUsageAccess = granted)
+        }
+    }
+
+    private fun notifyServiceReloadAutoPause() {
+        val status = VpnEngineBus.status.value
+        val activeOrPaused = status is VpnStatus.Connected ||
+            status is VpnStatus.Connecting ||
+            status is VpnStatus.Degraded ||
+            status is VpnStatus.Paused
+        if (!activeOrPaused) return
+        runCatching {
+            app.startService(VipVpnService.reloadAutoPauseIntent(app))
+        }
+    }
+
     override fun onToggleConnect() {
         val status = VpnEngineBus.status.value
         val active = status is VpnStatus.Connected ||
             status is VpnStatus.Connecting ||
-            status is VpnStatus.Degraded
+            status is VpnStatus.Degraded ||
+            status is VpnStatus.Paused
 
         if (active) {
             _effects.trySend(UiEffect.StopVpn)
@@ -555,7 +585,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                 profiles.any { p -> p.identity().map { it.toInt() and 0xFF } == res }
             }
             val normalized = settings.copy(reserve = keptReserve)
-            updateAppState { it.copy(settings = normalized) }
+            updateAppState(onSaved = { notifyServiceReloadAutoPause() }) { it.copy(settings = normalized) }
             VpnEngineBus.appendLog("Настройки сохранены.")
             _transient.update { it.copy(bannerNotice = "Настройки сохранены.") }
             null
@@ -566,6 +596,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
 
     override fun onOpenAlwaysOnVpnSettings() {
         _effects.trySend(UiEffect.OpenAlwaysOnVpnSettings)
+    }
+
+    override fun onOpenUsageAccessSettings() {
+        _effects.trySend(UiEffect.OpenUsageAccessSettings)
+    }
+
+    override fun onResumeFromPause() {
+        _effects.trySend(UiEffect.ResumeFromPause)
+    }
+
+    override fun onSaveAutoPausePackages(packages: List<String>) {
+        val normalized = packages
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sorted()
+        updateAppState(onSaved = { notifyServiceReloadAutoPause() }) { current ->
+            current.copy(settings = current.settings.copy(autoPausePackages = normalized))
+        }
+        VpnEngineBus.appendLog("Автопауза: сохранено приложений — ${normalized.size}.")
+        _transient.update {
+            it.copy(
+                activeDialog = ActiveDialog.Settings,
+                bannerNotice = "Приложений для автопаузы: ${normalized.size}",
+            )
+        }
     }
 
     override fun onLoadInstalledApps() {

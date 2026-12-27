@@ -74,6 +74,7 @@ fun VipVpnApp(
                 onDismiss = actions::onDismissDialog,
             )
             ActiveDialog.Settings -> SettingsScreen(state = state, actions = actions)
+            ActiveDialog.AutoPauseApps -> AutoPauseAppsDialog(state = state, actions = actions)
             ActiveDialog.Routes -> RoutesScreen(state = state, actions = actions)
             ActiveDialog.Log -> LogScreen(state = state, actions = actions)
             ActiveDialog.About -> AboutScreen(state = state, actions = actions)
@@ -119,6 +120,7 @@ fun MainScreen(
     val hasProfiles = state.profiles.isNotEmpty()
     val isConnected = state.status is VpnStatus.Connected
     val isConnecting = state.status is VpnStatus.Connecting
+    val isPaused = state.status is VpnStatus.Paused
     val isDegraded = state.status is VpnStatus.Degraded
     val isBusy = state.isBusy
 
@@ -334,6 +336,39 @@ fun MainScreen(
                     minHeight = 22.dp,
                     fontSize = 11.sp,
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                )
+            }
+        }
+
+        // Optional auto-pause strip (fire stays strictly OFF during VpnStatus.Paused)
+        val paused = state.status as? VpnStatus.Paused
+        if (paused != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                    .background(Color(0xFFFFF8DC))
+                    .retroSunken(singleLine = true)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RetroSprite(RetroArt.CLOCK, 14.dp, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                BasicText(
+                    text = "VPN на паузе (${paused.appLabel}). Включится сам при выходе.",
+                    style = qipTextStyle(size = 11.sp, color = QipColors.Ink),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(6.dp))
+                RetroButton(
+                    text = "Включить",
+                    icon = RetroArt.ARROW,
+                    onClick = actions::onResumeFromPause,
+                    minHeight = 24.dp,
+                    fontSize = 11.sp,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                 )
             }
         }
@@ -558,7 +593,7 @@ fun MainScreen(
             ) {
                 val led = when {
                     isConnected -> RetroArt.ON
-                    isConnecting || state.loadingSubscription || state.testingIndex != null -> RetroArt.CLOCK
+                    isConnecting || isPaused || state.loadingSubscription || state.testingIndex != null -> RetroArt.CLOCK
                     else -> RetroArt.OFF
                 }
                 RetroSprite(led, 15.dp, contentDescription = null)
@@ -566,6 +601,7 @@ fun MainScreen(
                 val footerText = when {
                     state.loadingSubscription -> "Загрузка подписки…"
                     state.status is VpnStatus.Connecting -> state.status.message
+                    state.status is VpnStatus.Paused -> "На паузе: ${state.status.appLabel}"
                     state.status is VpnStatus.Degraded -> state.status.message
                     state.status is VpnStatus.Error -> state.status.message
                     else -> state.statusText

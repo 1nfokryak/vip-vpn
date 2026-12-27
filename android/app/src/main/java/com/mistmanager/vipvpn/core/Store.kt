@@ -49,6 +49,10 @@ data class Settings(
     @SerialName("network_lock")
     val networkLock: Boolean = false,
     val reserve: List<Int>? = null,
+    @SerialName("auto_pause")
+    val autoPause: Boolean = false,
+    @SerialName("auto_pause_packages")
+    val autoPausePackages: List<String> = emptyList(),
 ) {
     fun validate() {
         routes.validate()
@@ -70,6 +74,19 @@ data class Settings(
         reserve?.let { id ->
             require(id.size == 32 && id.all { it in 0..255 }) {
                 "Неверный формат резервного ключа."
+            }
+        }
+        require(autoPausePackages.size <= 512) {
+            "Допускается до 512 приложений для автопаузы."
+        }
+        for (pkg in autoPausePackages) {
+            require(
+                pkg.isNotBlank() &&
+                    pkg.trim() == pkg &&
+                    pkg.length <= 255 &&
+                    pkg.none { ch -> ch.isISOControl() }
+            ) {
+                "Укажите корректное имя пакета для автопаузы."
             }
         }
     }

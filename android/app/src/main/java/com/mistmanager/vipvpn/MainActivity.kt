@@ -2,6 +2,7 @@ package com.mistmanager.vipvpn
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -123,6 +124,11 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshUsageAccess()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -147,6 +153,11 @@ class MainActivity : ComponentActivity() {
                         createDocumentLauncher.launch(effect.suggestedName)
                     }
                     UiEffect.OpenAlwaysOnVpnSettings -> openAlwaysOnVpnSettings()
+                    UiEffect.OpenUsageAccessSettings -> openUsageAccessSettings()
+                    UiEffect.ResumeFromPause -> ContextCompat.startForegroundService(
+                        this@MainActivity,
+                        VipVpnService.resumeIntent(this@MainActivity),
+                    )
                     is UiEffect.CopyText -> copyToClipboard(effect.label, effect.text)
                     is UiEffect.OpenUrl -> openExternalUrl(effect.url)
                     is UiEffect.InstallApk -> installApk(effect.apkPath)
@@ -314,6 +325,27 @@ class MainActivity : ComponentActivity() {
         }
         runCatching { startActivity(intent) }.onFailure {
             viewModel.showError("Не удалось открыть системные настройки VPN.")
+        }
+    }
+
+    private fun openUsageAccessSettings() {
+        val perAppIntent = Intent(
+            Settings.ACTION_USAGE_ACCESS_SETTINGS,
+            Uri.parse("package:$packageName"),
+        ).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        try {
+            startActivity(perAppIntent)
+        } catch (_: ActivityNotFoundException) {
+            val fallbackIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            runCatching { startActivity(fallbackIntent) }.onFailure {
+                viewModel.showError("Не удалось открыть доступ к статистике использования.")
+            }
+        } catch (_: Exception) {
+            viewModel.showError("Не удалось открыть доступ к статистике использования.")
         }
     }
 

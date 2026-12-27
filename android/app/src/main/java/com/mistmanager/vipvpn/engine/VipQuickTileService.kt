@@ -41,6 +41,10 @@ class VipQuickTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val status = VpnEngineBus.status.value
+        if (status is VpnStatus.Paused) {
+            ContextCompat.startForegroundService(this, VipVpnService.resumeIntent(this))
+            return
+        }
         val active = status is VpnStatus.Connected ||
             status is VpnStatus.Connecting ||
             status is VpnStatus.Degraded
@@ -81,11 +85,13 @@ class VipQuickTileService : TileService() {
         tile.label = "VIP VPN"
         tile.state = when (status) {
             is VpnStatus.Connected -> Tile.STATE_ACTIVE
+            is VpnStatus.Paused -> Tile.STATE_INACTIVE
             else -> Tile.STATE_INACTIVE
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when (status) {
                 is VpnStatus.Connected -> "${status.pingMs} мс"
+                is VpnStatus.Paused -> "Пауза"
                 else -> text
             }
         }

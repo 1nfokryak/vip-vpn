@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -24,6 +25,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mistmanager.vipvpn.core.RoutePath
+import com.mistmanager.vipvpn.core.RussianAppsPreset
 import com.mistmanager.vipvpn.core.Settings
 import com.mistmanager.vipvpn.core.VpnMode
 
@@ -39,20 +41,21 @@ fun SettingsScreen(
     val base = state.settings
     val initialMode = base.mode.effectiveAndroidMode()
 
-    var mode by remember(base) { mutableStateOf(initialMode) }
+    var draft by remember(base) { mutableStateOf(base.copy(mode = initialMode)) }
     var portText by remember(base) { mutableStateOf(base.port.toString()) }
     var mtuText by remember(base) { mutableStateOf(base.mtu.toString()) }
-    var dns by remember(base) { mutableStateOf(base.dns) }
-    var probe by remember(base) { mutableStateOf(base.probe) }
-    var secureDns by remember(base) { mutableStateOf(base.secureDns) }
-    var strict by remember(base) { mutableStateOf(base.strict) }
-    var tlsRetry by remember(base) { mutableStateOf(base.tlsRetry) }
-    var networkLock by remember(base) { mutableStateOf(base.networkLock) }
-    var reserve by remember(base) { mutableStateOf(base.reserve) }
-    var retry by remember(base) { mutableStateOf(base.retry) }
-    var auto by remember(base) { mutableStateOf(base.auto) }
 
     var localError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        if (state.installedApps.isEmpty()) {
+            actions.onLoadInstalledApps()
+        }
+    }
+
+    LaunchedEffect(state.settings.autoPausePackages) {
+        draft = draft.copy(autoPausePackages = state.settings.autoPausePackages)
+    }
 
     val reserveOptions = remember(state.profiles) {
         buildList<Pair<String, List<Int>?>> {
@@ -62,7 +65,7 @@ fun SettingsScreen(
             }
         }
     }
-    val selectedReserveIdx = reserveOptions.indexOfFirst { (_, id) -> id == reserve }.coerceAtLeast(0)
+    val selectedReserveIdx = reserveOptions.indexOfFirst { (_, id) -> id == draft.reserve }.coerceAtLeast(0)
 
     RetroWindowDialog(
         title = "Настройки",
@@ -78,15 +81,15 @@ fun SettingsScreen(
             // Mode group
             RetroGroupBox(title = "Режим работы") {
                 RetroRadioButton(
-                    selected = mode == VpnMode.Tun,
-                    onClick = { mode = VpnMode.Tun },
+                    selected = draft.mode == VpnMode.Tun,
+                    onClick = { draft = draft.copy(mode = VpnMode.Tun) },
                     label = "VPN (TUN)",
                     hint = "Весь телефон",
                     enabled = !busy,
                 )
                 RetroRadioButton(
-                    selected = mode == VpnMode.Local,
-                    onClick = { mode = VpnMode.Local },
+                    selected = draft.mode == VpnMode.Local,
+                    onClick = { draft = draft.copy(mode = VpnMode.Local) },
                     label = "Локальный прокси",
                     hint = "HTTP и SOCKS5",
                     enabled = !busy,
@@ -150,8 +153,8 @@ fun SettingsScreen(
                         BasicText("DNS", style = qipTextStyle(11.sp, color = QipColors.Sub))
                         Spacer(Modifier.height(2.dp))
                         RetroTextField(
-                            value = dns,
-                            onValueChange = { dns = it },
+                            value = draft.dns,
+                            onValueChange = { draft = draft.copy(dns = it) },
                             enabled = !busy,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -161,16 +164,16 @@ fun SettingsScreen(
                 BasicText("Проверка HTTPS", style = qipTextStyle(11.sp, color = QipColors.Sub))
                 Spacer(Modifier.height(2.dp))
                 RetroTextField(
-                    value = probe,
-                    onValueChange = { probe = it },
+                    value = draft.probe,
+                    onValueChange = { draft = draft.copy(probe = it) },
                     enabled = !busy,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(4.dp))
                 RetroCheckbox(
-                    checked = secureDns,
-                    onCheckedChange = { secureDns = it },
+                    checked = draft.secureDns,
+                    onCheckedChange = { draft = draft.copy(secureDns = it) },
                     enabled = !busy,
                     label = "Шифровать DNS через HTTPS (DoH), в том числе для поиска сервера",
                 )
@@ -181,21 +184,21 @@ fun SettingsScreen(
             // Connection protection group
             RetroGroupBox(title = "Защита соединения") {
                 RetroCheckbox(
-                    checked = strict,
-                    onCheckedChange = { strict = it },
+                    checked = draft.strict,
+                    onCheckedChange = { draft = draft.copy(strict = it) },
                     enabled = !busy,
                     label = "Отклонять небезопасные ключи и отключённую проверку сертификата",
                 )
                 RetroCheckbox(
-                    checked = tlsRetry,
-                    onCheckedChange = { tlsRetry = it },
+                    checked = draft.tlsRetry,
+                    onCheckedChange = { draft = draft.copy(tlsRetry = it) },
                     enabled = !busy,
                     label = "При сбое пробовать разделение TLS или другой uTLS для REALITY",
                 )
                 RetroCheckbox(
-                    checked = networkLock,
-                    onCheckedChange = { networkLock = it },
-                    enabled = !busy && mode == VpnMode.Tun,
+                    checked = draft.networkLock,
+                    onCheckedChange = { draft = draft.copy(networkLock = it) },
+                    enabled = !busy && draft.mode == VpnMode.Tun,
                     label = "Блокировать выход мимо VPN при обрыве (сохраняется для ПК/Android)",
                 )
                 Spacer(Modifier.height(6.dp))
@@ -208,7 +211,7 @@ fun SettingsScreen(
                     items = reserveOptions,
                     selectedIndex = selectedReserveIdx,
                     enabled = !busy,
-                    onSelect = { idx -> reserve = reserveOptions[idx].second },
+                    onSelect = { idx -> draft = draft.copy(reserve = reserveOptions[idx].second) },
                     labelOf = { it.first },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -229,17 +232,87 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(6.dp))
 
+            // Auto-pause group
+            RetroGroupBox(title = "Автопауза (русские приложения)") {
+                RetroCheckbox(
+                    checked = draft.autoPause,
+                    onCheckedChange = { enabled ->
+                        val nextPackages = if (
+                            enabled &&
+                            draft.autoPausePackages.isEmpty() &&
+                            state.installedApps.isNotEmpty()
+                        ) {
+                            RussianAppsPreset.detectInstalledRussianApps(
+                                state.installedApps.map { it.packageName },
+                            ).toList()
+                        } else {
+                            draft.autoPausePackages
+                        }
+                        draft = draft.copy(
+                            autoPause = enabled,
+                            autoPausePackages = nextPackages,
+                        )
+                    },
+                    enabled = !busy,
+                    label = "Отключать VPN в русских приложениях и включать при выходе",
+                )
+                Spacer(Modifier.height(4.dp))
+                if (state.hasUsageAccess) {
+                    BasicText(
+                        text = "Доступ к активным приложениям выдан",
+                        style = qipTextStyle(size = 11.sp, color = QipColors.Good),
+                    )
+                } else {
+                    BasicText(
+                        text = "Нужно разрешение «Доступ к данным об использовании»",
+                        style = qipTextStyle(size = 11.sp, color = QipColors.Red),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    RetroButton(
+                        text = "Выдать разрешение",
+                        icon = RetroArt.INFO,
+                        fontSize = 11.sp,
+                        onClick = actions::onOpenUsageAccessSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                RetroButton(
+                    text = "Список приложений (${draft.autoPausePackages.size})",
+                    icon = RetroArt.FOLDER,
+                    onClick = {
+                        val parsedPort = portText.trim().toIntOrNull()
+                        val parsedMtu = mtuText.trim().toIntOrNull()
+                        if (!busy && parsedPort != null && parsedMtu != null) {
+                            val candidate = draft.copy(
+                                port = parsedPort,
+                                mtu = parsedMtu,
+                                dns = draft.dns.trim(),
+                                probe = draft.probe.trim(),
+                            )
+                            if (actions.onSaveSettings(candidate) == null) {
+                                draft = candidate
+                            }
+                        }
+                        actions.onOpenDialog(ActiveDialog.AutoPauseApps)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Spacer(Modifier.height(6.dp))
+
             // General group
             RetroGroupBox(title = "Общие настройки") {
                 RetroCheckbox(
-                    checked = retry,
-                    onCheckedChange = { retry = it },
+                    checked = draft.retry,
+                    onCheckedChange = { draft = draft.copy(retry = it) },
                     enabled = !busy,
                     label = "Автоперезапуск ядра при сбое",
                 )
                 RetroCheckbox(
-                    checked = auto,
-                    onCheckedChange = { auto = it },
+                    checked = draft.auto,
+                    onCheckedChange = { draft = draft.copy(auto = it) },
                     enabled = !busy,
                     label = "Подключаться при запуске VIP VPN",
                 )
@@ -274,18 +347,9 @@ fun SettingsScreen(
                 enabled = !busy,
                 onClick = {
                     val d = Settings()
-                    mode = d.mode
+                    draft = d
                     portText = d.port.toString()
                     mtuText = d.mtu.toString()
-                    dns = d.dns
-                    probe = d.probe
-                    secureDns = d.secureDns
-                    strict = d.strict
-                    tlsRetry = d.tlsRetry
-                    networkLock = d.networkLock
-                    reserve = null
-                    retry = d.retry
-                    auto = d.auto
                     localError = null
                 },
                 modifier = Modifier.weight(1.1f),
@@ -306,19 +370,11 @@ fun SettingsScreen(
                         localError = "Укажите MTU числом (1280–1500)."
                         return@RetroButton
                     }
-                    val candidate = state.settings.copy(
-                        mode = mode,
+                    val candidate = draft.copy(
                         port = parsedPort,
                         mtu = parsedMtu,
-                        dns = dns.trim(),
-                        probe = probe.trim(),
-                        secureDns = secureDns,
-                        strict = strict,
-                        tlsRetry = tlsRetry,
-                        networkLock = networkLock,
-                        reserve = reserve,
-                        retry = retry,
-                        auto = auto,
+                        dns = draft.dns.trim(),
+                        probe = draft.probe.trim(),
                     )
                     val err = actions.onSaveSettings(candidate)
                     if (err != null) {

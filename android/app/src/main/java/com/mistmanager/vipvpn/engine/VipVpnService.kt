@@ -14,6 +14,9 @@ import com.mistmanager.vipvpn.MainActivity
 import com.mistmanager.vipvpn.R
 import com.mistmanager.vipvpn.VipVpnApp
 import com.mistmanager.vipvpn.core.AppState
+import com.mistmanager.vipvpn.core.AutoPauseDecision
+import com.mistmanager.vipvpn.core.AutoPauseMode
+import com.mistmanager.vipvpn.core.AutoPauseStateMachine
 import com.mistmanager.vipvpn.core.Profile
 import com.mistmanager.vipvpn.core.ProfileParser
 import com.mistmanager.vipvpn.core.Settings
@@ -33,6 +36,20 @@ class VipVpnService : VpnService() {
     private val workerRef = AtomicReference<WorkerSession?>(null)
     private val apiClient = ClashApiClient()
     private val lock = Any()
+    private val autoPauseLock = Any()
+    private val autoPauseSm = AutoPauseStateMachine()
+
+    @Volatile
+    private var usageMonitor: UsageStatsMonitor? = null
+
+    @Volatile
+    private var pausedProfileIndex: Int? = null
+
+    @Volatile
+    private var currentProfileIndex: Int? = null
+
+    @Volatile
+    private var cachedAutoPausePackages: Set<String> = emptySet()
 
     @Volatile
     private var activeProfileName: String = ""
@@ -49,6 +66,27 @@ class VipVpnService : VpnService() {
                 stopVpn(userInitiated = true)
                 return START_NOT_STICKY
             }
+            ACTION_RESUME_NOW -> {
+                synchronized(autoPauseLock) {
+                    autoPauseSm.onManualResume()
+                }
+                startForegroundSafe("Подключение…")
+                startVpn(pausedProfileIndex ?: currentProfileIndex)
+                return START_STICKY
+            }
+            ACTION_RELOAD_AUTOPAUSE -> {
+                val state = runCatching { loadAppState() }.getOrNull()
+                if (state != null) {
+                    configureAutoPauseMonitor(state.settings)
+                }
+                val isActiveOrPaused = workerRef.get() != null ||
+                    VpnEngineBus.status.value is VpnStatus.Paused
+                if (!isActiveOrPaused) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                return START_STICKY
+            }
             ACTION_TEST_PROFILE -> {
                 val index = intent.getIntExtra(EXTRA_PROFILE_INDEX, -1)
                 if (index >= 0) {
@@ -58,6 +96,9 @@ class VipVpnService : VpnService() {
             }
             ACTION_START, null -> {
                 // intent == null handles Android Always-On VPN restart automatically.
+                synchronized(autoPauseLock) {
+                    autoPauseSm.onManualResume()
+                }
                 val requestedIndex = intent?.getIntExtra(EXTRA_PROFILE_INDEX, -1) ?: -1
                 startForegroundSafe("Подключение…")
                 startVpn(requestedIndex.takeIf { it >= 0 })
@@ -74,6 +115,10 @@ class VipVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        stopAutoPauseMonitor()
+        synchronized(autoPauseLock) {
+            autoPauseSm.onManualStop()
+        }
         stopWorker()
         super.onDestroy()
     }
@@ -94,6 +139,50 @@ class VipVpnService : VpnService() {
     private fun updateNotification(statusText: String) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(NOTIFICATION_ID, buildNotification(statusText))
+    }
+
+    private fun updatePausedNotification(appLabel: String) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, buildPausedNotification(appLabel))
+    }
+
+    private fun buildPausedNotification(appLabel: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val resumePending = PendingIntent.getService(
+            this,
+            2,
+            resumeIntent(this),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val stopPending = PendingIntent.getService(
+            this,
+            1,
+            stopIntent(this),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_vip)
+            .setContentTitle("${getString(R.string.app_name)} — на паузе")
+            .setContentText("Открыто «$appLabel». Включится при выходе.")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(openPending)
+            .addAction(0, "Включить", resumePending)
+            .addAction(0, getString(R.string.vpn_action_disconnect), stopPending)
+            .build()
     }
 
     private fun buildNotification(statusText: String): Notification {
@@ -160,11 +249,19 @@ class VipVpnService : VpnService() {
         val useTun = settings.mode.effectiveAndroidMode() == VpnMode.Tun
         val reserveProfile = state.reserveProfile()?.takeIf { it.key != profile.key }
 
+        currentProfileIndex = profileIndex
+        pausedProfileIndex = null
+        configureAutoPauseMonitor(settings)
+
         stopWorker()
         activeProfileName = profile.name
         updateNotification("Подготовка подключения…")
         VpnEngineBus.setStatus(VpnStatus.Connecting("Подключение…"), "Подключение…", profileIndex)
         VpnEngineBus.appendLog("Запуск профиля «${profile.name}» (${if (useTun) "TUN" else "локальный прокси"})…")
+
+        synchronized(autoPauseLock) {
+            autoPauseSm.onVpnConnected()
+        }
 
         val cancelled = AtomicBoolean(false)
         val session = WorkerSession(cancelled)
@@ -250,7 +347,13 @@ class VipVpnService : VpnService() {
 
             var currentIdx = initialIdx
             val initialLink = plan.links[currentIdx]
+            if (session.cancelled.get()) return
             publishConnected(profileIndex, initialMs, initialLink)
+            synchronized(autoPauseLock) {
+                if (!session.cancelled.get()) {
+                    autoPauseSm.onVpnConnected()
+                }
+            }
 
             val monitor = HealthMonitor(
                 api = apiClient,
@@ -314,6 +417,11 @@ class VipVpnService : VpnService() {
                 }
             }
             if (!session.cancelled.get()) {
+                stopAutoPauseMonitor()
+                synchronized(autoPauseLock) {
+                    autoPauseSm.onManualStop()
+                }
+                pausedProfileIndex = null
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -376,6 +484,11 @@ class VipVpnService : VpnService() {
     }
 
     private fun stopVpn(userInitiated: Boolean) {
+        stopAutoPauseMonitor()
+        synchronized(autoPauseLock) {
+            autoPauseSm.onManualStop()
+        }
+        pausedProfileIndex = null
         stopWorker()
         if (userInitiated) {
             VpnEngineBus.appendLog("Отключено пользователем.")
@@ -385,6 +498,100 @@ class VipVpnService : VpnService() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
+
+    private fun configureAutoPauseMonitor(settings: Settings) {
+        if (settings.autoPause &&
+            settings.autoPausePackages.isNotEmpty() &&
+            UsageAccess.hasPermission(this)
+        ) {
+            cachedAutoPausePackages = settings.autoPausePackages.toSet()
+            startAutoPauseMonitorIfNeeded()
+        } else {
+            cachedAutoPausePackages = emptySet()
+            stopAutoPauseMonitor()
+        }
+    }
+
+    private fun startAutoPauseMonitorIfNeeded() {
+        synchronized(autoPauseLock) {
+            if (usageMonitor != null) return
+            val monitor = UsageStatsMonitor(
+                context = applicationContext,
+                onForegroundPackage = { pkg, nowMs ->
+                    val decision = synchronized(autoPauseLock) {
+                        val packages = cachedAutoPausePackages
+                        if (packages.isEmpty()) {
+                            AutoPauseDecision.None
+                        } else {
+                            autoPauseSm.onForegroundPackage(pkg, packages, nowMs)
+                        }
+                    }
+                    if (decision !== AutoPauseDecision.None) {
+                        handleAutoPauseDecision(decision)
+                    }
+                },
+                onTick = { nowMs ->
+                    val decision = synchronized(autoPauseLock) {
+                        autoPauseSm.onTick(nowMs)
+                    }
+                    if (decision !== AutoPauseDecision.None) {
+                        handleAutoPauseDecision(decision)
+                    }
+                },
+            )
+            usageMonitor = monitor
+            monitor.start()
+        }
+    }
+
+    private fun stopAutoPauseMonitor() {
+        val monitor = synchronized(autoPauseLock) {
+            val current = usageMonitor
+            usageMonitor = null
+            current
+        }
+        monitor?.stop()
+    }
+
+    private fun handleAutoPauseDecision(decision: AutoPauseDecision) {
+        when (decision) {
+            AutoPauseDecision.None -> Unit
+            is AutoPauseDecision.Pause -> {
+                val stillPaused = synchronized(autoPauseLock) {
+                    autoPauseSm.mode == AutoPauseMode.AutoPaused
+                }
+                if (!stillPaused) return
+                val pkg = decision.triggerPackage
+                val label = resolveAppLabel(pkg)
+                VpnEngineBus.appendLog("Автопауза: открыто «$label», VPN отключён.")
+                pausedProfileIndex = currentProfileIndex
+                // Tears down CommandServer and tun0 completely so the Android VPN key icon disappears.
+                // Foreground service stays alive to detect exit from the paused app.
+                stopWorker()
+                VpnEngineBus.setTraffic(0L, 0L)
+                VpnEngineBus.setStatus(
+                    VpnStatus.Paused(pkg, label),
+                    "Пауза · $label",
+                    pausedProfileIndex,
+                )
+                updatePausedNotification(label)
+            }
+            AutoPauseDecision.Resume -> {
+                val shouldResume = synchronized(autoPauseLock) {
+                    autoPauseSm.mode == AutoPauseMode.ActiveVpn
+                }
+                if (!shouldResume) return
+                VpnEngineBus.appendLog("Выход из приложения — включаем VPN обратно…")
+                startForegroundSafe("Подключение…")
+                startVpn(pausedProfileIndex ?: currentProfileIndex)
+            }
+        }
+    }
+
+    private fun resolveAppLabel(packageName: String): String = runCatching {
+        val appInfo = packageManager.getApplicationInfo(packageName, 0)
+        packageManager.getApplicationLabel(appInfo).toString().ifBlank { packageName }
+    }.getOrDefault(packageName)
 
     private fun stopWorker() {
         val current = synchronized(lock) {
@@ -424,6 +631,8 @@ class VipVpnService : VpnService() {
     companion object {
         const val ACTION_START = "com.mistmanager.vipvpn.action.START"
         const val ACTION_STOP = "com.mistmanager.vipvpn.action.STOP"
+        const val ACTION_RESUME_NOW = "com.mistmanager.vipvpn.action.RESUME_NOW"
+        const val ACTION_RELOAD_AUTOPAUSE = "com.mistmanager.vipvpn.action.RELOAD_AUTOPAUSE"
         const val ACTION_TEST_PROFILE = "com.mistmanager.vipvpn.action.TEST_PROFILE"
         const val EXTRA_PROFILE_INDEX = "profile_index"
 
@@ -441,6 +650,16 @@ class VipVpnService : VpnService() {
         fun stopIntent(context: Context): Intent =
             Intent(context, VipVpnService::class.java).apply {
                 action = ACTION_STOP
+            }
+
+        fun resumeIntent(context: Context): Intent =
+            Intent(context, VipVpnService::class.java).apply {
+                action = ACTION_RESUME_NOW
+            }
+
+        fun reloadAutoPauseIntent(context: Context): Intent =
+            Intent(context, VipVpnService::class.java).apply {
+                action = ACTION_RELOAD_AUTOPAUSE
             }
 
         @Synchronized
