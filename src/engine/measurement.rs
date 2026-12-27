@@ -30,12 +30,10 @@ fn download(proxy: &str, url: &str, exact_bytes: Option<u64>) -> Option<(u64, u6
         Some(expected) => count == expected,
         None => count > 0,
     };
-    ok.then(|| {
-        (
-            first,
-            (count as f64 * 8.0 / elapsed.as_secs_f64() / 1000.0) as u64,
-        )
-    })
+    ok.then_some((
+        first,
+        (count as f64 * 8.0 / elapsed.as_secs_f64() / 1000.0) as u64,
+    ))
 }
 
 fn measure_url() -> Result<(String, Option<u64>)> {
