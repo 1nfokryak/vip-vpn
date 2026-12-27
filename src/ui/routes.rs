@@ -6,6 +6,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 pub(super) struct Editor {
     pub policy: Policy,
     visible: Vec<usize>,
+    last_search: String,
 }
 
 // Снимок имён без чтения памяти процессов или их командных строк.
@@ -147,8 +148,13 @@ impl App {
     }
     fn refresh_rules(&mut self, select: Option<usize>) {
         let query = self.value(RULE_SEARCH).to_lowercase();
+        self.editor.last_search = self.value(RULE_SEARCH);
         self.send(RULE_LIST, WM_SETREDRAW, 0, 0);
         self.send(RULE_LIST, LB_RESETCONTENT, 0, 0);
+        let cap = self.editor.policy.rules.len();
+        if cap > 0 {
+            self.send(RULE_LIST, LB_INITSTORAGE, cap, (cap * 64) as isize);
+        }
         self.editor.visible.clear();
         let mut chosen = 0;
         let mut width = 0;
@@ -176,7 +182,7 @@ impl App {
         for id in [RULE_DELETE, RULE_SWITCH] {
             self.enable(id, !self.editor.visible.is_empty());
         }
-        self.invalidate();
+        self.invalidate_dialog();
     }
 
     fn route_input(&self, value: &str) {
@@ -199,9 +205,10 @@ impl App {
     pub(super) fn route_action(&mut self, id: usize, code: u32) -> Result<()> {
         match id {
             RULE_EXE => {
-                if let Some(path) = actions::file_dialog(self.dialog, true)? {
-                    self.route_input(path.to_str().context("Проверьте путь к программе.")?);
-                }
+                self.queue_file(self.dialog, true, |a, path| match path.to_str() {
+                    Some(s) => a.route_input(s),
+                    None => a.warn("Проверьте путь к программе."),
+                });
             }
             RULE_PROCESS if code == CBN_SELCHANGE && self.index(id) > 0 => {
                 self.route_input(&self.value(id));
@@ -215,32 +222,54 @@ impl App {
                 };
                 let index = self.editor.policy.insert(&self.value(RULE_INPUT), path)?;
                 self.set(RULE_INPUT, "");
-                self.set(RULE_SEARCH, "");
+                if !self.value(RULE_SEARCH).is_empty() {
+                    self.editor.last_search.clear();
+                    self.set(RULE_SEARCH, "");
+                }
                 self.refresh_rules(Some(index));
                 self.focus(RULE_INPUT);
             }
-            ROUTE_DEFAULT if code == CBN_SELCHANGE => self.invalidate(),
-            RULE_SEARCH if code == EN_CHANGE => self.refresh_rules(self.selected_rule()),
+            ROUTE_DEFAULT if code == CBN_SELCHANGE => self.invalidate_dialog(),
+            RULE_SEARCH if code == EN_CHANGE => {
+                let current = self.value(RULE_SEARCH);
+                if current != self.editor.last_search {
+                    self.refresh_rules(self.selected_rule());
+                }
+            }
             RULE_CLEAR => {
-                self.set(RULE_SEARCH, "");
+                if !self.value(RULE_SEARCH).is_empty() {
+                    self.set(RULE_SEARCH, "");
+                }
                 self.focus(RULE_SEARCH);
             }
             RULE_LIST if code != LBN_DBLCLK => {}
             RULE_SWITCH | RULE_DELETE | RULE_LIST => {
                 if let Some(i) = self.selected_rule() {
-                    let rules = &mut self.editor.policy.rules;
-                    if id == RULE_DELETE {
-                        rules.remove(i);
+                    let row = self.send(RULE_LIST, LB_GETCURSEL, 0, 0) as usize;
+                    let next_select = if id == RULE_DELETE {
+                        let next_vis = self
+                            .editor
+                            .visible
+                            .get(row + 1)
+                            .copied()
+                            .map(|orig| if orig > i { orig - 1 } else { orig })
+                            .or_else(|| {
+                                row.checked_sub(1)
+                                    .and_then(|r| self.editor.visible.get(r).copied())
+                                    .map(|orig| if orig > i { orig - 1 } else { orig })
+                            });
+                        self.editor.policy.rules.remove(i);
+                        next_vis
                     } else {
+                        let rules = &mut self.editor.policy.rules;
                         rules[i].path = if rules[i].path == Path::Vpn {
                             Path::Direct
                         } else {
                             Path::Vpn
                         };
-                    }
-                    self.refresh_rules(Some(
-                        i.min(self.editor.policy.rules.len().saturating_sub(1)),
-                    ));
+                        Some(i)
+                    };
+                    self.refresh_rules(next_select);
                     self.focus(RULE_LIST);
                 }
             }

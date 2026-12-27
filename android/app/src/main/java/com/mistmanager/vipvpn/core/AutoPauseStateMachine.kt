@@ -12,7 +12,7 @@ sealed interface AutoPauseDecision {
     data object Resume : AutoPauseDecision
 }
 
-class AutoPauseStateMachine(val resumeDebounceMs: Long = 1_200L) {
+class AutoPauseStateMachine(val resumeDebounceMs: Long = 600L) {
     init {
         require(resumeDebounceMs >= 0L) { "Задержка возобновления не может быть отрицательной." }
     }
@@ -24,6 +24,11 @@ class AutoPauseStateMachine(val resumeDebounceMs: Long = 1_200L) {
         private set
 
     private var leftPausedAtMs: Long? = null
+
+    private fun containsNormalized(packages: Set<String>, normalized: String): Boolean {
+        if (normalized in packages) return true
+        return packages.any { it.trim().lowercase() == normalized }
+    }
 
     fun isTransientOverlay(pkg: String): Boolean {
         val normalized = pkg.trim().lowercase()
@@ -52,24 +57,31 @@ class AutoPauseStateMachine(val resumeDebounceMs: Long = 1_200L) {
         leftPausedAtMs = null
     }
 
+    fun onPackagesChanged(pausedPackages: Set<String>): AutoPauseDecision {
+        val trigger = pausedByPackage ?: return AutoPauseDecision.None
+        if (mode != AutoPauseMode.AutoPaused || containsNormalized(pausedPackages, trigger.lowercase())) {
+            return AutoPauseDecision.None
+        }
+        return resumeFromAutoPause()
+    }
+
     fun onForegroundPackage(
         pkg: String,
         pausedPackages: Set<String>,
         nowMs: Long,
     ): AutoPauseDecision {
         if (mode == AutoPauseMode.Inactive) return AutoPauseDecision.None
-        val trimmed = pkg.trim()
-        if (trimmed.isEmpty() || isTransientOverlay(trimmed)) return AutoPauseDecision.None
+        val normalized = pkg.trim().lowercase()
+        if (normalized.isEmpty() || isTransientOverlay(normalized)) return AutoPauseDecision.None
 
-        val normalized = trimmed.lowercase()
-        val isPausedTarget = trimmed in pausedPackages || normalized in pausedPackages
+        val isPausedTarget = containsNormalized(pausedPackages, normalized)
 
         if (isPausedTarget) {
             leftPausedAtMs = null
-            pausedByPackage = trimmed
+            pausedByPackage = normalized
             return if (mode == AutoPauseMode.ActiveVpn) {
                 mode = AutoPauseMode.AutoPaused
-                AutoPauseDecision.Pause(trimmed)
+                AutoPauseDecision.Pause(normalized)
             } else {
                 AutoPauseDecision.None
             }

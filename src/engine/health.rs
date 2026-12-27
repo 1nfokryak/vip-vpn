@@ -4,6 +4,7 @@ const REGULAR: D = D::from_secs(15);
 const CONFIRM: D = D::from_secs(3);
 const COOLDOWN: D = D::from_secs(60);
 const SLOW_MS: u64 = 1200;
+const GRPC_TIMEOUT: D = D::from_secs(4);
 
 pub(super) struct Monitor<'a> {
     ctl: &'a Control,
@@ -13,9 +14,11 @@ pub(super) struct Monitor<'a> {
     cancel: &'a AtomicBool,
     next: Instant,
     failures: u8,
+    api_failures: u8,
     slow: bool,
     compare_after: Instant,
     split_dns: bool,
+    dns_active: bool,
     dns_check: Option<Instant>,
 }
 
@@ -37,9 +40,11 @@ impl<'a> Monitor<'a> {
             cancel,
             next: now + REGULAR,
             failures: 0,
+            api_failures: 0,
             slow: false,
             compare_after: now,
             split_dns: tun && plan.separate_dns(settings),
+            dns_active: false,
             dns_check: None,
         }
     }
@@ -48,27 +53,57 @@ impl<'a> Monitor<'a> {
         self.cancel.load(Ordering::Acquire)
     }
 
+    // Зависание проверяем сразу после первого тайм-аута HTTPS. При живом API
+    // ядра или успешном HTTPS оставляем процесс и все соединения на месте.
+    fn check_api(&mut self) {
+        if self.failures == 0 || self.stopped() || self.ctl.ready() {
+            self.api_failures = 0;
+        } else {
+            self.api_failures = self.api_failures.saturating_add(1);
+        }
+    }
+
+    pub fn unresponsive(&self) -> bool {
+        self.api_failures >= 2
+    }
+
     // Проверяем A-запись хоста из настроек через сам DNS-клиент ядра.
     // Если отдельный канал не работает, DoH остаётся внутри основного VPN.
     pub fn dns(&mut self, current: usize) {
         if self.split_dns && !self.stopped() {
-            let selected = self.ctl.set_dns_path(Some(&self.plan.0[current])).is_ok();
-            self.verify_dns(selected);
-        }
-    }
-
-    fn verify_dns(&mut self, selected: bool) {
-        if selected && self.ctl.check_dns(self.settings) {
-            self.dns_check = Some(Instant::now() + COOLDOWN);
-        } else if !self.stopped() {
-            self.dns_check = None;
-            if self.ctl.set_dns_path(None).is_err() {
-                self.dns_check = Some(Instant::now() + CONFIRM);
+            let link = self.plan.0.get(current);
+            if link.is_some_and(Plan::is_interactive) {
+                let selected = self.ctl.set_dns_path(link).is_ok();
+                self.verify_dns(selected);
+            } else {
+                let _ = self.ctl.set_dns_path(None);
+                self.dns_active = false;
+                self.dns_check = None;
             }
         }
     }
 
-    fn candidate(&self, current: usize, slow_ms: Option<u64>) -> Option<(usize, u64)> {
+    fn verify_dns(&mut self, selected: bool) {
+        if selected && self.ctl.check_dns(self.settings, self.cancel) {
+            self.dns_active = true;
+            self.dns_check = Some(Instant::now() + COOLDOWN);
+        } else if !self.stopped() {
+            if self.ctl.set_dns_path(None).is_err() {
+                self.dns_active = true;
+                self.dns_check = Some(Instant::now() + CONFIRM);
+            } else {
+                self.dns_active = false;
+                self.dns_check = Some(Instant::now() + COOLDOWN);
+            }
+        }
+    }
+
+    fn candidate(
+        &self,
+        current: usize,
+        slow_ms: Option<u64>,
+        pending: Option<PendingProbe>,
+    ) -> Option<(usize, u64)> {
         let url = &self.settings.probe;
         if !self.plan.same_server_grpc() {
             // На назначенный владельцем резерв переходим только при отказе.
@@ -79,9 +114,9 @@ impl<'a> Monitor<'a> {
         }
         let index = 1 - current;
         let link = &self.plan.0[index];
-        let ms = self
-            .ctl
-            .timed_probe(link, url, self.cancel, D::from_secs(4))
+        let ms = pending
+            .unwrap_or_else(|| self.ctl.start_probe(link, url, GRPC_TIMEOUT))
+            .wait(self.cancel)
             .ok()?;
         if self.stopped() || slow_ms.is_some_and(|old| !worth_switching(old, ms)) {
             return None;
@@ -97,13 +132,25 @@ impl<'a> Monitor<'a> {
             return None;
         }
         let grpc = self.plan.same_server_grpc();
-        let timeout = D::from_secs(if grpc { 4 } else { 10 });
-        let result = self.ctl.timed_probe(
-            &self.plan.0[current],
-            &self.settings.probe,
-            self.cancel,
-            timeout,
-        );
+        let timeout = if grpc { GRPC_TIMEOUT } else { D::from_secs(10) };
+        let start = |index: usize| {
+            self.ctl
+                .start_probe(&self.plan.0[index], &self.settings.probe, timeout)
+        };
+        let mut pending = None;
+        let active = start(current);
+        let can_speculate =
+            grpc && ((self.slow && Instant::now() >= self.compare_after) || self.failures > 0);
+        let result = if can_speculate {
+            // Только при повторной затяжной проверке. Пока ждём основной путь,
+            // проверяем второе соединение с тем же сервером. Маршрут не меняем
+            // до подтверждения обеих проб. Отдельный резерв здесь не участвует.
+            active.wait_with(self.cancel, D::from_millis(SLOW_MS), || {
+                pending = Some(start(1 - current));
+            })
+        } else {
+            active.wait(self.cancel)
+        };
         if self.stopped() {
             return None;
         }
@@ -118,30 +165,38 @@ impl<'a> Monitor<'a> {
                 self.failures = 0;
                 let slow = grpc && ms >= SLOW_MS && Instant::now() >= self.compare_after;
                 if slow && self.slow {
-                    online = self.candidate(current, Some(ms));
+                    online = self.candidate(current, Some(ms), pending.take());
                     self.compare_after = Instant::now() + COOLDOWN;
                     self.slow = false;
                 } else {
                     self.slow = slow;
                 }
                 if online.is_none() && self.dns_check.is_some_and(|t| Instant::now() >= t) {
-                    self.verify_dns(true);
+                    if self.dns_active {
+                        self.verify_dns(true);
+                    } else {
+                        self.dns(current);
+                    }
                 }
             }
             Err(_) => {
                 self.slow = false;
                 self.failures = self.failures.saturating_add(1);
-                if self.failures == 1 {
+                let speculative = pending.take();
+                if self.failures == 1 && speculative.is_none() {
                     let _ = self.tx.send(Event::Alert(
                         "Нет ответа HTTPS. Повторная проверка через 3 с.".into(),
                     ));
-                } else if let Some(path) = self.candidate(current, None) {
+                } else if let Some(path) = self.candidate(current, None, speculative) {
                     online = Some(path);
                     self.failures = 0;
                     self.compare_after = Instant::now() + COOLDOWN;
                 }
             }
         }
+        // Гарантируем, что спекулятивная проба не останется незадействованной.
+        debug_assert!(pending.is_none() || self.failures == 0);
+        self.check_api();
         self.next = Instant::now()
             + match self.failures {
                 0 if self.slow => CONFIRM,
@@ -164,9 +219,102 @@ mod tests {
     use super::*;
 
     #[test]
+    fn backup_probe_is_lazy_and_can_finish_before_a_slow_primary() {
+        let cancel = AtomicBool::new(false);
+        let trial = |rx| PendingProbe {
+            recv: rx,
+            started: Instant::now(),
+            timeout: D::from_secs(2),
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send((true, 51)).unwrap();
+        let healthy = trial(rx);
+        assert_eq!(
+            healthy
+                .wait_with(&cancel, D::from_millis(10), || panic!("лишняя проба"))
+                .unwrap(),
+            51
+        );
+
+        // Канал имитирует подтверждение задержки. Резервный замер завершается
+        // до получения основного. Единственное решение принимается после обоих.
+        let (tx, rx) = mpsc::channel();
+        let slow = trial(rx);
+        let mut pending = None;
+        let current = slow
+            .wait_with(&cancel, D::from_millis(15), || {
+                let (alt_tx, alt_rx) = mpsc::channel();
+                pending = Some(trial(alt_rx));
+                alt_tx.send((true, 180)).unwrap();
+                tx.send((true, 2400)).unwrap();
+            })
+            .unwrap();
+        let alternative = pending.unwrap().wait(&cancel).unwrap();
+        assert!(worth_switching(current, alternative));
+        cancel.store(true, Ordering::Release);
+        let (_, rx) = mpsc::channel();
+        assert!(trial(rx)
+            .wait_with(&cancel, D::ZERO, || panic!("проба отменена"))
+            .is_err());
+    }
+
+    #[test]
     fn slow_path_needs_a_clear_improvement() {
         assert!(worth_switching(1900, 180));
         assert!(!worth_switching(1900, 1000));
         assert!(!worth_switching(6000, 2000));
+    }
+
+    #[test]
+    fn restart_requires_repeated_https_and_api_failures() {
+        let mut ctl = Control::new(0).unwrap();
+        // Недоступный служебный порт без обращения к работающему ядру.
+        ctl.api = 0;
+        let plan = Plan(vec![]);
+        let settings = Settings::default();
+        let (tx, _rx) = mpsc::channel();
+        let stopped = AtomicBool::new(false);
+        let mut monitor = Monitor::new(&ctl, &plan, &settings, false, &tx, &stopped);
+        for failures in [0, 0, 1, 0, 1] {
+            monitor.failures = failures;
+            monitor.check_api();
+            assert!(!monitor.unresponsive());
+        }
+        // Два подряд отказа /version после тайм-аута HTTPS вызывают перезапуск.
+        monitor.failures = 2;
+        monitor.check_api();
+        assert!(monitor.unresponsive());
+        monitor.failures = 0;
+        monitor.check_api();
+        assert!(!monitor.unresponsive());
+    }
+
+    #[test]
+    fn dns_fallback_reschedules_cooldown() {
+        let mut ctl = Control::new(0).unwrap();
+        ctl.api = 0;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        ctl.api = port;
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+            );
+        });
+        let plan = Plan(vec![]);
+        let settings = Settings::default();
+        let (tx, _rx) = mpsc::channel();
+        let stopped = AtomicBool::new(false);
+        let mut monitor = Monitor::new(&ctl, &plan, &settings, false, &tx, &stopped);
+        monitor.dns_active = true;
+        monitor.verify_dns(false);
+        server.join().unwrap();
+        assert!(!monitor.dns_active);
+        let next = monitor.dns_check.expect("fallback must reschedule check");
+        assert!(next > Instant::now() + D::from_secs(30));
     }
 }

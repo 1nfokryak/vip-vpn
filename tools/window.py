@@ -6,8 +6,6 @@ from PIL import Image
 
 root=pathlib.Path(__file__).resolve().parents[1]
 qa=root/"target"/"qa"
-qa.mkdir(parents=True,exist_ok=True)
-os.chdir(root)
 u=c.WinDLL("user32",use_last_error=True)
 g=c.WinDLL("gdi32",use_last_error=True)
 u.SetProcessDPIAware()
@@ -23,6 +21,7 @@ def fn(lib,name,restype,*args):
     f.restype=restype
     return f
 find=fn(u,"FindWindowW",H,S,S)
+find_next=fn(u,"FindWindowExW",H,H,H,S,S)
 get=fn(u,"GetDlgItem",H,H,I)
 send=fn(u,"SendMessageW",L,H,U,L,L)
 post=fn(u,"PostMessageW",I,H,U,L,L)
@@ -40,13 +39,36 @@ width=fn(u,"GetClientRect",I,H,P)
 release=fn(u,"ReleaseDC",I,H,H)
 ddc=fn(g,"DeleteDC",I,H)
 delete=fn(g,"DeleteObject",I,H)
-CLASS="MistManager.VipVPN.1"
-DIALOG="MistManager.VipVPN.Dialog"
+BASE_CLASS="MistManager.VipVPN.1"
+BASE_DIALOG="MistManager.VipVPN.Dialog"
+
+def instance_suffix(suffix=None):
+    raw=os.environ.get("VIP_VPN_INSTANCE_SUFFIX","") if suffix is None else suffix
+    return raw.strip()
+
+def window_class(suffix=None):
+    suf=instance_suffix(suffix)
+    return f"{BASE_CLASS}.{suf}" if suf else BASE_CLASS
+
+def dialog_class(suffix=None):
+    suf=instance_suffix(suffix)
+    return f"{BASE_DIALOG}.{suf}" if suf else BASE_DIALOG
+
+CLASS=window_class()
+DIALOG=dialog_class()
 owned=fn(u,"GetWindow",H,H,U)
 getpid=fn(u,"GetWindowThreadProcessId",U,H,P)
 def dialog(hwnd):
-    win=find(DIALOG,None)
-    return win if win and owned(win,4)==hwnd else None
+    candidates=(dialog_class(),BASE_DIALOG) if instance_suffix() else (BASE_DIALOG,)
+    seen=set()
+    for cls in candidates:
+        if cls in seen:continue
+        seen.add(cls)
+        win=find_next(None,None,cls,None)
+        while win:
+            if owned(win,4)==hwnd:return win
+            win=find_next(None,win,cls,None)
+    return None
 
 def current(hwnd):
     return dialog(hwnd) or hwnd
@@ -111,32 +133,63 @@ def until(f,seconds=4):
         time.sleep(.015)
     raise RuntimeError("Ожидание элемента истекло")
 def capture(hwnd,name):
+    qa.mkdir(parents=True,exist_ok=True)
     r=t.RECT()
     assert width(hwnd,c.byref(r))
     w,h=r.right,r.bottom
     dc=getdc(hwnd)
-    mem=dcnew(dc)
-    bmp=bmpnew(dc,w,h)
-    old=select(mem,bmp)
-    assert grab(hwnd,mem,2)
-    select(mem,old)
-    info=(c.c_int*12)(40,w,-h,0x200001,0,w*h*4,0,0,0,0,0,0)
-    buf=c.create_string_buffer(w*h*4)
-    assert getbits(mem,bmp,0,h,buf,c.byref(info),0)
-    img=Image.frombytes("RGB",(w,h),buf.raw,"raw","BGRX")
-    img.save(qa/(name+".png"))
-    delete(bmp);ddc(mem);release(hwnd,dc)
-    print("Кадр",name,w,h)
-    return img
+    if not dc:
+        raise RuntimeError("GetDC failed")
+    mem=None
+    bmp=None
+    old=None
+    try:
+        mem=dcnew(dc)
+        if not mem:
+            raise RuntimeError("CreateCompatibleDC failed")
+        bmp=bmpnew(dc,w,h)
+        if not bmp:
+            raise RuntimeError("CreateCompatibleBitmap failed")
+        old=select(mem,bmp)
+        assert grab(hwnd,mem,2)
+        if old:
+            select(mem,old)
+            old=None
+        info=(c.c_int*12)(40,w,-h,0x200001,0,w*h*4,0,0,0,0,0,0)
+        buf=c.create_string_buffer(w*h*4)
+        assert getbits(mem,bmp,0,h,buf,c.byref(info),0)
+        img=Image.frombytes("RGB",(w,h),buf.raw,"raw","BGRX")
+        img.save(qa/(name+".png"))
+        print("Кадр",name,w,h)
+        return img
+    finally:
+        if old and mem:select(mem,old)
+        if bmp:delete(bmp)
+        if mem:ddc(mem)
+        release(hwnd,dc)
 def value(ctrl):
     a=c.create_unicode_buffer(65536)
     gettext(ctrl,a,len(a))
     return a.value
 
 if __name__=="__main__":
-    hwnd=until(lambda:find(CLASS,None))
-    print("Окно",value(hwnd),hwnd,"visible",visible(hwnd))
-    for arg in sys.argv[1:]:
+    raw_args=sys.argv[1:]
+    allow_live="--allow-live" in raw_args
+    actions=[a for a in raw_args if a!="--allow-live"]
+    is_live=not instance_suffix()
+    destructive=("button","set","close")
+    if is_live and not allow_live:
+        for arg in actions:
+            op,_,_=arg.partition(":")
+            if op in destructive:
+                raise SystemExit(
+                    f"Операция '{op}' на активном окне {CLASS} заблокирована. "
+                    "Задайте VIP_VPN_INSTANCE_SUFFIX для изолированного QA или передайте --allow-live."
+                )
+    cls=window_class()
+    hwnd=until(lambda:find(cls,None))
+    print("Окно",value(hwnd),hwnd,"visible",visible(hwnd),"class",cls)
+    for arg in actions:
         op,_,val=arg.partition(":")
         if op=="shot":capture(current(hwnd),val)
         elif op=="button":
@@ -173,7 +226,7 @@ if __name__=="__main__":
             assert ctrl
             post(ctrl,0xf5,0,0)
             until(lambda:enabled(hwnd))
-        elif op=="exit":until(lambda:not find(CLASS,None))
+        elif op=="exit":until(lambda:not find(cls,None))
         elif op=="pause":time.sleep(float(val))
         elif op=="has":assert get(current(hwnd),int(val))
         elif op=="read":

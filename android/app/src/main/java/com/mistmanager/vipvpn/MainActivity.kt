@@ -25,8 +25,10 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -34,6 +36,7 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import com.mistmanager.vipvpn.core.UpdateManager
 import com.mistmanager.vipvpn.engine.VipVpnService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -45,7 +48,6 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
 
     private var pendingStartProfileIndex: Int? = null
-    private var pendingExportJson: String? = null
 
     private val vpnPrepareLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -88,8 +90,8 @@ class MainActivity : ComponentActivity() {
     private val createDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
-        val content = pendingExportJson
-        pendingExportJson = null
+        val content = viewModel.pendingExportJson
+        viewModel.pendingExportJson = null
         if (uri != null && content != null) {
             writeExportToUri(uri, content)
         }
@@ -97,6 +99,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (savedInstanceState != null && savedInstanceState.containsKey(KEY_PENDING_START_PROFILE_INDEX)) {
+            pendingStartProfileIndex = savedInstanceState.getInt(KEY_PENDING_START_PROFILE_INDEX)
+        }
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
@@ -121,7 +127,12 @@ class MainActivity : ComponentActivity() {
         }
 
         viewModel.checkOneShotProvisioningImport()
-        handleIntent(intent)
+        if (savedInstanceState == null) handleIntent(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingStartProfileIndex?.let { outState.putInt(KEY_PENDING_START_PROFILE_INDEX, it) }
     }
 
     override fun onResume() {
@@ -138,29 +149,31 @@ class MainActivity : ComponentActivity() {
 
     private fun observeEffects() {
         lifecycleScope.launch {
-            viewModel.effects.collect { effect ->
-                when (effect) {
-                    is UiEffect.RequestStartVpn -> beginStartVpnFlow(effect.profileIndex)
-                    UiEffect.StopVpn -> startService(VipVpnService.stopIntent(this@MainActivity))
-                    UiEffect.OpenFileImport -> openFileLauncher.launch(
-                        arrayOf("application/json", "text/plain", "*/*"),
-                    )
-                    UiEffect.OpenQrImageImport -> openQrImageLauncher.launch(
-                        arrayOf("image/*"),
-                    )
-                    is UiEffect.ExportJson -> {
-                        pendingExportJson = effect.content
-                        createDocumentLauncher.launch(effect.suggestedName)
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.effects.collect { effect ->
+                    when (effect) {
+                        is UiEffect.RequestStartVpn -> beginStartVpnFlow(effect.profileIndex)
+                        UiEffect.StopVpn -> startService(VipVpnService.stopIntent(this@MainActivity))
+                        UiEffect.OpenFileImport -> openFileLauncher.launch(
+                            arrayOf("application/json", "text/plain", "*/*"),
+                        )
+                        UiEffect.OpenQrImageImport -> openQrImageLauncher.launch(
+                            arrayOf("image/*"),
+                        )
+                        is UiEffect.ExportJson -> {
+                            viewModel.pendingExportJson = effect.content
+                            createDocumentLauncher.launch(effect.suggestedName)
+                        }
+                        UiEffect.OpenAlwaysOnVpnSettings -> openAlwaysOnVpnSettings()
+                        UiEffect.OpenUsageAccessSettings -> openUsageAccessSettings()
+                        UiEffect.ResumeFromPause -> ContextCompat.startForegroundService(
+                            this@MainActivity,
+                            VipVpnService.resumeIntent(this@MainActivity),
+                        )
+                        is UiEffect.CopyText -> copyToClipboard(effect.label, effect.text)
+                        is UiEffect.OpenUrl -> openExternalUrl(effect.url)
+                        is UiEffect.InstallApk -> installApk(effect.apkPath)
                     }
-                    UiEffect.OpenAlwaysOnVpnSettings -> openAlwaysOnVpnSettings()
-                    UiEffect.OpenUsageAccessSettings -> openUsageAccessSettings()
-                    UiEffect.ResumeFromPause -> ContextCompat.startForegroundService(
-                        this@MainActivity,
-                        VipVpnService.resumeIntent(this@MainActivity),
-                    )
-                    is UiEffect.CopyText -> copyToClipboard(effect.label, effect.text)
-                    is UiEffect.OpenUrl -> openExternalUrl(effect.url)
-                    is UiEffect.InstallApk -> installApk(effect.apkPath)
                 }
             }
         }
@@ -201,7 +214,15 @@ class MainActivity : ComponentActivity() {
             Intent.ACTION_VIEW -> {
                 val uri = intent.data ?: return
                 when (uri.scheme?.lowercase()) {
-                    "content", "file" -> importTextFromUri(uri)
+                    "content" -> if (
+                        intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0 &&
+                        !uri.authority.equals("$packageName.fileprovider", ignoreCase = true)
+                    ) {
+                        importTextFromUri(uri, external = true)
+                    } else {
+                        viewModel.showError("Откройте файл через кнопку импорта в VIP VPN.")
+                    }
+                    "file" -> viewModel.showError("Откройте файл через кнопку импорта в VIP VPN.")
                     else -> viewModel.handleIncomingSharedOrDeepLink(uri.toString())
                 }
             }
@@ -214,7 +235,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun importTextFromUri(uri: Uri) {
+    private fun importTextFromUri(uri: Uri, external: Boolean = false) {
         lifecycleScope.launch {
             val text = withContext(Dispatchers.IO) {
                 runCatching {
@@ -237,12 +258,13 @@ class MainActivity : ComponentActivity() {
             }
             text.onSuccess { content ->
                 if (content != null) {
-                    viewModel.handleImportedText(content, sourceLabel = "файл")
+                    if (external) viewModel.handleIncomingSharedOrDeepLink(content)
+                    else viewModel.handleImportedText(content, sourceLabel = "файл")
                 } else {
                     viewModel.showError("Не удалось открыть файл.")
                 }
             }.onFailure { err ->
-                viewModel.showError(err.message ?: "Ошибка чтения файла.")
+                viewModel.showError(if (external) "Ошибка чтения файла." else err.message ?: "Ошибка чтения файла.")
             }
         }
     }
@@ -373,7 +395,15 @@ class MainActivity : ComponentActivity() {
     private fun installApk(apkPath: String) {
         val apkFile = File(apkPath)
         if (!apkFile.isFile) {
-            viewModel.showError("Файл обновления не найден.")
+            viewModel.onDownloadedApkMissing()
+            return
+        }
+        val verifiedFile = try {
+            UpdateManager.verifyApkSignatureAndMeta(this, apkFile)
+        } catch (err: Exception) {
+            runCatching { apkFile.delete() }
+            viewModel.onDownloadedApkMissing()
+            viewModel.showError(err.message ?: "Проверка подписи обновления не пройдена.")
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
@@ -395,7 +425,7 @@ class MainActivity : ComponentActivity() {
             val contentUri = FileProvider.getUriForFile(
                 this,
                 "${BuildConfig.APPLICATION_ID}.fileprovider",
-                apkFile,
+                verifiedFile,
             )
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(contentUri, "application/vnd.android.package-archive")
@@ -409,5 +439,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val MAX_IMPORT_BYTES = 1024 * 1024
+        private const val KEY_PENDING_START_PROFILE_INDEX = "pending_start_profile_index"
     }
 }

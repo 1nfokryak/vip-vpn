@@ -63,14 +63,18 @@ data class Settings(
         require(!ip.isLoopback && !ip.isUnspecified && !ip.isMulticast) {
             "Укажите внешний DNS-сервер."
         }
+        require(probe.isNotEmpty() && !probe.hasControlChars() && probe.none { it.isWhitespace() }) {
+            "Введите HTTPS-адрес для проверки без пробелов и управляющих символов."
+        }
         val url = parseUrl(probe)
             ?: throw IllegalArgumentException("Введите HTTPS-адрес для проверки.")
         require(
             url.scheme == "https" &&
                 url.host.isNotEmpty() &&
                 url.username.isEmpty() &&
-                url.password == null
-        ) { "Нужен адрес HTTPS без логина и пароля." }
+                url.password == null &&
+                (url.port == null || url.port in 1..65535)
+        ) { "Нужен адрес HTTPS без логина и пароля и с допустимым портом." }
         reserve?.let { id ->
             require(id.size == 32 && id.all { it in 0..255 }) {
                 "Неверный формат резервного ключа."
@@ -172,6 +176,60 @@ data class ConfigBundle(
     val settings: Settings = Settings(),
     val profiles: List<Profile> = emptyList(),
 )
+
+// Не data class: текст с ключами не должен попадать в toString и в состояние UI.
+internal class IncomingImport private constructor(val text: String, val count: Int, val summary: String) {
+    companion object {
+        fun preview(raw: String, strict: Boolean): IncomingImport {
+            val text = raw.trim()
+            val bundle = if (BundleCodec.isBundleText(text)) BundleCodec.parse(text) else null
+            val profiles = bundle?.profiles ?: ProfileParser.parseList(text).also { list ->
+                list.forEach { ProfileParser.parse(it.key).checkSecurity(strict) }
+            }
+            val parsedProfiles = profiles.map { p -> p to ProfileParser.parse(p.key) }
+            val summary = buildString {
+                append("Разрешить импорт из другого приложения?")
+                if (parsedProfiles.isNotEmpty()) {
+                    append("\nИзменится выбранный сервер.")
+                    append("\n\nПрофили (${parsedProfiles.size}):")
+                    parsedProfiles.take(10).forEach { (p, ep) ->
+                        append("\n• ${p.name} — ${ep.protocol} (${ep.server}:${ep.port})")
+                        ep.warning?.let { w -> append("\n  ! $w") }
+                    }
+                    if (parsedProfiles.size > 10) {
+                        append("\n… и ещё ${parsedProfiles.size - 10}")
+                    }
+                }
+                bundle?.settings?.let { settings ->
+                    val routes = settings.routes
+                    val directCount = routes.rules.count { it.path == RoutePath.Direct }
+                    append("\n\nНастройки из конфигурации:")
+                    append("\n• Режим: ${settings.mode.label}")
+                    append("\n• DNS: ${settings.dns} (DoH: ${if (settings.secureDns) "вкл" else "выкл"})")
+                    append("\n• Проверка: ${settings.probe}")
+                    append("\n• Блокировка сети (ПК): ${if (settings.networkLock) "вкл" else "выкл"}")
+                    append("\n• Строгая проверка: ${if (settings.strict) "вкл" else "выкл"}")
+                    append("\n• Автопауза: ${if (settings.autoPause) "вкл" else "выкл"}")
+                    append("\n• Маршрутов: ${routes.rules.size} (напрямую: $directCount)")
+                    append(if (routes.default == RoutePath.Vpn) "\nПо умолчанию через VPN." else "\nПо умолчанию напрямую.")
+                    if (!settings.strict) {
+                        append(
+                            if (strict) "\n! Внимание: конфигурация отключает строгую проверку защиты."
+                            else "\nСтрогая проверка выключена.",
+                        )
+                    }
+                    val strictViolations = parsedProfiles.count { (_, ep) -> ep.warning != null }
+                    if (strict && strictViolations > 0) {
+                        append("\n! Внимание: профилей с предупреждениями безопасности (нарушают текущую строгую проверку): $strictViolations.")
+                    }
+                    if (!settings.secureDns) append("\nШифрование DNS выключено.")
+                    if (settings.autoPause) append("\nВключится автопауза всего телефона.")
+                }
+            }
+            return IncomingImport(text, profiles.size, summary)
+        }
+    }
+}
 
 object BundleCodec {
     internal val json = Json {

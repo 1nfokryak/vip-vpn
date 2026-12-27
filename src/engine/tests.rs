@@ -8,6 +8,66 @@ fn local_endpoint(port: u16) -> Endpoint {
 }
 
 #[test]
+fn recovery_retries_failed_restarts_and_resets_after_stability() {
+    let mut calls = 0;
+    let mut delays = Vec::new();
+    let result = with_recovery(
+        true,
+        || {
+            calls += 1;
+            match calls {
+                1 => Ok(Some(D::from_secs(3))),
+                2 | 3 | 5 | 6 => bail!("Временная ошибка проверки."),
+                4 => Ok(Some(D::from_secs(300))),
+                7 => Ok(None),
+                _ => panic!("Лишний запуск"),
+            }
+        },
+        |delay| {
+            delays.push(delay);
+            true
+        },
+    );
+    assert!(result.is_ok());
+    assert_eq!(calls, 7);
+    assert_eq!(
+        delays,
+        [
+            D::from_secs(2),
+            D::from_secs(5),
+            D::from_secs(10),
+            D::from_secs(2),
+            D::from_secs(5),
+            D::from_secs(10),
+        ]
+    );
+}
+
+#[test]
+fn recovery_respects_limit_disable_cancel_and_initial_error() {
+    for (enabled, expected_calls) in [(true, 4), (false, 1)] {
+        let mut calls = 0;
+        let result = with_recovery(
+            enabled,
+            || {
+                calls += 1;
+                Ok(Some(D::from_secs(4)))
+            },
+            |_| true,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, expected_calls);
+    }
+    assert!(with_recovery(true, || Ok(Some(D::ZERO)), |_| false).is_ok());
+    assert!(with_recovery(
+        true,
+        || bail!("Некорректная конфигурация."),
+        |_| panic!("Повтор первого запуска не нужен")
+    )
+    .is_err());
+}
+
+#[test]
 fn tls_record_retry_on_loopback() {
     let exe = verify().unwrap();
     for reality in [false, true] {
@@ -23,7 +83,9 @@ fn tls_record_retry_on_loopback() {
         let ctl = Control::new(0).unwrap();
         let plan = Plan::new(&Endpoint::parse(&target).unwrap(), None, &s);
         let cancel = AtomicBool::new(false);
-        let _core = ctl.start(&exe, &plan, &s, false, &cancel).unwrap();
+        let _core = ctl
+            .start(&exe.path, &plan, &s, false, true, 0, &cancel)
+            .unwrap();
         for link in &plan.0 {
             let count = thread::scope(|scope| {
                 let result = scope.spawn(|| ctl.probe_link(link, &s.probe, &cancel));
@@ -102,9 +164,10 @@ fn grpc_retry_preserves_open_streams_only_for_the_same_profile() {
     let key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=test");
     let endpoint = Endpoint::parse(&key).unwrap();
     let settings = Settings::default();
+    let core = verify().unwrap();
     for (backup, interrupt) in [(None, false), (Some(local_endpoint(9011)), true)] {
         let plan = Plan::new(&endpoint, backup.as_ref(), &settings);
-        let cfg = control.config(&plan, &settings, true);
+        let cfg = control.config(&plan, &settings, true, 0);
         let selector = cfg["outbounds"]
             .as_array()
             .unwrap()
@@ -119,25 +182,24 @@ fn grpc_retry_preserves_open_streams_only_for_the_same_profile() {
         assert!(!selector["outbounds"].to_string().contains("direct"));
         let dns_path = &cfg["dns"]["servers"][1];
         assert_eq!(dns_path["type"], "https");
-        if interrupt {
-            assert_eq!(dns_path["detour"], "vip");
-        } else {
-            assert_eq!(dns_path["detour"], "vip-interactive");
-            let outputs = cfg["outbounds"].as_array().unwrap();
-            let find = |tag: &str| outputs.iter().find(|ob| ob["tag"] == tag).unwrap();
-            assert_eq!(
-                find("vip-interactive")["outbounds"],
-                json!(["vip", "interactive-link-0", "interactive-link-1"])
-            );
-            for link in &plan.0 {
-                let mut expected = find(&link.tag).clone();
-                let dns = format!("interactive-{}", link.tag);
-                expected["tag"] = json!(dns);
-                assert!(find(&dns) == &expected);
-            }
+        // vip-interactive отделён от наличия резерва: для gRPC-основного канала
+        // он включён в обоих случаях, а интерактивные копии создаются только для
+        // самих gRPC/HTTP-путей основного сервера.
+        assert_eq!(dns_path["detour"], "vip-interactive");
+        let outputs = cfg["outbounds"].as_array().unwrap();
+        let find = |tag: &str| outputs.iter().find(|ob| ob["tag"] == tag).unwrap();
+        assert_eq!(
+            find("vip-interactive")["outbounds"],
+            json!(["vip", "interactive-link-0", "interactive-link-1"])
+        );
+        for link in plan.0.iter().filter(|l| Plan::is_interactive(l)) {
+            let mut expected = find(&link.tag).clone();
+            let dns = format!("interactive-{}", link.tag);
+            expected["tag"] = json!(dns);
+            assert!(find(&dns) == &expected);
         }
-        let mut check = Process::spawn(&verify().unwrap(), "check", &cfg).unwrap();
-        assert!(check.child.wait().unwrap().success());
+        let mut check = Process::spawn(&core.path, "check", &cfg).unwrap();
+        assert!(check.wait().unwrap());
     }
 }
 
@@ -157,7 +219,7 @@ fn encrypted_dns_and_dedicated_health_path() {
     let main = Endpoint::parse(&keys[0]).unwrap();
     let other = Endpoint::parse(&keys[11]).unwrap();
     let plan = Plan::new(&main, Some(&other), &s);
-    let cfg = control.config(&plan, &s, true);
+    let cfg = control.config(&plan, &s, true, 0);
     assert_eq!(cfg["dns"]["final"], "via-vip");
     assert_eq!(cfg["dns"]["servers"][0]["type"], "https");
     assert_eq!(
@@ -177,18 +239,23 @@ fn encrypted_dns_and_dedicated_health_path() {
     );
     assert_eq!(cfg["route"]["rules"][0]["inbound"], "health");
     assert_eq!(cfg["route"]["final"], "direct");
+    // В Windows strict_route с адресом только IPv4 блокирует внешний
+    // обход по IPv6, а hijack добавляет фильтры для DNS в обоих семействах.
+    assert_eq!(cfg["inbounds"][2]["auto_route"], true);
     assert_eq!(cfg["inbounds"][2]["strict_route"], true);
+    assert_eq!(cfg["inbounds"][2]["dns_mode"], "hijack");
     assert_eq!(cfg["inbounds"][2]["stack"], "gvisor");
     assert_eq!(cfg["inbounds"][2]["address"], json!(["172.30.250.1/30"]));
     assert_eq!(cfg["dns"]["strategy"], "ipv4_only");
     assert_eq!(cfg["dns"]["servers"][2]["type"], "hosts");
     assert_eq!(cfg["dns"]["rules"][0]["domain"], json!(["localhost"]));
     assert_eq!(plan.0.len(), 3);
-    let mut check = Process::spawn(&verify().unwrap(), "check", &cfg).unwrap();
-    assert!(check.child.wait().unwrap().success());
+    let core = verify().unwrap();
+    let mut check = Process::spawn(&core.path, "check", &cfg).unwrap();
+    assert!(check.wait().unwrap());
     s.secure_dns = false;
     s.tls_retry = false;
-    let cfg = control.config(&Plan::new(&main, None, &s), &s, true);
+    let cfg = control.config(&Plan::new(&main, None, &s), &s, true, 0);
     assert_eq!(cfg["dns"]["servers"][0]["type"], "local");
     assert_eq!(cfg["dns"]["servers"][1]["type"], "tcp");
     assert!(!cfg.to_string().contains("record_fragment"));
@@ -219,7 +286,7 @@ fn switching_grpc_selector_keeps_existing_tcp_stream() {
     let endpoint = Endpoint::parse(&key).unwrap();
     let settings = Settings::default();
     let plan = Plan::new(&endpoint, None, &settings);
-    let mut cfg = ctl.config(&plan, &settings, false);
+    let mut cfg = ctl.config(&plan, &settings, false, 0);
     // Проверяем поведение селектора реального ядра без внешнего трафика.
     // Вместо двух удалённых выходов используются два локальных приёмника.
     let listener = || {
@@ -232,7 +299,7 @@ fn switching_grpc_selector_keeps_existing_tcp_stream() {
     for (i, target) in targets.iter().enumerate() {
         let port = target.local_addr().unwrap().port();
         let (relay, local) = relay_process(
-            &exe,
+            &exe.path,
             json!([{
                 "action":"route","outbound":"deliver","override_address":"127.0.0.1","override_port":port
             }]),
@@ -241,7 +308,7 @@ fn switching_grpc_selector_keeps_existing_tcp_stream() {
         cfg["outbounds"][i] = local.outbound;
         cfg["outbounds"][i]["tag"] = json!(plan.0[i].tag);
     }
-    let mut core = Process::spawn(&exe, "run", &cfg).unwrap();
+    let mut core = Process::spawn(&exe.path, "run", &cfg).unwrap();
     for _ in 0..80 {
         if ctl.stats().is_some() {
             break;
@@ -286,12 +353,10 @@ fn game_udp_web_quic_and_direct_take_their_own_paths() {
     let ctl = Control::new(0).unwrap();
     let mut s = Settings::default();
     s.routes.default = Path::Direct;
-    s.routes.insert("127.0.0.0/8", Path::Vpn).unwrap();
-    s.routes.insert("127.0.0.1/32", Path::Direct).unwrap();
     let key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=test");
     let endpoint = Endpoint::parse(&key).unwrap();
     let plan = Plan::new(&endpoint, None, &s);
-    let mut cfg = ctl.config(&plan, &s, true);
+    let mut cfg = ctl.config(&plan, &s, true, 0);
     // Убираем TUN до запуска. Три входа и три приёмника только на loopback.
     let targets: Vec<_> = (0..3)
         .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
@@ -320,11 +385,18 @@ fn game_udp_web_quic_and_direct_take_their_own_paths() {
     }
     cfg["inbounds"] = json!(inputs);
     cfg["route"]["auto_detect_interface"] = json!(false);
-    cfg["route"]["rules"] = json!(s.routes.compile(false, Some("vip-interactive")));
+    let mut test_rules = vec![
+        json!({"ip_cidr":["127.0.0.1/32"],"action":"route","outbound":"direct"}),
+        json!({"ip_cidr":["127.0.0.0/8"],"network":"udp","port":443,"action":"route","outbound":"vip"}),
+        json!({"ip_cidr":["127.0.0.0/8"],"network":"udp","action":"route","outbound":"vip-interactive"}),
+        json!({"ip_cidr":["127.0.0.0/8"],"action":"route","outbound":"vip"}),
+    ];
+    test_rules.extend(s.routes.compile(false, Some("vip-interactive")));
+    cfg["route"]["rules"] = json!(test_rules);
     let mut relays = vec![];
     for (i, tag) in ["interactive-link-0", "link-0"].iter().enumerate() {
         let (relay, mut local) = relay_process(
-            &exe,
+            &exe.path,
             json!([{"network":"udp","action":"route",
             "outbound":"deliver","override_address":"127.0.0.1","override_port":ports[i]}]),
         );
@@ -338,7 +410,7 @@ fn game_udp_web_quic_and_direct_take_their_own_paths() {
             .unwrap() = local.outbound;
     }
     drop(listeners);
-    let mut core = Process::spawn(&exe, "run", &cfg).unwrap();
+    let mut core = Process::spawn(&exe.path, "run", &cfg).unwrap();
     for _ in 0..80 {
         if ctl.stats().is_some() {
             break;
@@ -372,25 +444,36 @@ fn real_split_routing_and_selector() {
     direct.set_nonblocking(true).unwrap();
     vpn.set_nonblocking(true).unwrap();
     let (_relay, main) = relay_process(
-        &exe,
+        &exe.path,
         json!([{"action":"route","outbound":"deliver",
         "network":"tcp","override_address":"127.0.0.1","override_port":vip_port}]),
     );
     let mut s = Settings::default();
-    s.routes
-        .insert("test.example\n127.0.0.1", Path::Direct)
-        .unwrap();
-    s.routes
-        .insert("=via.test.example\n127.0.0.0/8", Path::Vpn)
-        .unwrap();
+    s.routes.insert("test.example", Path::Direct).unwrap();
+    s.routes.insert("=via.test.example", Path::Vpn).unwrap();
     let ctl = Control::new(0).unwrap();
     let plan = Plan::new(&main, None, &s);
-    let mut cfg = ctl.config(&plan, &s, false);
+    let mut cfg = ctl.config(&plan, &s, false, 0);
+    // Пользовательские правила запрещают loopback; для стенда добавляем
+    // loopback-правила напрямую в скомпилированную таблицу ядра.
+    let rules = cfg["route"]["rules"].as_array_mut().unwrap();
+    let private_idx = rules
+        .iter()
+        .position(|r| r["ip_is_private"] == true)
+        .unwrap();
+    rules.insert(
+        private_idx,
+        json!({"ip_cidr":["127.0.0.0/8"],"action":"route","outbound":"vip"}),
+    );
+    rules.insert(
+        private_idx,
+        json!({"ip_cidr":["127.0.0.1/32"],"action":"route","outbound":"direct"}),
+    );
     // Эти два фиктивных домена разрешаются внутри тестового ядра. Сокеты
     // принимают разные запросы, поэтому проверяется маршрут самого пакета.
     cfg["dns"]["servers"][1] = json!({"type":"hosts","tag":"via-vip","predefined":{
         "test.example":"127.0.0.1","direct.test.example":"127.0.0.1"}});
-    let mut core = Process::spawn(&exe, "run", &cfg).unwrap();
+    let mut core = Process::spawn(&exe.path, "run", &cfg).unwrap();
     for _ in 0..80 {
         if ctl.stats().is_some() {
             break;
@@ -451,12 +534,12 @@ fn windows_process_route_on_loopback() {
             .unwrap();
         let ctl = Control::new(0).unwrap();
         let plan = Plan::new(&main, None, &s);
-        let mut cfg = ctl.config(&plan, &s, false);
+        let mut cfg = ctl.config(&plan, &s, false, 0);
         // Используем доменное имя, чтобы сработало именно правило процесса,
         // а не автоматический обход частных адресов (ip_is_private -> direct).
         cfg["dns"]["servers"][1] = json!({"type":"hosts","tag":"via-vip","predefined":{
             "process-check.example":"127.0.0.1"}});
-        let mut core = Process::spawn(&exe, "run", &cfg).unwrap();
+        let mut core = Process::spawn(&exe.path, "run", &cfg).unwrap();
         for _ in 0..80 {
             if ctl.stats().is_some() {
                 break;
@@ -499,7 +582,7 @@ fn private_ip_bypasses_process_vpn_rule() {
     direct.set_nonblocking(true).unwrap();
     vpn.set_nonblocking(true).unwrap();
     let (_relay, main) = relay_process(
-        &exe,
+        &exe.path,
         json!([{"action":"route","outbound":"deliver",
         "network":"tcp","override_address":"127.0.0.1","override_port":vip_port}]),
     );
@@ -512,7 +595,15 @@ fn private_ip_bypasses_process_vpn_rule() {
     let ctl = Control::new(0).unwrap();
     let plan = Plan::new(&main, None, &s);
     let mut core = ctl
-        .start(&exe, &plan, &s, false, &AtomicBool::new(false))
+        .start(
+            &exe.path,
+            &plan,
+            &s,
+            false,
+            true,
+            0,
+            &AtomicBool::new(false),
+        )
         .unwrap();
     assert!(core.running() && ctl.stats().is_some());
     let mut c = TcpStream::connect(("127.0.0.1", ctl.port)).unwrap();
@@ -540,14 +631,16 @@ fn private_ip_bypasses_process_vpn_rule() {
 #[ignore = "Два локальных узла и проверка HTTPS при отказе основного"]
 fn real_failover_with_direct_default() {
     let exe = verify().unwrap();
-    let (mut first, primary) = relay_process(&exe, json!([]));
-    let (_second, backup) = relay_process(&exe, json!([]));
+    let (mut first, primary) = relay_process(&exe.path, json!([]));
+    let (_second, backup) = relay_process(&exe.path, json!([]));
     let mut s = Settings::default();
     s.routes.default = crate::routing::Path::Direct;
     let ctl = Control::new(0).unwrap();
     let plan = Plan::new(&primary, Some(&backup), &s);
     let cancel = AtomicBool::new(false);
-    let mut core = ctl.start(&exe, &plan, &s, false, &cancel).unwrap();
+    let mut core = ctl
+        .start(&exe.path, &plan, &s, false, true, 0, &cancel)
+        .unwrap();
     assert_eq!(ctl.choose(&plan, &s.probe, 0, false, &cancel).unwrap().0, 0);
     first.stop();
     assert!(ctl.probe_link(&plan.0[0], &s.probe, &cancel).is_err());
@@ -558,7 +651,7 @@ fn real_failover_with_direct_default() {
     let r = ctl
         .agent
         .get(&query)
-        .set("Authorization", &format!("Bearer {}", ctl.secret))
+        .set("Authorization", &format!("Bearer {}", ctl.secret.as_str()))
         .call()
         .unwrap();
     let selection: Value = serde_json::from_reader(r.into_reader()).unwrap();
@@ -566,7 +659,9 @@ fn real_failover_with_direct_default() {
     // При повторном запуске основной уже недоступен.
     core.stop();
     let ctl = Control::new(0).unwrap();
-    let _core = ctl.start(&exe, &plan, &s, false, &cancel).unwrap();
+    let _core = ctl
+        .start(&exe.path, &plan, &s, false, true, 0, &cancel)
+        .unwrap();
     assert_eq!(ctl.choose(&plan, &s.probe, 0, false, &cancel).unwrap().0, 1);
 }
 
@@ -574,10 +669,10 @@ fn real_failover_with_direct_default() {
 #[ignore = "Проверка DNS через HTTPS внутри локального Shadowsocks, без TUN"]
 fn real_dns_over_https() {
     let exe = verify().unwrap();
-    let (_relay, primary) = relay_process(&exe, json!([]));
+    let (_relay, primary) = relay_process(&exe.path, json!([]));
     let s = Settings::default();
     let ctl = Control::new(0).unwrap();
-    let mut cfg = ctl.config(&Plan::new(&primary, None, &s), &s, false);
+    let mut cfg = ctl.config(&Plan::new(&primary, None, &s), &s, false, 0);
     let port = port_available(0).unwrap();
     cfg["inbounds"].as_array_mut().unwrap().push(json!({
         "type":"direct","tag":"test-dns","listen":"127.0.0.1","listen_port":port,"network":"udp"}));
@@ -585,7 +680,7 @@ fn real_dns_over_https() {
         .as_array_mut()
         .unwrap()
         .insert(0, json!({"inbound":"test-dns","action":"hijack-dns"}));
-    let mut core = Process::spawn(&exe, "run", &cfg).unwrap();
+    let mut core = Process::spawn(&exe.path, "run", &cfg).unwrap();
     for _ in 0..80 {
         if ctl.stats().is_some() {
             break;
@@ -706,8 +801,9 @@ fn validate_supported_configs_with_real_core() {
                 &Plan::new(&e, None, &Settings::default()),
                 &Settings::default(),
                 tun,
+                0,
             );
-            let mut child = Command::new(&exe)
+            let mut child = Command::new(&exe.path)
                 .args(["check", "-c", "stdin"])
                 .stdin(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -765,7 +861,7 @@ fn local_pair() -> (Process, Process, Control) {
     let exe = verify().unwrap();
     let port = port_available(0).unwrap();
     let server = json!({"log":{"disabled":true},"inbounds":[{"type":"shadowsocks","listen":"127.0.0.1","listen_port":port,"method":"aes-128-gcm","password":"loopback-only"}],"outbounds":[{"type":"direct"}]});
-    let mut relay = Process::spawn(&exe, "run", &server).unwrap();
+    let mut relay = Process::spawn(&exe.path, "run", &server).unwrap();
     for _ in 0..60 {
         if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), D::from_millis(100)).is_ok() {
             break;
@@ -774,26 +870,47 @@ fn local_pair() -> (Process, Process, Control) {
     }
     assert!(relay.running());
     let e = Endpoint::parse(&format!("ss://aes-128-gcm:loopback-only@127.0.0.1:{port}")).unwrap();
-    let mut s = Settings::default();
-    s.routes
-        .insert("127.0.0.1", crate::routing::Path::Vpn)
-        .unwrap();
+    let s = Settings::default();
     let ctl = Control::new(0).unwrap();
-    let local = ctl
-        .start(
-            &exe,
-            &Plan::new(&e, None, &s),
-            &s,
-            false,
-            &AtomicBool::new(false),
-        )
+    let plan = Plan::new(&e, None, &s);
+    let mut cfg = ctl.config(&plan, &s, false, 0);
+    let rules = cfg["route"]["rules"].as_array_mut().unwrap();
+    let private_idx = rules
+        .iter()
+        .position(|r| r["ip_is_private"] == true)
         .unwrap();
+    rules.insert(
+        private_idx,
+        json!({"ip_cidr":["127.0.0.1/32"],"action":"route","outbound":"vip"}),
+    );
+    let mut local = Process::spawn(&exe.path, "run", &cfg).unwrap();
+    for _ in 0..80 {
+        if ctl.ready() {
+            break;
+        }
+        thread::sleep(D::from_millis(25));
+    }
+    assert!(local.running() && ctl.ready());
     (relay, local, ctl)
 }
 
 #[test]
 fn round_trip_socks_and_http_over_shadowsocks() {
     let (_relay, mut local, ctl) = local_pair();
+    let ctl = Arc::new(ctl);
+    let (tx, rx) = mpsc::channel();
+    let (done, stop) = mpsc::channel();
+    let worker = {
+        let ctl = Arc::clone(&ctl);
+        thread::spawn(move || ctl.watch_traffic(&tx, stop))
+    };
+    // Снимок и первый тик /traffic должны предшествовать тестовой передаче.
+    for _ in 0..2 {
+        assert!(matches!(
+            rx.recv_timeout(D::from_secs(4)),
+            Ok(Event::Traffic(0, 0))
+        ));
+    }
     let dst = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = dst.local_addr().unwrap().port();
     dst.set_nonblocking(true).unwrap();
@@ -844,7 +961,18 @@ fn round_trip_socks_and_http_over_shadowsocks() {
     }
     let (a, b) = ctl.stats().unwrap();
     assert!(a > 0 && b > 0);
+    let limit = Instant::now() + D::from_secs(4);
+    loop {
+        let sample = rx
+            .recv_timeout(limit.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if matches!(sample, Event::Traffic(down, up) if (down, up) == (a, b)) {
+            break;
+        }
+    }
+    drop(done);
     local.stop();
+    worker.join().unwrap();
     assert!(
         TcpStream::connect_timeout(&([127, 0, 0, 1], ctl.port).into(), D::from_millis(150))
             .is_err()
@@ -870,12 +998,186 @@ fn real_https() {
 fn restores_packed_core_in_isolation() {
     let dir = std::env::temp_dir().join(format!("vip-vpn-test-{:016x}", getrandom::u64().unwrap()));
     assert!(!dir.exists());
-    let path = unpack_core(&dir).unwrap();
+    let verified = unpack_core(&dir).unwrap();
+    let path = verified.path.clone();
     assert!(valid_core(&path).unwrap());
-    assert_eq!(path, unpack_core(&dir).unwrap());
+    assert_eq!(path, unpack_core(&dir).unwrap().path);
+    drop(verified);
     std::fs::write(&path, b"invalid test file").unwrap();
-    assert_eq!(path, unpack_core(&dir).unwrap());
+    let restored = unpack_core(&dir).unwrap();
+    assert_eq!(path, restored.path);
+    drop(restored);
     assert!(valid_core(&path).unwrap());
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn independent_control_tokens() {
+    let ctl = Control::new(0).unwrap();
+    assert_eq!(ctl.secret.len(), 64);
+    assert_eq!(ctl.probe_token.len(), 64);
+    assert_ne!(ctl.secret.as_str(), ctl.probe_token.as_str());
+    let hashed = format!("{:x}", Sha256::digest(ctl.secret.as_bytes()));
+    assert_ne!(ctl.probe_token.as_str(), hashed);
+}
+
+#[test]
+fn stderr_redaction_strips_secrets() {
+    let raw = format!(
+        "error dialing 198.51.100.7 with uuid {ID}\npassword: super-secret-value\nAuthorization: Bearer abcdef0123456789abcdef\nhttp://user:pass@example.org:443\nshort_id=0123456789abcdef0123456789abcdef"
+    );
+    let redacted = redact_stderr(raw.as_bytes());
+    for leak in [
+        "198.51.100.7",
+        ID,
+        "super-secret-value",
+        "abcdef0123456789abcdef",
+        "user:pass",
+    ] {
+        assert!(!redacted.contains(leak), "leaked {leak} in {redacted}");
+    }
+    assert!(redacted.contains("[скрыто]"));
+}
+
+#[test]
+fn strip_extended_prefix_handles_dos_and_unc() {
+    assert_eq!(
+        strip_extended_prefix(r"\\?\C:\Program Files\vip\sing-box.exe".into()),
+        PathBuf::from(r"C:\Program Files\vip\sing-box.exe")
+    );
+    assert_eq!(
+        strip_extended_prefix(r"\\?\UNC\server\share\sing-box.exe".into()),
+        PathBuf::from(r"\\server\share\sing-box.exe")
+    );
+}
+
+#[test]
+fn config_hardening_app_user_optimistic_dns_and_initial_selector() {
+    let ctl = Control::new(0).unwrap();
+    let main = Endpoint::parse(&sample_keys()[0]).unwrap();
+    let s = Settings::default();
+    let plan = Plan::new(&main, None, &s);
+    let cfg = ctl.config(&plan, &s, true, 1);
+    let clash = &cfg["experimental"]["clash_api"];
+    assert_eq!(clash["access_control_allow_origin"], json!([]));
+    assert_eq!(clash["access_control_allow_private_network"], false);
+    assert_eq!(
+        cfg["dns"]["optimistic"],
+        json!({"enabled":true,"timeout":"1h"})
+    );
+    let health = cfg["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["tag"] == "health")
+        .unwrap();
+    let users = health["users"].as_array().unwrap();
+    assert!(users
+        .iter()
+        .any(|u| u["username"] == "app" && u["password"] == ctl.probe_token.as_str()));
+    assert!(cfg["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["tag"] == "local" && i["type"] == "mixed"));
+    let rules = cfg["route"]["rules"].as_array().unwrap();
+    let app_pos = rules
+        .iter()
+        .position(|r| {
+            r["inbound"] == "health"
+                && r["auth_user"] == "app"
+                && r["action"] == "route"
+                && r["outbound"] == "vip"
+        })
+        .unwrap();
+    let reject_pos = rules
+        .iter()
+        .position(|r| r["inbound"] == "health" && r["action"] == "reject")
+        .unwrap();
+    assert!(app_pos < reject_pos);
+    let vip = cfg["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "vip")
+        .unwrap();
+    assert_eq!(vip["default"], plan.0[1].tag);
+}
+
+#[test]
+fn interactive_group_decoupled_from_reserve_and_tls_retry() {
+    let ctl = Control::new(0).unwrap();
+    let s = Settings {
+        tls_retry: false,
+        ..Default::default()
+    };
+    let grpc_key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=svc");
+    let grpc = Endpoint::parse(&grpc_key).unwrap();
+    let plan = Plan::new(&grpc, None, &s);
+    assert!(!plan.same_server_grpc());
+    assert!(plan.supports_interactive());
+    let cfg = ctl.config(&plan, &s, true, 0);
+    assert_eq!(cfg["dns"]["servers"][1]["detour"], "vip-interactive");
+    let http_key = sample_keys()[1].replace("type=ws", "type=h2");
+    let http = Endpoint::parse(&http_key).unwrap();
+    let http_plan = Plan::new(&http, None, &s);
+    assert!(!http_plan.same_server_grpc());
+    assert!(http_plan.supports_interactive());
+    let http_cfg = ctl.config(&http_plan, &s, true, 0);
+    assert_eq!(http_cfg["dns"]["servers"][1]["detour"], "vip-interactive");
+}
+
+#[test]
+fn wireguard_reserve_avoids_vip_dns_deadlock() {
+    let ctl = Control::new(0).unwrap();
+    let s = Settings {
+        tls_retry: false,
+        ..Default::default()
+    };
+    let keys = sample_keys();
+    let grpc =
+        Endpoint::parse(&keys[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=svc"))
+            .unwrap();
+    let wg = Endpoint::parse(&keys[13]).unwrap();
+    let plan = Plan::new(&grpc, Some(&wg), &s);
+    let wg_link = plan.0.iter().find(|l| l.reserve).unwrap();
+    let cfg = ctl.config(&plan, &s, true, 0);
+    let expected_dns = format!("via-{}", wg_link.tag);
+    assert!(cfg["dns"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["tag"] == expected_dns && d["detour"] == wg_link.tag));
+    let rules = cfg["route"]["rules"].as_array().unwrap();
+    let resolve_pos = rules
+        .iter()
+        .position(|r| {
+            r["inbound"] == "health"
+                && r["auth_user"] == wg_link.tag
+                && r["action"] == "resolve"
+                && r["server"] == expected_dns
+        })
+        .unwrap();
+    let route_pos = rules
+        .iter()
+        .position(|r| {
+            r["inbound"] == "health"
+                && r["auth_user"] == wg_link.tag
+                && r["action"] == "route"
+                && r["outbound"] == wg_link.tag
+        })
+        .unwrap();
+    assert!(resolve_pos < route_pos);
+    // WireGuard резерв находится в endpoints, не в outbounds.
+    assert!(cfg["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["tag"] == wg_link.tag));
+    assert!(!cfg["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["tag"] == wg_link.tag || o["tag"] == format!("interactive-{}", wg_link.tag)));
 }

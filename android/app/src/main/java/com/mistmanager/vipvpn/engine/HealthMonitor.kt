@@ -1,12 +1,73 @@
 package com.mistmanager.vipvpn.engine
 
 import com.mistmanager.vipvpn.core.Settings
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 sealed interface HealthEvent {
     data class Latency(val ms: Long) : HealthEvent
     data class Alert(val message: String) : HealthEvent
     data class Degraded(val message: String) : HealthEvent
     data class Switched(val index: Int, val ms: Long, val link: PlanLink) : HealthEvent
+}
+
+class PendingProbe internal constructor(
+    private val queue: LinkedBlockingQueue<Result<Long>>,
+    private val startedMs: Long,
+    private val timeoutMs: Long,
+    private val clockMs: () -> Long,
+) {
+    fun waitResult(isCancelled: () -> Boolean): Long? {
+        while (!isCancelled()) {
+            val elapsed = (clockMs() - startedMs).coerceAtLeast(0L)
+            val left = timeoutMs - elapsed
+            if (left <= 0L) return null
+            val slice = left.coerceAtMost(WAIT_SLICE_MS)
+            val item = try {
+                queue.poll(slice, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+            if (item != null) return item.getOrNull()
+        }
+        return null
+    }
+
+    fun waitWith(
+        isCancelled: () -> Boolean,
+        afterMs: Long,
+        onSlow: () -> Unit,
+    ): Long? {
+        var triggered = false
+        while (!isCancelled()) {
+            val elapsed = (clockMs() - startedMs).coerceAtLeast(0L)
+            if (!triggered && elapsed >= afterMs) {
+                triggered = true
+                onSlow()
+            }
+            val left = timeoutMs - elapsed
+            if (left <= 0L) return null
+            val targetWait = if (!triggered) {
+                (afterMs - elapsed).coerceAtLeast(0L).coerceAtMost(left)
+            } else {
+                left
+            }
+            val slice = targetWait.coerceAtMost(WAIT_SLICE_MS)
+            val item = try {
+                queue.poll(slice, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+            if (item != null) return item.getOrNull()
+        }
+        return null
+    }
+
+    private companion object {
+        const val WAIT_SLICE_MS = 100L
+    }
 }
 
 class HealthMonitor(
@@ -17,16 +78,35 @@ class HealthMonitor(
     private val tun: Boolean,
     private val isCancelled: () -> Boolean,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val isScreenInteractive: () -> Boolean = { true },
     private val onEvent: (HealthEvent) -> Unit,
 ) {
+    @Volatile
     private var nextCheckMs: Long = clockMs() + REGULAR_INTERVAL_MS
     private var failures: Int = 0
+    private var apiFailures: Int = 0
     private var slow: Boolean = false
     private var compareAfterMs: Long = clockMs()
     private val splitDns: Boolean = tun && plan.separateDns(settings)
     private var dnsCheckAtMs: Long? = null
 
     fun nextDelayMs(): Long = (nextCheckMs - clockMs()).coerceAtLeast(0L)
+
+    fun scheduleImmediateCheck() {
+        nextCheckMs = clockMs()
+    }
+
+    // Зависание проверяем отдельно от статистики. При доступном HTTPS
+    // или живом API ядра оставляем процесс и все соединения на месте.
+    internal fun checkApi() {
+        if (failures < 2 || isCancelled() || api.ready(ports.apiPort, ports.apiSecret)) {
+            apiFailures = 0
+        } else {
+            apiFailures = (apiFailures + 1).coerceAtMost(Int.MAX_VALUE / 2)
+        }
+    }
+
+    fun unresponsive(): Boolean = apiFailures >= 2
 
     /**
      * Проверяем A-запись хоста из настроек через сам DNS-клиент ядра.
@@ -58,7 +138,37 @@ class HealthMonitor(
         }
     }
 
-    private fun candidate(current: Int, slowMs: Long?): Pair<Int, Long>? {
+    private fun startProbe(link: PlanLink, timeoutMs: Int): PendingProbe {
+        val queue = LinkedBlockingQueue<Result<Long>>(1)
+        val started = clockMs()
+        Thread({
+            val res = try {
+                Result.success(
+                    api.probeLink(
+                        link = link,
+                        probeUrl = settings.probe,
+                        healthPort = ports.healthPort,
+                        probeToken = ports.probeToken,
+                        timeoutMs = timeoutMs,
+                        isCancelled = isCancelled,
+                    ),
+                )
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            queue.offer(res)
+        }, "vip-health-probe").apply {
+            isDaemon = true
+            start()
+        }
+        return PendingProbe(queue, started, timeoutMs.toLong(), clockMs)
+    }
+
+    private fun candidate(
+        current: Int,
+        slowMs: Long?,
+        pending: PendingProbe? = null,
+    ): Pair<Int, Long>? {
         if (!plan.sameServerGrpc()) {
             // На назначенный владельцем резерв переходим только при отказе.
             return try {
@@ -76,18 +186,9 @@ class HealthMonitor(
         }
         val nextIndex = 1 - current
         val nextLink = plan.links[nextIndex]
-        val ms = try {
-            api.probeLink(
-                link = nextLink,
-                probeUrl = settings.probe,
-                healthPort = ports.healthPort,
-                probeToken = ports.probeToken,
-                timeoutMs = ClashApiClient.FAST_GRPC_TIMEOUT_MS,
-                isCancelled = isCancelled,
-            )
-        } catch (_: Exception) {
-            return null
-        }
+        val ms = (pending ?: startProbe(nextLink, ClashApiClient.FAST_GRPC_TIMEOUT_MS))
+            .waitResult(isCancelled)
+            ?: return null
         if (isCancelled() || (slowMs != null && !worthSwitching(slowMs, ms))) {
             return null
         }
@@ -110,17 +211,27 @@ class HealthMonitor(
 
         val grpc = plan.sameServerGrpc()
         val timeoutMs = if (grpc) ClashApiClient.FAST_GRPC_TIMEOUT_MS else ClashApiClient.DEFAULT_PROBE_TIMEOUT_MS
-        val ms = try {
-            api.probeLink(
-                link = plan.links[current],
-                probeUrl = settings.probe,
-                healthPort = ports.healthPort,
-                probeToken = ports.probeToken,
-                timeoutMs = timeoutMs,
-                isCancelled = isCancelled,
-            )
-        } catch (_: Exception) {
-            null
+        var pending: PendingProbe? = null
+        val ms = if (grpc && (slow || failures > 0)) {
+            // Только при повторной затяжной проверке: пока ждём основной путь,
+            // лениво запускаем параллельный замер второго соединения с тем же сервером.
+            val active = startProbe(plan.links[current], timeoutMs)
+            active.waitWith(isCancelled, SLOW_MS) {
+                pending = startProbe(plan.links[1 - current], timeoutMs)
+            }
+        } else {
+            try {
+                api.probeLink(
+                    link = plan.links[current],
+                    probeUrl = settings.probe,
+                    healthPort = ports.healthPort,
+                    probeToken = ports.probeToken,
+                    timeoutMs = timeoutMs,
+                    isCancelled = isCancelled,
+                )
+            } catch (_: Exception) {
+                null
+            }
         }
         if (isCancelled()) return null
 
@@ -138,7 +249,7 @@ class HealthMonitor(
 
             val isSlow = grpc && ms >= SLOW_MS && afterProbeMs >= compareAfterMs
             if (isSlow && slow) {
-                val switched = candidate(current, ms)
+                val switched = candidate(current, ms, pending)
                 if (switched != null) {
                     online = switched
                     onEvent(HealthEvent.Switched(switched.first, switched.second, plan.links[switched.first]))
@@ -161,7 +272,7 @@ class HealthMonitor(
                 onEvent(HealthEvent.Degraded(msg))
                 onEvent(HealthEvent.Alert(msg))
             } else {
-                val switched = candidate(current, null)
+                val switched = candidate(current, null, pending)
                 if (switched != null) {
                     online = switched
                     failures = 0
@@ -173,8 +284,10 @@ class HealthMonitor(
             }
         }
 
+        checkApi()
         val intervalMs = when {
             failures == 0 && slow -> CONFIRM_INTERVAL_MS
+            failures == 0 && !isScreenInteractive() -> SCREEN_OFF_INTERVAL_MS
             failures == 0 -> REGULAR_INTERVAL_MS
             failures == 1 -> CONFIRM_INTERVAL_MS
             failures == 2 -> 10_000L
@@ -188,6 +301,7 @@ class HealthMonitor(
     companion object {
         // Exact values matching src/engine/health.rs
         const val REGULAR_INTERVAL_MS = 15_000L
+        const val SCREEN_OFF_INTERVAL_MS = 60_000L
         const val CONFIRM_INTERVAL_MS = 3_000L
         const val COOLDOWN_MS = 60_000L
         const val SLOW_MS = 1_200L

@@ -1,6 +1,7 @@
 package com.mistmanager.vipvpn.ui
 
 import androidx.compose.runtime.Immutable
+import com.mistmanager.vipvpn.core.LogRedactor
 import com.mistmanager.vipvpn.core.Profile
 import com.mistmanager.vipvpn.core.Settings
 import com.mistmanager.vipvpn.core.UpdateManager
@@ -10,12 +11,31 @@ sealed interface VpnStatus {
     data class Connecting(val message: String = "Подключение…") : VpnStatus
     data class Connected(
         val pingMs: Long,
+        val localPort: Int,
+        val profileIndex: Int,
         val activeIsReserve: Boolean = false,
         val activeNote: String? = null,
+        val appProxyPort: Int = 0,
+        val profileIdentity: String = "",
     ) : VpnStatus
     data class Degraded(val message: String) : VpnStatus
     data class Paused(val appPackage: String, val appLabel: String) : VpnStatus
     data class Error(val message: String) : VpnStatus
+}
+
+// Служебные запросы работают через тот же прокси, что и текущий сеанс.
+// Явное отключение позволяет загрузить первый профиль из подписки.
+internal fun VpnStatus.requestProxyPort(): Int? = when (this) {
+    VpnStatus.Disconnected -> null
+    is VpnStatus.Connected ->
+        appProxyPort.takeIf { it in 1..65535 }
+            ?: localPort.takeIf { it in 1..65535 }
+            ?: throw IllegalStateException("Недоступен порт VPN.")
+    is VpnStatus.Connecting,
+    is VpnStatus.Paused,
+    is VpnStatus.Degraded,
+    is VpnStatus.Error,
+    -> throw IllegalStateException("Дождитесь подключения VPN и повторите загрузку.")
 }
 
 enum class AddTab(val label: String) {
@@ -39,7 +59,7 @@ sealed interface ActiveDialog {
     data object About : ActiveDialog
     data object Update : ActiveDialog
     data class ConfirmDelete(val index: Int) : ActiveDialog
-    data class ImportBundlePreview(val summary: String) : ActiveDialog
+    data class ImportBundlePreview(val summary: String, val requestId: Long? = null) : ActiveDialog
 }
 
 sealed interface UpdateUiState {
@@ -56,7 +76,12 @@ sealed interface UpdateUiState {
         val release: UpdateManager.UpdateRelease,
         val apkPath: String,
     ) : UpdateUiState
-    data class Error(val message: String) : UpdateUiState
+    class Error(message: String) : UpdateUiState {
+        val message: String = LogRedactor.redact(message)
+        override fun equals(other: Any?): Boolean = other is Error && other.message == message
+        override fun hashCode(): Int = message.hashCode()
+        override fun toString(): String = "Error(message=$message)"
+    }
 }
 
 @Immutable
@@ -79,6 +104,7 @@ data class UiState(
     val profiles: List<Profile> = emptyList(),
     val profileMeta: Map<Int, ProfileRowInfo> = emptyMap(),
     val selectedIndex: Int = 0,
+    val activeProfileIndex: Int? = null,
     val status: VpnStatus = VpnStatus.Disconnected,
     val statusText: String = "Отключено",
     val settings: Settings = Settings(),
@@ -92,6 +118,7 @@ data class UiState(
     val errorDialog: String? = null,
     val pendingImportProfilesCount: Int = 0,
     val updateState: UpdateUiState = UpdateUiState.Idle,
+    val storageLoadFailed: Boolean = false,
 ) {
     val isConnected: Boolean get() = status is VpnStatus.Connected
     val isConnecting: Boolean get() = status is VpnStatus.Connecting
@@ -109,6 +136,8 @@ interface UiActions {
     fun onPasteFromClipboard(): String?
     fun onImportSubscription(url: String)
     fun onOpenFileImport()
+    fun onConfirmImport(requestId: Long)
+    fun onHandleIncomingImport(rawText: String)
     fun onOpenQrImageImport()
     fun onExportSettings()
     fun onExportFullBundle()
@@ -124,6 +153,9 @@ interface UiActions {
     fun onDismissDialog()
     fun onDismissError()
     fun onDismissNotice()
+    fun onClearErrorStatus()
+    fun onRetryLoadStorage()
+    fun onResetStorage()
     fun onShareOrOpenLink(url: String)
     fun onCheckUpdate(silent: Boolean = false)
     fun onStartUpdateDownload()

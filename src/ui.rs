@@ -8,11 +8,14 @@ use crate::{
 use anyhow::{anyhow, ensure, Context, Result};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::{mpsc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, OnceLock,
+    },
     time::Instant,
 };
 use windows_sys::Win32::{
@@ -31,6 +34,7 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+use zeroize::Zeroizing;
 mod draw;
 use draw::*;
 mod actions;
@@ -44,6 +48,115 @@ mod views;
 pub const TITLE: &str = "VIP VPN by mistmanager";
 const CLASS: &str = "MistManager.VipVPN.1";
 const DIALOG_CLASS: &str = "MistManager.VipVPN.Dialog";
+fn instance_suffix() -> String {
+    match std::env::var("VIP_VPN_INSTANCE_SUFFIX") {
+        Ok(s)
+            if !s.is_empty()
+                && s.len() <= 24
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+        {
+            format!(".{s}")
+        }
+        _ => String::new(),
+    }
+}
+fn mutex_name() -> String {
+    format!("Local\\Mistmanager.VIP.VPN.v1{}", instance_suffix())
+}
+fn window_class() -> String {
+    format!("{CLASS}{}", instance_suffix())
+}
+pub(super) fn dialog_class() -> String {
+    format!("{DIALOG_CLASS}{}", instance_suffix())
+}
+pub(super) fn no_auto_update() -> bool {
+    std::env::var("VIP_VPN_NO_AUTO_UPDATE").is_ok_and(|v| v == "1")
+}
+struct GifSchedule {
+    ends: Vec<u64>,
+    duration: u64,
+}
+impl GifSchedule {
+    fn load(bytes: &'static [u8]) -> Self {
+        use image::{codecs::gif::GifDecoder, AnimationDecoder};
+        let gif = GifDecoder::new(std::io::Cursor::new(bytes)).expect("GIF schedule");
+        let mut ends = Vec::new();
+        let mut duration = 0u64;
+        for f in gif.into_frames() {
+            let frame = f.expect("GIF frame");
+            let (n, d) = frame.delay().numer_denom_ms();
+            duration += u64::from((n / d.max(1)).max(30));
+            ends.push(duration);
+        }
+        Self { ends, duration }
+    }
+    fn index(&self, time: u64) -> usize {
+        if self.duration == 0 {
+            return 0;
+        }
+        let t = time % self.duration;
+        self.ends.partition_point(|&e| e <= t)
+    }
+}
+struct GifSchedules {
+    banner: GifSchedule,
+    pc: GifSchedule,
+    privacy: GifSchedule,
+    coffee: GifSchedule,
+    burn: GifSchedule,
+    torch: GifSchedule,
+}
+impl GifSchedules {
+    fn new() -> Self {
+        Self {
+            banner: GifSchedule::load(include_bytes!(
+                "../assets/forum/cooltext521674226983126.gif"
+            )),
+            pc: GifSchedule::load(include_bytes!("../assets/forum/pc.gif")),
+            privacy: GifSchedule::load(include_bytes!("../assets/forum/privacy.gif")),
+            coffee: GifSchedule::load(include_bytes!("../assets/forum/coffee.gif")),
+            burn: GifSchedule::load(include_bytes!("../assets/forum/burn.gif")),
+            torch: GifSchedule::load(include_bytes!("../assets/forum/torch.gif")),
+        }
+    }
+    fn indices(&self, time: u64) -> [usize; 6] {
+        [
+            self.banner.index(time),
+            self.pc.index(time),
+            self.privacy.index(time),
+            self.coffee.index(time),
+            self.burn.index(time),
+            self.torch.index(time),
+        ]
+    }
+}
+type PathCallback = Box<dyn FnOnce(&mut App, PathBuf)>;
+enum Modal {
+    Message {
+        hwnd: HWND,
+        text: String,
+        flags: u32,
+    },
+    Prompt {
+        hwnd: HWND,
+        text: String,
+        on_answer: Box<dyn FnOnce(&mut App, bool)>,
+    },
+    File {
+        owner: HWND,
+        exe: bool,
+        on_pick: PathCallback,
+    },
+    Save {
+        owner: HWND,
+        on_save: PathCallback,
+    },
+    TrayMenu {
+        hwnd: HWND,
+        busy: bool,
+    },
+}
 const W: i32 = 222;
 const H: i32 = 531;
 const PANEL: i32 = 130;
@@ -178,6 +291,7 @@ enum Page {
     Manual,
     Subscription,
     About,
+    Update,
 }
 #[derive(Copy, Clone, PartialEq)]
 enum Kind {
@@ -220,10 +334,131 @@ impl Traffic {
         format!("{:02}:{:02}:{:02}", n / 3600, (n / 60) % 60, n % 60)
     }
 }
+struct ProgressTracker {
+    samples: VecDeque<(Instant, u64)>,
+    downloaded: u64,
+    total: u64,
+    speed_bps: f64,
+}
+impl ProgressTracker {
+    fn new(total: u64) -> Self {
+        Self {
+            samples: VecDeque::new(),
+            downloaded: 0,
+            total,
+            speed_bps: 0.0,
+        }
+    }
+    fn update(&mut self, now: Instant, downloaded: u64, total: u64) {
+        self.downloaded = downloaded;
+        self.total = total;
+        if downloaded == 0 {
+            self.samples.clear();
+            self.speed_bps = 0.0;
+            return;
+        }
+        let should_push = self
+            .samples
+            .back()
+            .is_none_or(|(t, _)| now.duration_since(*t).as_millis() >= 200);
+        if should_push {
+            self.samples.push_back((now, downloaded));
+            while self
+                .samples
+                .front()
+                .is_some_and(|(t, _)| now.duration_since(*t).as_secs_f64() > 3.0)
+                && self.samples.len() > 2
+            {
+                self.samples.pop_front();
+            }
+            if let (Some(&(t0, b0)), Some(&(t1, b1))) =
+                (self.samples.front(), self.samples.back())
+            {
+                let dt = t1.duration_since(t0).as_secs_f64();
+                if dt >= 0.25 && b1 >= b0 {
+                    let instant_bps = (b1 - b0) as f64 / dt;
+                    self.speed_bps = if self.speed_bps < 1.0 {
+                        instant_bps
+                    } else {
+                        self.speed_bps * 0.7 + instant_bps * 0.3
+                    };
+                }
+            }
+        }
+    }
+}
+fn update_percent(downloaded: u64, total: u64) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    ((downloaded.min(total) as u128 * 100) / total as u128) as u32
+}
+fn format_eta(remaining: u64, speed_bps: f64) -> String {
+    if speed_bps < 1.0 {
+        return "Вычисление…".to_owned();
+    }
+    let secs = (remaining as f64 / speed_bps).ceil() as u64;
+    if secs < 60 {
+        format!("{secs} сек")
+    } else if secs < 3600 {
+        format!("{} мин {} сек", secs / 60, secs % 60)
+    } else {
+        format!("{} ч {} мин", secs / 3600, (secs % 3600) / 60)
+    }
+}
+fn format_transfer(downloaded: u64, total: u64) -> String {
+    if total >= 1024 * 1024 {
+        format!(
+            "{:.2} МБ из {:.2} МБ загружено",
+            downloaded as f64 / (1024.0 * 1024.0),
+            total as f64 / (1024.0 * 1024.0)
+        )
+    } else if total > 0 {
+        format!(
+            "{:.1} КБ из {:.1} КБ загружено",
+            downloaded as f64 / 1024.0,
+            total as f64 / 1024.0
+        )
+    } else {
+        format!("{} загружено", format_bytes(downloaded))
+    }
+}
+fn format_rate(speed_bps: f64) -> String {
+    if speed_bps < 1.0 {
+        "—".to_owned()
+    } else if speed_bps < 1024.0 {
+        format!("{:.0} Б/с", speed_bps)
+    } else if speed_bps < 10.0 * 1024.0 * 1024.0 {
+        format!("{:.0} КБ/с", speed_bps / 1024.0)
+    } else {
+        format!("{:.2} МБ/с", speed_bps / (1024.0 * 1024.0))
+    }
+}
+
+struct UpdateCheck {
+    manual: bool,
+    proxy: Option<Zeroizing<String>>,
+    via_vpn: bool,
+    cancelled: Arc<AtomicBool>,
+    result: mpsc::Receiver<Result<crate::update::CheckResult>>,
+}
+
+struct UpdateDownload {
+    version: String,
+    defer_install: bool,
+    via_vpn: bool,
+    control: Arc<crate::update::DownloadControl>,
+    tracker: ProgressTracker,
+    result: mpsc::Receiver<Result<crate::update::StagedUpdate>>,
+}
+
 struct App {
     static_paint: Surface,
     animation_paint: Surface,
     row_paint: Surface,
+    dialog_paint: Option<Surface>,
+    gif_schedules: GifSchedules,
+    last_gif_frames: std::cell::Cell<[usize; 6]>,
     protocols: Vec<Option<&'static str>>,
     dirty: std::cell::Cell<bool>,
     forum: forum::Forum,
@@ -243,6 +478,7 @@ struct App {
     status: String,
     delays: HashMap<usize, u64>,
     worker: Option<Worker>,
+    app_proxy: Option<Zeroizing<String>>,
     testing: bool,
     online: bool,
     active_server: Option<usize>,
@@ -253,9 +489,15 @@ struct App {
     hover: usize,
     tray: bool,
     loading: Option<mpsc::Receiver<Result<Vec<Profile>>>>,
-    update_check: Option<(bool, mpsc::Receiver<Result<crate::update::CheckResult>>)>,
-    update_dl: Option<(String, mpsc::Receiver<Result<PathBuf>>)>,
+    check_after_connect: bool,
+    update_check: Option<UpdateCheck>,
+    update_dl: Option<UpdateDownload>,
+    staged_update: Option<(String, crate::update::StagedUpdate)>,
+    pending_update: Option<(crate::update::Release, Option<Zeroizing<String>>)>,
+    update_offer: Option<(String, u64)>,
     pending_bundle: Option<PathBuf>,
+    modal_open: bool,
+    modals: VecDeque<Modal>,
     last_poll: Instant,
 }
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
@@ -265,6 +507,9 @@ impl App {
             static_paint: Surface::new(hwnd, W, H),
             animation_paint: Surface::new(hwnd, W, H),
             row_paint: Surface::new(hwnd, PANEL_W, 40),
+            dialog_paint: None,
+            gif_schedules: GifSchedules::new(),
+            last_gif_frames: std::cell::Cell::new([usize::MAX; 6]),
             protocols: vec![],
             dirty: std::cell::Cell::new(true),
             hwnd,
@@ -284,6 +529,7 @@ impl App {
             status: "Отключено".to_owned(),
             delays: HashMap::new(),
             worker: None,
+            app_proxy: None,
             testing: false,
             online: false,
             active_server: None,
@@ -294,9 +540,15 @@ impl App {
             hover: 0,
             tray: false,
             loading: None,
+            check_after_connect: !no_auto_update(),
             update_check: None,
             update_dl: None,
+            staged_update: None,
+            pending_update: None,
+            update_offer: None,
             pending_bundle: None,
+            modal_open: false,
+            modals: VecDeque::new(),
             last_poll: Instant::now(),
         }
     }
@@ -360,9 +612,17 @@ impl App {
     }
     fn invalidate(&self) {
         self.dirty.set(true);
+        self.last_gif_frames.set([usize::MAX; 6]);
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
             if !self.dialog.is_null() {
+                InvalidateRect(self.dialog, null(), 0);
+            }
+        }
+    }
+    fn invalidate_dialog(&self) {
+        if !self.dialog.is_null() {
+            unsafe {
                 InvalidateRect(self.dialog, null(), 0);
             }
         }
@@ -374,6 +634,70 @@ impl App {
                 InvalidateRect(h, null(), 0);
             }
         }
+    }
+    fn refresh_active_row(&self) {
+        let list = self.child(LIST);
+        if list.is_null() {
+            return;
+        }
+        let idx = self.active_server.unwrap_or(self.state.selected);
+        let mut r = RECT::default();
+        if unsafe { SendMessageW(list, LB_GETITEMRECT, idx, (&mut r as *mut RECT) as isize) }
+            != LB_ERR as isize
+        {
+            unsafe {
+                InvalidateRect(list, &r, 0);
+            }
+        }
+    }
+    fn has_modals(&self) -> bool {
+        self.modal_open || !self.modals.is_empty()
+    }
+    fn queue_message(&mut self, hwnd: HWND, text: &str, flags: u32) {
+        self.modals.push_back(Modal::Message {
+            hwnd,
+            text: text.to_owned(),
+            flags,
+        });
+    }
+    fn queue_prompt(&mut self, text: &str, on_yes: impl FnOnce(&mut App) + 'static) {
+        self.queue_prompt_or(text, on_yes, |_| {});
+    }
+    fn queue_prompt_or(
+        &mut self,
+        text: &str,
+        on_yes: impl FnOnce(&mut App) + 'static,
+        on_no: impl FnOnce(&mut App) + 'static,
+    ) {
+        self.modals.push_back(Modal::Prompt {
+            hwnd: self.active_window(),
+            text: text.to_owned(),
+            on_answer: Box::new(move |a, yes| {
+                if yes {
+                    on_yes(a);
+                } else {
+                    on_no(a);
+                }
+            }),
+        });
+    }
+    fn queue_file(
+        &mut self,
+        owner: HWND,
+        exe: bool,
+        on_pick: impl FnOnce(&mut App, PathBuf) + 'static,
+    ) {
+        self.modals.push_back(Modal::File {
+            owner,
+            exe,
+            on_pick: Box::new(on_pick),
+        });
+    }
+    fn queue_save(&mut self, owner: HWND, on_save: impl FnOnce(&mut App, PathBuf) + 'static) {
+        self.modals.push_back(Modal::Save {
+            owner,
+            on_save: Box::new(on_save),
+        });
     }
     fn log(&mut self, msg: &str) {
         if self.logs.len() >= 250 {
@@ -433,41 +757,18 @@ impl App {
         }
     }
     fn tray_click(&mut self, msg: u32) {
-        unsafe {
-            if msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK {
-                self.show();
-            }
-            if msg == WM_RBUTTONUP {
-                let menu = CreatePopupMenu();
-                AppendMenuW(menu, MF_STRING, GO_BACK, wide("Открыть VIP VPN").as_ptr());
-                if self.busy() {
-                    AppendMenuW(menu, MF_STRING, CONNECT, wide("Отключить").as_ptr());
-                }
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                AppendMenuW(menu, MF_STRING, EXIT, wide("Выход").as_ptr());
-                let mut pt = POINT::default();
-                GetCursorPos(&mut pt);
-                SetForegroundWindow(self.hwnd);
-                let id = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                    pt.x,
-                    pt.y,
-                    0,
-                    self.hwnd,
-                    null(),
-                );
-                DestroyMenu(menu);
-                if id == GO_BACK as i32 {
-                    self.show();
-                } else if id != 0 {
-                    PostMessageW(self.hwnd, WM_COMMAND, id as usize, 0);
-                }
-            }
+        if msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK {
+            self.show();
+        }
+        if msg == WM_RBUTTONUP {
+            self.modals.push_back(Modal::TrayMenu {
+                hwnd: self.hwnd,
+                busy: self.busy(),
+            });
         }
     }
     fn paint(&self, hwnd: HWND) {
-        // Обе поверхности главного окна и временная поверхность диалога
+        // Поверхности главного окна и кэшированная поверхность диалога
         // живут до завершения копирования в DC, выданный BeginPaint.
         unsafe {
             let mut ps = PAINTSTRUCT::default();
@@ -475,9 +776,14 @@ impl App {
             if hwnd != self.hwnd {
                 if hwnd == self.dialog {
                     let (w, h) = self.page.size();
-                    let canvas = Surface::new(hwnd, w, h);
-                    self.draw_dialog(&Draw::new(canvas.dc, &self.theme));
-                    BitBlt(dc, 0, 0, px(w), px(h), canvas.dc, 0, 0, SRCCOPY);
+                    if let Some(canvas) = &self.dialog_paint {
+                        self.draw_dialog(&Draw::new(canvas.dc, &self.theme));
+                        BitBlt(dc, 0, 0, px(w), px(h), canvas.dc, 0, 0, SRCCOPY);
+                    } else {
+                        let canvas = Surface::new(hwnd, w, h);
+                        self.draw_dialog(&Draw::new(canvas.dc, &self.theme));
+                        BitBlt(dc, 0, 0, px(w), px(h), canvas.dc, 0, 0, SRCCOPY);
+                    }
                 }
                 EndPaint(hwnd, &ps);
                 return;
@@ -529,6 +835,105 @@ impl App {
     }
 }
 
+fn finish_modal(f: impl FnOnce(&mut App)) {
+    APP.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(a) = guard.as_mut() {
+                a.modal_open = false;
+                a.drain_worker_events();
+                f(a);
+            }
+        }
+    });
+}
+fn drain_modals() {
+    loop {
+        let next = APP.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let a = guard.as_mut()?;
+            if a.modal_open {
+                return None;
+            }
+            let modal = a.modals.pop_front()?;
+            a.modal_open = true;
+            Some(modal)
+        });
+        let Some(modal) = next else {
+            break;
+        };
+        match modal {
+            Modal::Message { hwnd, text, flags } => {
+                message(hwnd, &text, flags);
+                finish_modal(|_| {});
+            }
+            Modal::Prompt {
+                hwnd,
+                text,
+                on_answer,
+            } => {
+                let yes = message(hwnd, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                finish_modal(move |a| on_answer(a, yes));
+            }
+            Modal::File {
+                owner,
+                exe,
+                on_pick,
+            } => {
+                let res = actions::file_dialog(owner, exe);
+                finish_modal(move |a| match res {
+                    Ok(Some(path)) => on_pick(a, path),
+                    Ok(None) => {}
+                    Err(e) => a.warn(&e.to_string()),
+                });
+            }
+            Modal::Save { owner, on_save } => {
+                let res = actions::save_config_dialog(owner);
+                finish_modal(move |a| match res {
+                    Ok(Some(path)) => on_save(a, path),
+                    Ok(None) => {}
+                    Err(e) => a.warn(&e.to_string()),
+                });
+            }
+            Modal::TrayMenu { hwnd, busy } => {
+                let id = unsafe {
+                    let menu = CreatePopupMenu();
+                    AppendMenuW(menu, MF_STRING, GO_BACK, wide("Открыть VIP VPN").as_ptr());
+                    if busy {
+                        AppendMenuW(menu, MF_STRING, CONNECT, wide("Отключить").as_ptr());
+                    }
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    AppendMenuW(menu, MF_STRING, EXIT, wide("Выход").as_ptr());
+                    let mut pt = POINT::default();
+                    GetCursorPos(&mut pt);
+                    SetForegroundWindow(hwnd);
+                    let chosen = TrackPopupMenu(
+                        menu,
+                        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        null(),
+                    );
+                    DestroyMenu(menu);
+                    chosen
+                };
+                finish_modal(move |a| {
+                    if id == GO_BACK as i32 {
+                        a.show();
+                    } else if id != 0 {
+                        unsafe {
+                            PostMessageW(a.hwnd, WM_COMMAND, id as usize, 0);
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     match msg {
         WM_ERASEBKGND => return 1,
@@ -566,6 +971,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
             return 0;
         }
         WM_ENDSESSION if w != 0 => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(a) = guard.as_mut() {
+                        if a.tray {
+                            Shell_NotifyIconW(NIM_DELETE, &a.tray_data());
+                            a.tray = false;
+                        }
+                        a.app_proxy = None;
+                        a.worker.take();
+                    }
+                }
+            });
             PostQuitMessage(0);
             return 0;
         }
@@ -623,6 +1040,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
         APP.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(a) = guard.as_mut() {
+                    if a.modal_open {
+                        return;
+                    }
                     match msg {
                         WM_TIMER => a.tick(),
                         TRAY_MSG => a.tray_click(l as u32),
@@ -633,7 +1053,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
                             }
                         }
                         ACTION
-                            if hwnd == a.active_window()
+                            if (hwnd == a.active_window()
+                                || (hwnd == a.hwnd && (w & 0xffff) == EXIT && l == 0))
                                 && (l == 0 || a.child(w & 0xffff) == l as HWND) =>
                         {
                             a.handle(w & 0xffff, (w >> 16) as u32)
@@ -643,6 +1064,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
                 }
             }
         });
+        drain_modals();
         return 0;
     }
     DefWindowProcW(hwnd, msg, w, l)
@@ -660,33 +1082,44 @@ impl Drop for Lock {
         }
     }
 }
+unsafe fn focus_existing(class_name: &str) {
+    let existing = FindWindowW(wide(class_name).as_ptr(), null());
+    if !existing.is_null() {
+        PostMessageW(existing, SHOW, 0, 0);
+        ShowWindow(existing, SW_RESTORE);
+        SetForegroundWindow(existing);
+    }
+}
 pub fn run() -> Result<()> {
     unsafe {
         DPI.set(GetDpiForSystem().max(96) as i32).ok();
         let arg = std::env::args_os().nth(1);
-        let elevated = arg.as_ref().is_some_and(|s| s == "--start-tun") && admin();
-        let relaunch =
-            arg.as_ref().is_some_and(|s| s == "--relaunch") || crate::update::has_pending_old();
-        let lock = CreateMutexW(null(), 0, wide("Local\\Mistmanager.VIP.VPN.v1").as_ptr());
-        ensure!(!lock.is_null(), "Не удалось открыть блокировку приложения.");
+        let start_tun = arg.as_ref().is_some_and(|s| s == "--start-tun");
+        let elevated = start_tun && admin();
+        let relaunch = arg.as_ref().is_some_and(|s| s == "--relaunch");
+        let win_class = window_class();
+        let dlg_class = dialog_class();
+        let lock = CreateMutexW(null(), 0, wide(&mutex_name()).as_ptr());
+        if lock.is_null() {
+            if GetLastError() == ERROR_ACCESS_DENIED {
+                focus_existing(&win_class);
+                return Ok(());
+            }
+            anyhow::bail!("Не удалось открыть блокировку приложения.");
+        }
         if !matches!(
-            WaitForSingleObject(lock, if elevated || relaunch { 10_000 } else { 0 }),
+            WaitForSingleObject(lock, if start_tun || relaunch { 10_000 } else { 0 }),
             WAIT_OBJECT_0 | WAIT_ABANDONED
         ) {
-            let existing = FindWindowW(wide(CLASS).as_ptr(), null());
-            if !existing.is_null() {
-                PostMessageW(existing, SHOW, 0, 0);
-                ShowWindow(existing, SW_RESTORE);
-                SetForegroundWindow(existing);
-            }
+            focus_existing(&win_class);
             CloseHandle(lock);
             return Ok(());
         }
         let _lock = Lock(lock);
         crate::update::cleanup_old();
-        crate::proxy::restore()?;
+        let proxy_warn = crate::proxy::restore_with_warning()?;
         let state = State::load()?;
-        let pending_bundle = if elevated || relaunch {
+        let pending_bundle = if start_tun || relaunch {
             None
         } else if let Some(p) = arg.as_ref().map(PathBuf::from).filter(|p| p.is_file()) {
             Some(p)
@@ -709,7 +1142,7 @@ pub fn run() -> Result<()> {
             Controls::InitCommonControlsEx(&init) != 0,
             "Не удалось подключить элементы Windows."
         );
-        let class = wide(CLASS);
+        let class = wide(&win_class);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(proc),
             hInstance: module,
@@ -722,7 +1155,7 @@ pub fn run() -> Result<()> {
             RegisterClassW(&wc) != 0,
             "Не удалось зарегистрировать окно."
         );
-        let dialog_name = wide(DIALOG_CLASS);
+        let dialog_name = wide(&dlg_class);
         let dialog_wc = WNDCLASSW {
             lpfnWndProc: Some(dialog::dialog_proc),
             lpszClassName: dialog_name.as_ptr(),
@@ -751,11 +1184,14 @@ pub fn run() -> Result<()> {
             null(),
         );
         ensure!(!hwnd.is_null(), "Не удалось создать окно.");
+        ChangeWindowMessageFilterEx(hwnd, SHOW, MSGFLT_ALLOW, null_mut());
         let mut app = App::new(hwnd, state);
         app.pending_bundle = pending_bundle;
+        if let Some(msg) = proxy_warn {
+            app.log(&msg);
+        }
         app.log("VIP VPN готов к работе.");
         app.build();
-        app.start_update_check(false);
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
@@ -774,6 +1210,9 @@ pub fn run() -> Result<()> {
                     let Some(a) = guard.as_ref() else {
                         return 0;
                     };
+                    if a.modal_open {
+                        return 0;
+                    }
                     let f = GetDlgCtrlID(GetFocus()) as usize;
                     let combo = matches!(
                         f,
@@ -786,7 +1225,7 @@ pub fn run() -> Result<()> {
                         VK_F2 if f == LIST => EDIT,
                         VK_DELETE if f == LIST => DELETE,
                         VK_DELETE if f == RULE_LIST => RULE_DELETE,
-                        VK_R if ctrl && a.page == Page::Home => ROUTES,
+                        VK_R if ctrl && matches!(a.page, Page::Home | Page::Settings) => ROUTES,
                         VK_RETURN if f == RULE_INPUT && !ctrl => 0,
                         VK_RETURN if f == RULE_INPUT && ctrl => RULE_VPN,
                         VK_RETURN if f == RULE_LIST => RULE_SWITCH,
@@ -797,7 +1236,7 @@ pub fn run() -> Result<()> {
                                 Page::Settings => APPLY,
                                 Page::Routes => OK,
                                 Page::About => CANCEL,
-                                Page::Log => 0,
+                                Page::Log | Page::Update => 0,
                                 _ => OK,
                             }
                         }

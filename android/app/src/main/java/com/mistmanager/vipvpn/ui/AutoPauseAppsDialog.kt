@@ -49,7 +49,17 @@ fun AutoPauseAppsDialog(
 
     val filtered = remember(state.installedApps, query, showSystem, selected) {
         val q = query.trim().lowercase()
-        state.installedApps
+        val installedPkgs = state.installedApps.mapTo(HashSet()) { it.packageName }
+        val uninstalled = selected
+            .filter { it !in installedPkgs }
+            .map { pkg ->
+                InstalledAppInfo(
+                    packageName = pkg,
+                    label = "$pkg (удалено)",
+                    isSystem = false,
+                )
+            }
+        (state.installedApps + uninstalled)
             .filter { app ->
                 val isSelected = app.packageName in selected
                 (isSelected || showSystem || !app.isSystem) &&

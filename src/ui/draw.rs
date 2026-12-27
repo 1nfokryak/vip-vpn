@@ -126,6 +126,15 @@ impl<'a> Draw<'a> {
         }
     }
     pub fn gradient(&self, x: i32, y: i32, w: i32, h: i32, start: u32, end: u32) {
+        self.gradient_dir(x, y, w, h, start, end, GRADIENT_FILL_RECT_H);
+    }
+    pub fn gradient_v(&self, x: i32, y: i32, w: i32, h: i32, top: u32, bottom: u32) {
+        self.gradient_dir(x, y, w, h, top, bottom, GRADIENT_FILL_RECT_V);
+    }
+    fn gradient_dir(&self, x: i32, y: i32, w: i32, h: i32, start: u32, end: u32, mode: u32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let vertex = |x, y, color: u32| TRIVERTEX {
             x: px(x),
             y: px(y),
@@ -146,8 +155,79 @@ impl<'a> Draw<'a> {
                 2,
                 (&mesh as *const GRADIENT_RECT).cast(),
                 1,
-                GRADIENT_FILL_RECT_H,
+                mode,
             );
+        }
+    }
+    pub fn progress_bar(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        fraction: f64,
+        indeterminate: bool,
+        time_ms: u64,
+    ) {
+        if w < 6 || h < 6 {
+            return;
+        }
+        self.edge(x, y, w, h, 0x8a8a8a, 0xb8b8b8);
+        self.edge(x + 1, y + 1, w - 2, h - 2, WHITE, 0xe8e8e8);
+        let ix = x + 2;
+        let iy = y + 2;
+        let iw = w - 4;
+        let ih = h - 4;
+        let top_h = ih / 2;
+        let bot_h = ih - top_h;
+        // Пустой трек с мягким глянцевым бликом как на референсе.
+        self.gradient_v(ix, iy, iw, top_h, 0xf2f2f2, 0xe4e4e4);
+        self.gradient_v(ix, iy + top_h, iw, bot_h, 0xd4d4d4, 0xe2e2e2);
+
+        let draw_segment = |sx: i32, sw: i32, right_edge: bool| {
+            if sw <= 0 {
+                return;
+            }
+            self.gradient_v(sx, iy, sw, top_h, 0xa8f5a8, 0x5ae05f);
+            self.gradient_v(sx, iy + top_h, sw, bot_h, 0x06b025, 0x26d841);
+            self.fill(sx, iy, sw, 1, 0xd4fcd4);
+            if right_edge && sw >= 2 {
+                self.fill(sx + sw - 1, iy, 1, ih, 0x0b8a22);
+            }
+        };
+
+        if indeterminate {
+            let block_w = (iw / 4).max(48).min(iw);
+            let span = iw + block_w;
+            let phase = ((time_ms % 1500) as f64) / 1500.0;
+            let raw_x = ix - block_w + (span as f64 * phase).round() as i32;
+            let sx = raw_x.max(ix);
+            let ex = (raw_x + block_w).min(ix + iw);
+            if ex > sx {
+                draw_segment(sx, ex - sx, ex < ix + iw);
+            }
+            return;
+        }
+
+        let frac = fraction.clamp(0.0, 1.0);
+        let fill_w = (iw as f64 * frac).round() as i32;
+        if fill_w <= 0 {
+            return;
+        }
+        draw_segment(ix, fill_w, fill_w < iw);
+        if fill_w >= 24 && frac < 1.0 {
+            let shine_w = 44;
+            let span = fill_w + shine_w;
+            let phase = ((time_ms % 1800) as f64) / 1800.0;
+            let raw_x = ix - shine_w + (span as f64 * phase).round() as i32;
+            let sx = raw_x.max(ix);
+            let ex = (raw_x + shine_w).min(ix + fill_w - if fill_w < iw { 1 } else { 0 });
+            if ex > sx {
+                let sw = ex - sx;
+                self.gradient_v(sx, iy, sw, top_h, 0xc2fac2, 0x88ee8b);
+                self.gradient_v(sx, iy + top_h, sw, bot_h, 0x2ed048, 0x4be262);
+                self.fill(sx, iy, sw, 1, 0xe4fee4);
+            }
         }
     }
     pub fn sprite(&self, x: i32, y: i32, s: &str) {
@@ -168,14 +248,16 @@ impl<'a> Draw<'a> {
                 .pixels()
                 .map(|p| u32::from_be_bytes([255, p[0], p[1], p[2]]))
                 .collect();
-            let mut header = BITMAPINFO::default();
-            header.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                biHeight: -(h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
+            let header = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             LogoBitmap { pixels, header }

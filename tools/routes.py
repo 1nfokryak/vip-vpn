@@ -13,7 +13,10 @@ def saved(hwnd):
     post(hwnd,0x111,180,0)
     return until(lambda:opened(hwnd,193))
 
-def exercise(exe):
+def exercise(exe,picker=False):
+    os.environ["VIP_VPN_NO_AUTO_UPDATE"]="1"
+    os.environ["VIP_VPN_INSTANCE_SUFFIX"]=QA_INSTANCE_SUFFIX
+    qa.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=qa) as tmp:
         base=pathlib.Path(tmp)
         local=base/"VIP VPN.exe"
@@ -42,7 +45,7 @@ def exercise(exe):
             choose(h,189,1)
             until(lambda:read(h,187).lower().endswith(".exe"))
             fill(h,187,"")
-            if "--picker" in sys.argv:
+            if picker:
                 button(h,188)
                 picker=until(lambda:find("#32770","Выберите приложение"),8)
                 assert owned(picker,4)==dlg
@@ -92,5 +95,12 @@ def exercise(exe):
             dismiss(h)
         print("Проверены пакетный ввод, поиск, процессы, изменение, отмена и сохранение маршрутов.")
 
+def parse_args(argv=None):
+    parser=argparse.ArgumentParser(description="Проверка формы маршрутов VIP VPN на временном профиле.")
+    parser.add_argument("exe",type=pathlib.Path,nargs="?",default=root/"target"/"release"/"vip-vpn.exe",help="Путь к тестируемому EXE")
+    parser.add_argument("--picker",action="store_true",help="Проверить системный диалог выбора .exe")
+    return parser.parse_args(argv)
+
 if __name__=="__main__":
-    exercise(pathlib.Path(sys.argv[1]) if len(sys.argv)>1 else root/"target"/"release"/"vip-vpn.exe")
+    args=parse_args()
+    exercise(args.exe,picker=args.picker)

@@ -37,8 +37,14 @@ class ConnectionPlan(val links: List<PlanLink>) {
                 link.outbound.nestedBoolean("tls", "insecure") != true
         }
 
+    fun supportsInteractiveSplit(): Boolean =
+        links.any { link ->
+            val tr = link.outbound.nestedString("transport", "type")
+            tr == "grpc" || tr == "http" || tr == "h2"
+        }
+
     fun separateDns(settings: Settings): Boolean =
-        settings.secureDns && sameServerGrpc() && ConfigPlanner.probeHost(settings) != null
+        settings.secureDns && supportsInteractiveSplit() && ConfigPlanner.probeHost(settings) != null
 
     companion object {
         const val NOTE_REALITY_UTLS_RETRY = "Подключено с резервным профилем uTLS для REALITY."
@@ -130,6 +136,7 @@ data class EnginePorts(
     val apiPort: Int,
     val apiSecret: String,
     val probeToken: String,
+    val appProxyPort: Int = 0,
 )
 
 object ConfigPlanner {
@@ -215,6 +222,16 @@ object ConfigPlanner {
             put("action", "reject")
         })
 
+        // Внутренний прокси приложения (обновление/подписки) всегда идёт через VPN,
+        // независимо от пользовательских правил маршрутизации.
+        if (ports.appProxyPort > 0) {
+            rules.add(buildJsonObject {
+                put("inbound", "app-vpn")
+                put("action", "route")
+                put("outbound", "vip")
+            })
+        }
+
         val interactive = if (tun && plan.separateDns(settings)) "vip-interactive" else null
         rules.addAll(settings.routes.compile(tun = tun, interactiveTag = interactive))
 
@@ -255,7 +272,7 @@ object ConfigPlanner {
             remote = remote.withField("detour", JsonPrimitive(interactive))
         }
 
-        val inbounds = ArrayList<JsonObject>(3)
+        val inbounds = ArrayList<JsonObject>(4)
         inbounds.add(buildJsonObject {
             put("type", "mixed")
             put("tag", "local")
@@ -269,6 +286,14 @@ object ConfigPlanner {
             put("listen_port", ports.healthPort)
             put("users", JsonArray(users))
         })
+        if (ports.appProxyPort > 0) {
+            inbounds.add(buildJsonObject {
+                put("type", "http")
+                put("tag", "app-vpn")
+                put("listen", "127.0.0.1")
+                put("listen_port", ports.appProxyPort)
+            })
+        }
         if (tun) {
             inbounds.add(buildJsonObject {
                 put("type", "tun")
@@ -299,9 +324,15 @@ object ConfigPlanner {
                 put("disabled", true)
             })
             put("experimental", buildJsonObject {
+                put("cache_file", buildJsonObject {
+                    put("enabled", true)
+                    put("path", "cache.db")
+                })
                 put("clash_api", buildJsonObject {
                     put("external_controller", "127.0.0.1:${ports.apiPort}")
                     put("secret", ports.apiSecret)
+                    put("access_control_allow_origin", buildJsonArray {})
+                    put("access_control_allow_private_network", false)
                 })
             })
             put("inbounds", JsonArray(inbounds))
@@ -329,6 +360,10 @@ object ConfigPlanner {
                 put("strategy", "ipv4_only")
                 put("reverse_mapping", tun && hasDomainRules)
                 put("cache_capacity", 4096)
+                put("optimistic", buildJsonObject {
+                    put("enabled", true)
+                    put("timeout", "1h")
+                })
                 put("timeout", "6s")
             })
         }

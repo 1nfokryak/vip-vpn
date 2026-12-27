@@ -17,6 +17,10 @@ object RussianAppsPreset {
         "com.brave.browser",
     )
 
+    private val excludedBrowserPrefixes = listOf(
+        "com.yandex.browser.",
+    )
+
     private val excludedVpnApps = setOf(
         "com.mistmanager.vipvpn",
         "dev.hexasoftware.v2box",
@@ -83,6 +87,7 @@ object RussianAppsPreset {
         if (pkg.isEmpty() || pkg == "android") return false
         if (excludedSystemPrefixes.any { pkg.startsWith(it) }) return false
         if (pkg in excludedBrowsers) return false
+        if (excludedBrowserPrefixes.any { pkg.startsWith(it) }) return false
         if (pkg in excludedVpnApps) return false
         if (excludedVpnPrefixes.any { pkg.startsWith(it) }) return false
         if (pkg.startsWith("ru.")) return true

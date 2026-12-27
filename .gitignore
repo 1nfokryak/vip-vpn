@@ -21,4 +21,7 @@ android/app/build/
 android/local.properties
 android/keystore/
 android/app/libs/*.aar
+android/app/libs/*.jar
+android/tools/android-routes-preset.json
 *.jks
+/docs/android-qa/

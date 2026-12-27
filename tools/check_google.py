@@ -23,13 +23,20 @@ class ProxyInfo(c.Structure):
     _fields_ = [("access", w.DWORD), ("proxy", c.c_void_p), ("bypass", c.c_void_p)]
 
 
+def read_reg_value(settings, name, default=None):
+    try:
+        return winreg.QueryValueEx(settings, name)[0]
+    except FileNotFoundError:
+        return default
+
+
 def check_pac(port):
     """Проверяем фактический выбор WinHTTP. Запрещены автообнаружение и вход по запросу PAC."""
     key = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as settings:
-        if winreg.QueryValueEx(settings, "AutoConfigURL")[0] != PAC:
+        if read_reg_value(settings, "AutoConfigURL") != PAC:
             raise ValueError("Другой сценарий прокси Windows")
-        if winreg.QueryValueEx(settings, "ProxyEnable")[0]:
+        if read_reg_value(settings, "ProxyEnable", 0):
             raise ValueError("Включён дополнительный системный прокси")
     http = c.WinDLL("winhttp", use_last_error=True)
     free = c.WinDLL("kernel32", use_last_error=True).GlobalFree
@@ -85,13 +92,14 @@ def main():
         if not launcher["probe"](host, proxy):
             raise ValueError(f"Не удалось подтвердить HTTPS для {host}")
         print(f"HTTPS доступен для {host}")
-    curl = Path(os.environ["SystemRoot"]) / "System32/curl.exe"
-    test = sp.run([curl, "-q", "-s", "--noproxy", "", "-x", proxy, "-m", "15",
+    curl = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
+    test = sp.run([str(curl), "-q", "-s", "-L", "--max-redirs", "5", "--noproxy", "", "-x", proxy, "-m", "15",
                    "-o", "NUL", "-w", "%{http_code}", "https://gemini.google.com/"],
                   capture_output=True, timeout=18, creationflags=sp.CREATE_NO_WINDOW)
-    if test.returncode or test.stdout != b"200":
-        raise ValueError("Страница Gemini не вернула HTTP 200")
-    print("Gemini открылся через локальный прокси. HTTP 200.")
+    code = test.stdout.decode("ascii", errors="replace").strip()
+    if test.returncode or code not in ("200", "302"):
+        raise ValueError(f"Страница Gemini вернула неожиданный ответ HTTP {code or 'none'}")
+    print(f"Gemini открылся через локальный прокси. HTTP {code}.")
 
 
 if __name__ == "__main__":

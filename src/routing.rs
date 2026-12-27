@@ -76,9 +76,13 @@ impl Target {
         if let Ok(ip) = s.parse::<IpAddr>() {
             return Self::network(ip, None);
         }
-        if let Some((address, prefix)) = s.split_once('/') {
-            if let Ok(ip) = address.parse::<IpAddr>() {
-                if !prefix.is_empty() {
+        if let Some((raw_addr, prefix)) = s.split_once('/') {
+            let addr = raw_addr
+                .strip_prefix('[')
+                .and_then(|a| a.strip_suffix(']'))
+                .unwrap_or(raw_addr);
+            if let Ok(ip) = addr.parse::<IpAddr>() {
+                if !prefix.is_empty() && (addr == raw_addr || ip.is_ipv6()) {
                     return Self::network(
                         ip,
                         Some(prefix.parse().ok().context("Проверьте длину маски CIDR.")?),
@@ -86,7 +90,8 @@ impl Target {
                 }
             }
         }
-        let with_scheme = if s.contains("://") {
+        let has_scheme = s.contains("://");
+        let with_scheme = if has_scheme {
             s.to_owned()
         } else {
             format!("https://{s}")
@@ -101,8 +106,22 @@ impl Target {
             "Укажите сайт без логина и пароля."
         );
         match url.host().context("Адрес сайта пуст.")? {
-            Host::Ipv4(ip) => Self::network(ip.into(), None),
-            Host::Ipv6(ip) => Self::network(ip.into(), None),
+            Host::Ipv4(ip) => {
+                ensure!(
+                    has_scheme
+                        || (!s.contains('/') && url.query().is_none() && url.fragment().is_none()),
+                    "Для IP укажите адрес или CIDR без пути."
+                );
+                Self::network(ip.into(), None)
+            }
+            Host::Ipv6(ip) => {
+                ensure!(
+                    has_scheme
+                        || (!s.contains('/') && url.query().is_none() && url.fragment().is_none()),
+                    "Для IPv6 укажите адрес или CIDR без пути."
+                );
+                Self::network(ip.into(), None)
+            }
             Host::Domain(host) => {
                 let name = host.strip_suffix('.').unwrap_or(host);
                 ensure!(
@@ -133,6 +152,50 @@ impl Target {
         let n = prefix.unwrap_or(bits);
         ensure!(n > 0 && n <= bits && u32::from(bits - n) <= trailing,
             "Проверьте маску и начальный адрес сети. Для всего трафика выберите маршрут по умолчанию.");
+        let forbidden = match ip {
+            IpAddr::V4(v) => {
+                let addr = u32::from(v);
+                let net_end = addr | if n == 32 { 0 } else { u32::MAX >> n };
+                let overlaps = |lo: std::net::Ipv4Addr, hi: std::net::Ipv4Addr| {
+                    addr <= u32::from(hi) && net_end >= u32::from(lo)
+                };
+                v.is_loopback()
+                    || v.is_unspecified()
+                    || v.is_multicast()
+                    || overlaps(
+                        std::net::Ipv4Addr::new(0, 0, 0, 0),
+                        std::net::Ipv4Addr::new(0, 255, 255, 255),
+                    )
+                    || overlaps(
+                        std::net::Ipv4Addr::new(127, 0, 0, 0),
+                        std::net::Ipv4Addr::new(127, 255, 255, 255),
+                    )
+                    || overlaps(
+                        std::net::Ipv4Addr::new(224, 0, 0, 0),
+                        std::net::Ipv4Addr::new(239, 255, 255, 255),
+                    )
+            }
+            IpAddr::V6(v) => {
+                let addr = u128::from(v);
+                let net_end = addr | if n == 128 { 0 } else { u128::MAX >> n };
+                let overlaps = |lo: std::net::Ipv6Addr, hi: std::net::Ipv6Addr| {
+                    addr <= u128::from(hi) && net_end >= u128::from(lo)
+                };
+                v.is_loopback()
+                    || v.is_unspecified()
+                    || v.is_multicast()
+                    || overlaps(
+                        std::net::Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0),
+                        std::net::Ipv6Addr::new(
+                            0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+                        ),
+                    )
+            }
+        };
+        ensure!(
+            !forbidden,
+            "Локальные, неопределённые и multicast-адреса нельзя добавлять в правила."
+        );
         Ok(Self::Network(ip.to_string(), n))
     }
 
@@ -229,36 +292,41 @@ impl Policy {
     }
 
     pub fn compile(&self, tun: bool, interactive: Option<&str>) -> Vec<Value> {
-        let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut domain_groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut ip_groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut proc_groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut domains = false;
         for r in &self.rules {
             let (priority, depth, field) = r.target.group();
-            domains |= priority < 2;
             let value = match &r.target {
                 Target::Exact(domain) => domain.clone(),
                 _ => r.target.display(),
             };
-            groups
-                .entry((priority, depth, field, r.path))
-                .or_default()
-                .push(value);
+            if priority < 2 {
+                domains = true;
+                domain_groups
+                    .entry((priority, depth, field, r.path))
+                    .or_default()
+                    .push(value);
+            } else if priority == 2 {
+                ip_groups
+                    .entry((priority, depth, field, r.path))
+                    .or_default()
+                    .push(value);
+            } else {
+                proc_groups
+                    .entry((priority, depth, field, r.path))
+                    .or_default()
+                    .push(value);
+            }
         }
         let mut rules = Vec::new();
         if tun {
             rules.push(json!({"inbound":"vpn-in","port":53,"action":"hijack-dns"}));
+            // Не даём DoT (порт 853) уйти напрямую, даже если маршрут по умолчанию Direct.
+            rules.push(json!({"inbound":"vpn-in","port":853,"action":"route","outbound":"vip"}));
             // Никогда не отправляем адрес собственного адаптера в direct.
             rules.push(json!({"inbound":"vpn-in","ip_cidr":["172.30.250.0/30"],"action":"reject"}));
-        }
-        if domains {
-            // Если прокси уже получил имя, ждать первых байтов не требуется.
-            rules.push(
-                json!({"ip_cidr":["0.0.0.0/0","::/0"],"network":"tcp","port":[80,443,8080,8443],
-                "action":"sniff","sniffer":["http","tls"],"timeout":"300ms"}),
-            );
-            rules.push(
-                json!({"ip_cidr":["0.0.0.0/0","::/0"],"network":"udp","port":443,
-                "action":"sniff","sniffer":["quic"],"timeout":"300ms"}),
-            );
         }
         // Ставим вариант UDP только перед соответствующим правилом VPN,
         // сохраняя все более приоритетные решения. Веб-QUIC остаётся с HTTPS.
@@ -266,24 +334,36 @@ impl Policy {
             json!({"network":"udp","port_range":["1:442","444:65535"],
                 "action":"route","outbound":tag})
         };
-        // Явные пользовательские сети важнее автоправила, а локальные и частные
-        // адреса не должны уходить в VPN из-за правил процессов или default = vpn.
-        let mut private_inserted = false;
-        for ((priority, _, field, path), values) in groups {
-            if !private_inserted && priority >= 3 {
-                rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
-                private_inserted = true;
-            }
-            if let Some(tag) = interactive.filter(|_| path == Path::Vpn) {
-                let mut rule = udp(tag);
-                rule[field] = json!(values);
-                rules.push(rule);
-            }
-            rules.push(json!({(field):values,"action":"route","outbound":path.tag()}));
+        let push_groups =
+            |rules: &mut Vec<Value>,
+             groups: BTreeMap<(u8, u8, &'static str, Path), Vec<String>>| {
+                for ((_, _, field, path), values) in groups {
+                    if let Some(tag) = interactive.filter(|_| path == Path::Vpn) {
+                        let mut rule = udp(tag);
+                        rule[field] = json!(values);
+                        rules.push(rule);
+                    }
+                    rules.push(json!({(field):values,"action":"route","outbound":path.tag()}));
+                }
+            };
+        // Явные пользовательские сети важнее автоправила ip_is_private.
+        push_groups(&mut rules, ip_groups);
+        // Частные и локальные адреса идут напрямую ДО sniff, чтобы не ждать 150 мс
+        // на LAN-запросах и не дать правилам процессов перехватить локальный трафик.
+        rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
+        if domains {
+            // Если прокси уже получил имя, ждать первых байтов не требуется.
+            rules.push(
+                json!({"ip_cidr":["0.0.0.0/0","::/0"],"network":"tcp","port":[80,443,8080,8443],
+                "action":"sniff","sniffer":["http","tls"],"timeout":"150ms"}),
+            );
+            rules.push(
+                json!({"ip_cidr":["0.0.0.0/0","::/0"],"network":"udp","port":443,
+                "action":"sniff","sniffer":["quic"],"timeout":"150ms"}),
+            );
         }
-        if !private_inserted {
-            rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
-        }
+        push_groups(&mut rules, domain_groups);
+        push_groups(&mut rules, proc_groups);
         if let Some(tag) = interactive.filter(|_| self.default == Path::Vpn) {
             rules.push(udp(tag));
         }
@@ -298,17 +378,18 @@ mod tests {
     #[test]
     fn normalize_and_serialize() {
         let mut policy = Policy::default();
-        policy.insert("https://пример.рф:443/путь?q=private#abc\n*.Example.org.\n=Example.org\n[2001:db8::1]\n192.0.2.0/24\nFirefox.exe\n\"C:\\Games\\First App.exe\"",Path::Direct).unwrap();
+        policy.insert("https://пример.рф:443/путь?q=private#abc\n*.Example.org.\n=Example.org\n[2001:db8::1]\n[2001:db8::]/32\n192.0.2.0/24\nFirefox.exe\n\"C:\\Games\\First App.exe\"",Path::Direct).unwrap();
         policy
             .insert("EXAMPLE.ORG\nfirefox.EXE", Path::Vpn)
             .unwrap();
         policy.validate().unwrap();
-        assert_eq!(policy.rules.len(), 7);
+        assert_eq!(policy.rules.len(), 8);
         assert_eq!(policy.rules[0].target.display(), "xn--e1afmkfd.xn--p1ai");
         assert_eq!(policy.rules[1].path, Path::Vpn);
         assert_eq!(policy.rules[2].path, Path::Direct);
         assert_eq!(policy.rules[3].target.display(), "2001:db8::1/128");
-        assert_eq!(policy.rules[5].path, Path::Vpn);
+        assert_eq!(policy.rules[4].target.display(), "2001:db8::/32");
+        assert_eq!(policy.rules[6].path, Path::Vpn);
         assert!(!serde_json::to_string(&policy).unwrap().contains("private"));
     }
 
@@ -318,8 +399,20 @@ mod tests {
         for invalid in [
             "*",
             "https://a:b@s.example",
+            "127.0.0.1",
+            "127.0.0.0/8",
             "127.0.0.1/24",
+            "126.0.0.0/7",
+            "::1",
+            "::",
+            "0.0.0.0",
+            "224.0.0.0/4",
+            "ff02::/16",
             "2001:db8::/129",
+            "[192.0.2.0]/24",
+            "192.0.2.1/path",
+            "192.0.2.1/",
+            "[2001:db8::1]/path",
             "0.0.0.0/0",
             "*.org",
             "https://a..org/",
@@ -354,13 +447,23 @@ mod tests {
             .iter()
             .filter_map(|r| r["outbound"].as_str())
             .collect();
+        // Порядок: port 853 -> vip, ip_cidr (узкий vip, широкий direct), ip_is_private -> direct,
+        // затем sniff (150ms), домены (=exact vip, sub vip, example direct), процессы (path vip, name direct).
         assert_eq!(
             order,
-            ["vip", "vip", "direct", "vip", "direct", "direct", "vip", "direct"]
+            ["vip", "vip", "direct", "direct", "vip", "vip", "direct", "vip", "direct"]
         );
         assert_eq!(rules[0]["action"], "hijack-dns");
-        assert_eq!(rules[1]["action"], "reject");
-        assert_eq!(rules[2]["action"], "sniff");
+        assert_eq!(rules[1]["port"], 853);
+        assert_eq!(rules[1]["outbound"], "vip");
+        assert_eq!(rules[2]["action"], "reject");
+        let priv_pos = rules
+            .iter()
+            .position(|r| r["ip_is_private"] == true)
+            .unwrap();
+        let sniff_pos = rules.iter().position(|r| r["action"] == "sniff").unwrap();
+        assert!(priv_pos < sniff_pos);
+        assert_eq!(rules[sniff_pos]["timeout"], "150ms");
         let split = policy.compile(true, Some("interactive"));
         let original: Vec<_> = split
             .iter()
@@ -396,8 +499,15 @@ mod tests {
         assert!(many.insert("overflow.example", Path::Vpn).is_err());
         assert_eq!(many.rules.len(), 4096);
         let default_rules = Policy::default().compile(true, None);
-        assert_eq!(default_rules.len(), 3);
-        assert_eq!(default_rules[2]["ip_is_private"], true);
-        assert_eq!(default_rules[2]["outbound"], "direct");
+        assert_eq!(default_rules.len(), 4);
+        assert_eq!(default_rules[0]["action"], "hijack-dns");
+        assert_eq!(default_rules[1]["port"], 853);
+        assert_eq!(default_rules[1]["outbound"], "vip");
+        assert_eq!(default_rules[2]["action"], "reject");
+        assert_eq!(default_rules[3]["ip_is_private"], true);
+        assert_eq!(default_rules[3]["outbound"], "direct");
+        let local_rules = Policy::default().compile(false, None);
+        assert_eq!(local_rules.len(), 1);
+        assert_eq!(local_rules[0]["ip_is_private"], true);
     }
 }

@@ -76,6 +76,8 @@ class AutoPauseTest {
             "com.google.android.youtube",
             "com.google.android.gm",
             "com.yandex.browser",
+            "com.yandex.browser.alpha",
+            "com.yandex.browser.lite",
             "org.mozilla.firefox",
             "org.mozilla.focus",
             "com.opera.browser",
@@ -330,5 +332,26 @@ class AutoPauseTest {
         assertEquals(AutoPauseDecision.Resume, sm.onForegroundPackage("com.discord", paused, 2_200L))
         assertEquals(AutoPauseMode.ActiveVpn, sm.mode)
         assertNull(sm.pausedByPackage)
+    }
+
+    @Test
+    fun stateMachineDefaultDebounceIs600MsAndLowercasesPackages() {
+        val sm = AutoPauseStateMachine()
+        assertEquals(600L, sm.resumeDebounceMs)
+        val pausedMixed = setOf("RU.SberbankMobile")
+
+        sm.onVpnConnected()
+        assertEquals(
+            AutoPauseDecision.Pause("ru.sberbankmobile"),
+            sm.onForegroundPackage("Ru.SberbankMobile", pausedMixed, 100L),
+        )
+        assertEquals("ru.sberbankmobile", sm.pausedByPackage)
+        // Still paused if same app stays in mixed-case list
+        assertEquals(AutoPauseDecision.None, sm.onPackagesChanged(setOf("RU.SBERBANKMOBILE")))
+        // Leaves to launcher at t=200 -> 599ms later still paused, 600ms resumes
+        assertEquals(AutoPauseDecision.None, sm.onForegroundPackage("com.launcher", pausedMixed, 200L))
+        assertEquals(AutoPauseDecision.None, sm.onTick(799L))
+        assertEquals(AutoPauseDecision.Resume, sm.onTick(800L))
+        assertEquals(AutoPauseMode.ActiveVpn, sm.mode)
     }
 }

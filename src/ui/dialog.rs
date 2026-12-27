@@ -11,6 +11,7 @@ impl Page {
             Self::Subscription => (502, 280),
             Self::Manual => (646, 370),
             Self::About => (514, 312),
+            Self::Update => (486, 228),
         }
     }
 
@@ -25,6 +26,7 @@ impl Page {
             Self::Subscription => ("Импорт подписки", art::GLOBE),
             Self::Manual => ("Свой сервер", art::PC),
             Self::About => ("Справка", art::INFO),
+            Self::Update => ("Обновление VIP VPN", art::DOWN),
         }
     }
 }
@@ -96,7 +98,7 @@ impl App {
             let (x, y) = position(owner, info.rcWork, px(w), px(h), px(9));
             let popup = CreateWindowExW(
                 WS_EX_CONTROLPARENT,
-                wide(DIALOG_CLASS).as_ptr(),
+                wide(&dialog_class()).as_ptr(),
                 wide(page.heading().0).as_ptr(),
                 WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
                 x,
@@ -109,11 +111,12 @@ impl App {
                 null(),
             );
             if popup.is_null() {
-                message(self.hwnd, "Не удалось открыть окно.", MB_ICONERROR);
+                self.queue_message(self.hwnd, "Не удалось открыть окно.", MB_ICONERROR);
                 return;
             }
             self.previous_focus = GetFocus();
             self.dialog = popup;
+            self.dialog_paint = Some(Surface::new(popup, w, h));
             self.page = page;
             self.hover = 0;
             EnableWindow(self.hwnd, 0);
@@ -141,6 +144,7 @@ impl App {
         }
         self.loading = None;
         self.page = Page::Home;
+        self.dialog_paint = None;
         let popup = std::mem::replace(&mut self.dialog, null_mut());
         self.hover = 0;
         // Включаем владельца перед уничтожением диалога, чтобы Windows

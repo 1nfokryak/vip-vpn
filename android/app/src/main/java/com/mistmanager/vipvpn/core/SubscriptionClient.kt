@@ -1,18 +1,28 @@
 package com.mistmanager.vipvpn.core
 
+import com.mistmanager.vipvpn.BuildConfig
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.util.Arrays
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
+internal fun requestProxy(port: Int?): Proxy {
+    if (port == null) return Proxy.NO_PROXY
+    require(port in 1..65535) { "Недоступен порт VPN." }
+    return Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
+}
+
 object SubscriptionClient {
-    const val USER_AGENT = "VIP-VPN/1.3.3"
+    const val USER_AGENT = "VIP-VPN/${BuildConfig.VERSION_NAME}"
     const val MAX_RESPONSE_BYTES = 1024 * 1024
     const val TIMEOUT_MS = 15_000
     const val MAX_REDIRECTS = 3
@@ -23,12 +33,19 @@ object SubscriptionClient {
         ModernTlsSocketFactory(ctx.socketFactory)
     }
 
-    fun fetch(link: String): List<Profile> {
+    fun fetch(
+        link: String,
+        proxyPort: Int? = null,
+        activeConnection: AtomicReference<HttpsURLConnection?>? = null,
+        isCancelled: () -> Boolean = { false },
+    ): List<Profile> {
+        val proxy = requestProxy(proxyPort)
         var current = validateHttpsUrl(link.trim())
         var redirects = 0
 
         while (true) {
-            val conn = (URL(current).openConnection() as? HttpsURLConnection)
+            check(!isCancelled()) { "Подключение изменилось. Повторите загрузку подписки." }
+            val conn = (URL(current).openConnection(proxy) as? HttpsURLConnection)
                 ?: throw IllegalArgumentException("Подписка требует HTTPS.")
             conn.sslSocketFactory = tlsFactory
             conn.instanceFollowRedirects = false
@@ -39,10 +56,17 @@ object SubscriptionClient {
             conn.setRequestProperty("User-Agent", USER_AGENT)
             conn.setRequestProperty("Accept", "text/plain, */*")
 
+            activeConnection?.set(conn)
             try {
+                if (isCancelled()) {
+                    throw IllegalStateException("Подключение изменилось. Повторите загрузку подписки.")
+                }
                 val status = try {
                     conn.responseCode
                 } catch (_: IOException) {
+                    if (isCancelled()) {
+                        throw IllegalStateException("Подключение изменилось. Повторите загрузку подписки.")
+                    }
                     throw IllegalStateException("Не удалось скачать подписку. Проверьте адрес и сеть.")
                 }
 
@@ -67,10 +91,15 @@ object SubscriptionClient {
                 }
 
                 val bodyBytes = try {
-                    readBounded(conn.inputStream, MAX_RESPONSE_BYTES)
+                    readBounded(conn.inputStream, MAX_RESPONSE_BYTES, isCancelled)
                 } catch (e: IllegalArgumentException) {
                     throw e
+                } catch (e: IllegalStateException) {
+                    throw e
                 } catch (_: IOException) {
+                    if (isCancelled()) {
+                        throw IllegalStateException("Подключение изменилось. Повторите загрузку подписки.")
+                    }
                     throw IllegalStateException("Ошибка чтения подписки.")
                 }
 
@@ -81,6 +110,7 @@ object SubscriptionClient {
                     Arrays.fill(bodyBytes, 0.toByte())
                 }
             } finally {
+                activeConnection?.compareAndSet(conn, null)
                 conn.disconnect()
             }
         }
@@ -99,12 +129,13 @@ object SubscriptionClient {
         return raw
     }
 
-    private fun readBounded(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+    private fun readBounded(stream: java.io.InputStream, maxBytes: Int, isCancelled: () -> Boolean): ByteArray {
         stream.use { input ->
             val out = ByteArrayOutputStream()
             val buf = ByteArray(8192)
             var total = 0
             while (true) {
+                check(!isCancelled()) { "Подключение изменилось. Повторите загрузку подписки." }
                 val read = input.read(buf)
                 if (read == -1) break
                 total += read

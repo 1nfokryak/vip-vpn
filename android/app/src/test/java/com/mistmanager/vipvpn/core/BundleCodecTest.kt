@@ -27,6 +27,21 @@ class BundleCodecTest {
         assertThrows(IllegalArgumentException::class.java) {
             Settings(probe = "https://example.org/", mtu = 1400, port = 4000, dns = "127.0.0.1").validate()
         }
+        assertThrows(IllegalArgumentException::class.java) {
+            Settings(probe = "https://example.org/check\nline").validate()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Settings(probe = "https://example.org/check path").validate()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Settings(probe = "https://example.org:0/generate_204").validate()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Settings(autoPausePackages = List(513) { "com.example.app$it" }).validate()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Settings(autoPausePackages = listOf("com.example.bad\nname")).validate()
+        }
         Settings(probe = "https://example.org/", mtu = 1400, port = 4000, dns = "9.9.9.9").validate()
     }
 

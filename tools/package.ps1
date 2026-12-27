@@ -1,10 +1,26 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([switch]$SkipBuild)
+param(
+    [switch]$SkipBuild,
+    [switch]$Offline
+)
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+function Write-Sha256File([string]$FilePath, [string]$OutPath) {
+    $digest = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $leaf = Split-Path -Leaf $FilePath
+    [System.IO.File]::WriteAllText($OutPath, "$digest  $leaf`r`n", [System.Text.Encoding]::ASCII)
+}
+
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 Push-Location -LiteralPath $root
 try {
+    $cargoText = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding utf8
+    if ($cargoText -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
+        throw 'Could not read [package].version from Cargo.toml'
+    }
+    $ver = $Matches[1]
     $core = 'core\sing-box.exe'
     $expectedZip = '8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405'
     $expectedBinary = '221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6'
@@ -13,22 +29,37 @@ try {
     $name = 'VIP VPN by mistmanager'
     $dir = "dist\$name"
     $exe = "$dir\$name.exe"
+    $stagingResolved = [System.IO.Path]::GetFullPath((Join-Path $root $dir))
+    $distRoot = [System.IO.Path]::GetFullPath((Join-Path $root 'dist'))
+    if ($stagingResolved.StartsWith($distRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $stagingResolved)) {
+        Remove-Item -LiteralPath $stagingResolved -Recurse -Force
+    }
     New-Item -ItemType Directory -Force -Path 'core','target',"$dir\core" | Out-Null
     if (!(Test-Path -LiteralPath $core)) {
         if (!(Test-Path -LiteralPath $archive)) {
             Invoke-WebRequest "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/$coreName.zip" -UseBasicParsing -OutFile $archive
         }
-        if ((Get-FileHash -LiteralPath $archive).Hash -ne $expectedZip) { throw 'SHA-256 mismatch (archive)' }
+        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedZip) {
+            Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+            throw 'SHA-256 mismatch (archive)'
+        }
         Expand-Archive -LiteralPath $archive -DestinationPath 'target' -Force
         Copy-Item -LiteralPath "target\$coreName\sing-box.exe" -Destination 'core'
     }
-    if ((Get-FileHash -LiteralPath $core).Hash -ne $expectedBinary) { throw 'SHA-256 mismatch (sing-box.exe)' }
+    if ((Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedBinary) { throw 'SHA-256 mismatch (sing-box.exe)' }
     if (!$SkipBuild) {
-        cargo build --release --locked --features standalone
+        $cargoArgs = @('build', '--release', '--locked', '--features', 'standalone')
+        if ($Offline) { $cargoArgs += '--offline' }
+        & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed' }
     }
     $built = 'target\release\vip-vpn.exe'
-    if ((Get-Item -LiteralPath $built).Length -lt 20MB) { throw 'Expected a standalone build. Run without -SkipBuild.' }
+    $builtItem = Get-Item -LiteralPath $built
+    if ($builtItem.Length -lt 20MB) { throw 'Expected a standalone build. Run without -SkipBuild.' }
+    $fileVersion = $builtItem.VersionInfo.FileVersion
+    if ($fileVersion -ne $ver) {
+        throw "PE FileVersion mismatch: expected '$ver', got '$fileVersion'. Run without -SkipBuild."
+    }
     Copy-Item -LiteralPath $built -Destination $exe -Force
     Copy-Item -LiteralPath 'core\LICENSE','core\COPYING.txt' -Destination "$dir\core" -Force
     Copy-Item -LiteralPath 'README.md' -Destination "$dir\README.txt" -Force
@@ -48,6 +79,7 @@ try {
     $licenses | Set-Content -LiteralPath "$dir\THIRD-PARTY.txt" -Encoding utf8
     $zip = "dist\VIP-VPN-by-mistmanager-win64.zip"
     $files = @($exe,"$dir\core\LICENSE","$dir\core\COPYING.txt","$dir\README.txt","$dir\THIRD-PARTY.txt","$dir\GIF-SOURCES.txt")
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $stream = [System.IO.File]::Open((Join-Path $root $zip), [System.IO.FileMode]::Create)
     try {
@@ -59,10 +91,19 @@ try {
             }
         } finally { $packageZip.Dispose() }
     } finally { $stream.Dispose() }
-    $hash = (Get-FileHash -LiteralPath $zip).Hash
-    "$((Get-FileHash -LiteralPath $exe).Hash)  $(Split-Path -Leaf $exe)" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
-    "$hash  $(Split-Path -Leaf $zip)" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
-    Get-Item -LiteralPath $exe,$zip | Select-Object Name,Length
+    Write-Sha256File (Join-Path $root $exe) (Join-Path $root "$exe.sha256")
+    Write-Sha256File (Join-Path $root $zip) (Join-Path $root "$zip.sha256")
+
+    $releaseDir = "dist\release-$ver"
+    New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+    $releaseExe = "$releaseDir\VIP.VPN.by.mistmanager.exe"
+    $releaseZip = "$releaseDir\VIP-VPN-by-mistmanager-win64.zip"
+    Copy-Item -LiteralPath $exe -Destination $releaseExe -Force
+    Copy-Item -LiteralPath $zip -Destination $releaseZip -Force
+    Write-Sha256File (Join-Path $root $releaseExe) (Join-Path $root "$releaseExe.sha256")
+    Write-Sha256File (Join-Path $root $releaseZip) (Join-Path $root "$releaseZip.sha256")
+
+    Get-Item -LiteralPath $exe,$zip,$releaseExe,$releaseZip | Select-Object FullName,Length
 } finally {
     Pop-Location
 }

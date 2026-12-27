@@ -1,5 +1,6 @@
 package com.mistmanager.vipvpn.core
 
+import com.mistmanager.vipvpn.ui.UpdateUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -60,6 +61,51 @@ class LogRedactorTest {
             "https://example.org/sub",
             SubscriptionClient.validateHttpsUrl("https://example.org/sub"),
         )
+    }
+
+    @Test
+    fun redactsExtendedUrlsSchemesAuthAndKeyFormats() {
+        val secretHex32 = "0123456789abcdef0123456789abcdef"
+        val secretHex64 = secretHex32 + secretHex32
+        val line = listOf(
+            "sub=https://sub.example.org/api/v1/secret-token?user=alice",
+            "gh=https://github.com/1nfokryak/vip-vpn/releases/download/v1.3.4/app.apk",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "PrivateKey = YmFzZTY0X3ByaXZhdGVfa2V5",
+            "api_key=k1 probe_token=t1 api_secret=s1 obfs_password=o1 short_id=abcd pwd=p1 key=raw",
+            """escaped={\"password\":\"esc_pw\",\"token\":\"esc_tok\"}""",
+            "token: $secretHex32 secret=$secretHex64",
+            "s4=socks4://user:pw@example.org:1080 s4a=socks4a://example.org:1080 ss=shadowsocks://abc wg=wireguard://def hy=hysteria://ghi any=anytls://jkl",
+        ).joinToString(" ")
+
+        val redacted = LogRedactor.redact(line)
+        assertFalse(redacted.contains("secret-token"))
+        assertFalse(redacted.contains("user=alice"))
+        assertTrue(redacted.contains("https://sub.example.org/[СКРЫТО]"))
+        assertTrue(redacted.contains("https://github.com/1nfokryak/vip-vpn/releases/download/v1.3.4/app.apk"))
+        assertTrue(redacted.contains("Authorization: Basic [СКРЫТО]"))
+        assertFalse(redacted.contains("dXNlcjpwYXNz"))
+        assertFalse(redacted.contains("YmFzZTY0X3ByaXZhdGVfa2V5"))
+        assertFalse(redacted.contains("=k1"))
+        assertFalse(redacted.contains("=t1"))
+        assertFalse(redacted.contains("=s1"))
+        assertFalse(redacted.contains("=o1"))
+        assertFalse(redacted.contains("=abcd"))
+        assertFalse(redacted.contains("=p1"))
+        assertFalse(redacted.contains("=raw"))
+        assertFalse(redacted.contains("esc_pw"))
+        assertFalse(redacted.contains("esc_tok"))
+        assertFalse(redacted.contains(secretHex32))
+        assertTrue(redacted.contains("socks4://[СКРЫТО]"))
+        assertTrue(redacted.contains("socks4a://[СКРЫТО]"))
+        assertTrue(redacted.contains("shadowsocks://[СКРЫТО]"))
+        assertTrue(redacted.contains("wireguard://[СКРЫТО]"))
+        assertTrue(redacted.contains("hysteria://[СКРЫТО]"))
+        assertTrue(redacted.contains("anytls://[СКРЫТО]"))
+
+        val err = UpdateUiState.Error("fail https://sub.example.org/private/123 password=hunter2")
+        assertFalse(err.message.contains("private/123"))
+        assertFalse(err.message.contains("hunter2"))
     }
 
     private fun <T : Throwable> assertThrows(expected: Class<T>, block: () -> Unit): T {

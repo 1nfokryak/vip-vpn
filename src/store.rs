@@ -78,6 +78,7 @@ impl Settings {
             .parse::<std::net::IpAddr>()
             .ok()
             .context("Укажите IP-адрес DNS-сервера.")?;
+        ensure!(ip.is_ipv4(), "Укажите IPv4-адрес DNS-сервера.");
         ensure!(
             !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast(),
             "Укажите внешний DNS-сервер."
@@ -92,7 +93,37 @@ impl Settings {
                 && url.password().is_none(),
             "Нужен адрес HTTPS без логина и пароля."
         );
+        ensure!(
+            is_public_probe_host(&url),
+            "Адрес проверки HTTPS не должен вести на локальную или частную сеть."
+        );
         Ok(())
+    }
+}
+
+fn is_public_probe_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            !ip.is_loopback()
+                && !ip.is_private()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let seg0 = ip.segments()[0];
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && (seg0 & 0xfe00) != 0xfc00
+                && (seg0 & 0xffc0) != 0xfe80
+        }
+        Some(url::Host::Domain(host)) => {
+            let lc = host.trim_end_matches('.').to_ascii_lowercase();
+            lc != "localhost" && !lc.ends_with(".localhost") && !lc.ends_with(".local")
+        }
+        None => false,
     }
 }
 
@@ -154,6 +185,18 @@ impl State {
         bundle.settings.validate()?;
         let mut next = self.clone();
         next.settings = bundle.settings;
+        // Выбор доверенного резерва принадлежит владельцу ПК. Файл не может
+        // назначить свой ключ или снять ранее включённую защиту.
+        next.settings.reserve = self.settings.reserve;
+        next.settings.network_lock |= self.settings.network_lock;
+        if self.settings.network_lock && self.settings.mode == Mode::Tun {
+            next.settings.mode = Mode::Tun;
+        }
+        next.settings.strict |= self.settings.strict;
+        next.settings.secure_dns |= self.settings.secure_dns;
+        for profile in &bundle.profiles {
+            Endpoint::parse(&profile.key)?.check_security(next.settings.strict)?;
+        }
         let added = if bundle.profiles.is_empty() {
             0
         } else {
@@ -222,17 +265,11 @@ impl Bundle {
             bundle.profiles.len() <= MAX_PROFILES,
             "Допускается до {MAX_PROFILES} профилей."
         );
-        for p in &bundle.profiles {
-            let e = Endpoint::parse(&p.key)?;
-            e.check_security(bundle.settings.strict)?;
+        for p in &mut bundle.profiles {
+            *p = Profile::new(&p.key, &p.name)?;
+            Endpoint::parse(&p.key)?.check_security(bundle.settings.strict)?;
         }
-        if bundle
-            .settings
-            .reserve
-            .is_some_and(|id| !bundle.profiles.iter().any(|p| p.identity() == id))
-        {
-            bundle.settings.reserve = None;
-        }
+        bundle.settings.reserve = None;
         Ok(bundle)
     }
 }
@@ -278,6 +315,12 @@ fn protect(data: &mut [u8], encrypt: bool) -> Result<Vec<u8>> {
                 "расшифровать"
             }
         );
+        if out.cbData == 0 || out.pbData.is_null() {
+            if !out.pbData.is_null() {
+                LocalFree(out.pbData.cast());
+            }
+            bail!("Windows вернула пустой буфер при обработке данных.");
+        }
         let slice = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
         let bytes = slice.to_vec();
         slice.zeroize();
@@ -295,20 +338,38 @@ pub fn app_dir() -> Result<PathBuf> {
 pub fn data_path(name: &str) -> Result<PathBuf> {
     Ok(app_dir()?.join(format!("{name}.dpapi")))
 }
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..5 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 4 && matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)) => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 pub fn save_data<T: Serialize>(name: &str, value: &T) -> Result<()> {
     let file = data_path(name)?;
-    let tmp = file.with_extension("tmp");
+    let id = getrandom::u64().map_err(|_| anyhow::anyhow!("Не удалось создать временное имя."))?;
+    let tmp = file.with_extension(format!("{id:016x}.tmp"));
     let mut plain = Zeroizing::new(serde_json::to_vec(value)?);
     let sealed = protect(&mut plain, true)?;
     ensure!(
         sealed.len() < 16 * 1024 * 1024,
         "Слишком большой файл профилей."
     );
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(&sealed)?;
-    f.sync_all()?;
+    let mut f = fs::File::create_new(&tmp)?;
+    let written = f.write_all(&sealed).and_then(|_| f.sync_all());
     drop(f);
-    fs::rename(tmp, file)?;
+    if let Err(error) = written.and_then(|_| rename_with_retry(&tmp, &file)) {
+        let _ = fs::remove_file(tmp);
+        return Err(error.into());
+    }
     Ok(())
 }
 pub fn load_data<T: serde::de::DeserializeOwned>(name: &str) -> Result<Option<T>> {
@@ -371,19 +432,28 @@ pub fn read_file(path: &Path) -> Result<String> {
     }
 }
 
-pub fn subscription(link: &str) -> Result<Vec<Profile>> {
+pub fn subscription(link: &str, proxy: Option<&str>) -> Result<Vec<Profile>> {
     let url = url::Url::parse(link.trim())
         .ok()
         .context("Неверная ссылка подписки.")?;
     ensure!(
-        url.scheme() == "https" && url.username().is_empty() && url.password().is_none(),
+        url.scheme() == "https"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none(),
         "Подписка требует HTTPS."
     );
-    let agent = ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(14))
         .redirects(0)
-        .user_agent(concat!("VIP-VPN/", env!("CARGO_PKG_VERSION")))
-        .build();
+        .try_proxy_from_env(false)
+        .https_only(true)
+        .user_agent(concat!("VIP-VPN/", env!("CARGO_PKG_VERSION")));
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy_cfg = ureq::Proxy::new(p).context("Некорректный адрес прокси для подписки.")?;
+        builder = builder.proxy(proxy_cfg);
+    }
+    let agent = builder.build();
     let response = agent
         .get(url.as_str())
         .call()
@@ -392,13 +462,17 @@ pub fn subscription(link: &str) -> Result<Vec<Profile>> {
     if response.status() != 200 {
         bail!("Нужна прямая HTTPS-ссылка на список ключей.");
     }
+    read_subscription(response.into_reader())
+}
+
+fn read_subscription(reader: impl Read) -> Result<Vec<Profile>> {
     let mut text = Zeroizing::new(String::new());
-    response
-        .into_reader()
+    reader
         .take(1048577)
         .read_to_string(&mut text)
         .ok()
         .context("Ошибка чтения подписки.")?;
+    ensure!(text.len() <= 1048576, "Размер подписки превышает 1 МБ.");
     Profile::list(&text)
 }
 
@@ -446,6 +520,50 @@ mod tests {
         s.port = 4000;
         s.dns = "127.0.0.1".into();
         assert!(s.validate().is_err());
+        s.dns = "2001:4860:4860::8888".into();
+        assert!(s.validate().is_err());
+        s.dns = "::1".into();
+        assert!(s.validate().is_err());
+        s.dns = "9.9.9.9".into();
+        for bad_probe in [
+            "https://127.0.0.1/",
+            "https://10.0.0.1/",
+            "https://172.16.0.1/",
+            "https://192.168.1.1/",
+            "https://169.254.1.1/",
+            "https://localhost/",
+            "https://foo.localhost/",
+            "https://router.local/",
+            "https://[::1]/",
+            "https://[fc00::1]/",
+            "https://[fe80::1]/",
+        ] {
+            s.probe = bad_probe.into();
+            assert!(
+                s.validate().is_err(),
+                "expected rejected probe: {bad_probe}"
+            );
+        }
+        s.probe = "https://www.gstatic.com/generate_204".into();
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn rename_with_retry_replaces_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "vip-vpn-rename-test-{}-{}",
+            getrandom::u64().unwrap(),
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.tmp");
+        let dst = dir.join("b.dpapi");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        rename_with_retry(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        assert!(!src.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn bundle_round_trip_and_export_strips_keys() {
@@ -472,6 +590,52 @@ mod tests {
         assert_eq!(state.settings.routes.rules.len(), 1);
     }
     #[test]
+    fn import_keeps_machine_protection_and_owner_chosen_reserve() {
+        let mut state = State::default();
+        state.settings.network_lock = true;
+        let saved = Profile::new("hy2://pass@backup.example.org", "").unwrap();
+        let original = saved.identity();
+        state.settings.reserve = Some(original);
+        state.merge(vec![saved]).unwrap();
+        let imported = Profile::new("hy2://pass@new.example.org", "").unwrap();
+        let mut bundle = Bundle {
+            format: BUNDLE_FORMAT.into(),
+            version: BUNDLE_VERSION,
+            settings: Settings {
+                mode: Mode::Local,
+                network_lock: false,
+                strict: false,
+                secure_dns: false,
+                reserve: Some(imported.identity()),
+                ..Settings::default()
+            },
+            profiles: vec![imported],
+        };
+        let mut insecure = bundle.clone();
+        insecure.profiles = vec![Profile::new("http://example.org:8080", "").unwrap()];
+        assert!(state.apply_bundle(insecure).is_err());
+        assert_eq!(state.profiles.len(), 1);
+        assert_eq!(state.settings.reserve, Some(original));
+        bundle.profiles[0].name = "Новый\u{202e}\nсервер".to_owned();
+        let parsed = Bundle::parse(&serde_json::to_string(&bundle).unwrap()).unwrap();
+        assert!(parsed.settings.reserve.is_none());
+        assert_eq!(state.apply_bundle(parsed).unwrap(), 1);
+        assert_eq!(state.settings.mode, Mode::Tun);
+        assert!(state.settings.network_lock && state.settings.strict && state.settings.secure_dns);
+        assert_eq!(state.settings.reserve, Some(original));
+        assert_eq!(state.current().unwrap().name, "Новыйсервер");
+    }
+
+    #[test]
+    fn oversized_subscription_cannot_be_accepted_as_partial_list() {
+        let mut list = b"hy2://pass@example.org\n".to_vec();
+        list.resize(1_048_576, b' ');
+        assert_eq!(read_subscription(&list[..]).unwrap().len(), 1);
+        list.extend_from_slice(b"\nhy2://more@example.org\n");
+        assert!(read_subscription(&list[..]).is_err());
+    }
+
+    #[test]
     fn bundle_rejects_bad_version_and_insecure_key() {
         let bad_ver = r#"{"format":"vip-vpn-config","version":99,"settings":{},"profiles":[]}"#;
         assert!(Bundle::parse(bad_ver).is_err());
@@ -485,5 +649,11 @@ mod tests {
         assert_eq!(state.apply_bundle(b).unwrap(), 1);
         assert_eq!(state.profiles.len(), 1);
         assert_eq!(state.profiles[0].name, "ok");
+    }
+    #[test]
+    fn subscription_rejects_insecure_url_and_bad_proxy() {
+        assert!(subscription("http://example.org/sub", None).is_err());
+        assert!(subscription("https://user:pass@example.org/sub", None).is_err());
+        assert!(subscription("https://example.org/sub", Some("://bad-proxy")).is_err());
     }
 }

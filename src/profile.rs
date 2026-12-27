@@ -201,11 +201,15 @@ impl Endpoint {
             })
             .context("Укажите порт.")?;
         ensure!(port > 0, "Порт должен быть от 1 до 65535.");
-        let p = Params(
-            u.query_pairs()
-                .map(|(k, v)| (k.to_lowercase(), v.into_owned()))
-                .collect(),
-        );
+        let mut query_map = BTreeMap::new();
+        for (k, v) in u.query_pairs() {
+            ensure!(
+                !k.chars().any(char::is_control) && !v.chars().any(char::is_control),
+                "В параметрах ключа есть управляющие символы."
+            );
+            query_map.insert(k.to_lowercase(), v.into_owned());
+        }
+        let p = Params(query_map);
         let title = name_for(&unesc(u.fragment().unwrap_or(""))?, &server);
         let user = unesc(u.username())?;
         let pass = u.password().map(unesc).transpose()?;
@@ -227,15 +231,34 @@ impl Endpoint {
                     "Неизвестный параметр flow."
                 );
                 let mut ob = json!({"type":"vless","uuid":uuid(&user)?,"flow":flow.trim_end_matches("-udp443")});
-                if !p.get("packetencoding").is_empty() {
-                    ob["packet_encoding"] = json!(p.get("packetencoding"));
+                let pe = p.get("packetencoding");
+                if !pe.is_empty() {
+                    ensure!(
+                        matches!(pe, "packetaddr" | "xudp"),
+                        "Неизвестное значение packetEncoding."
+                    );
+                    ob["packet_encoding"] = json!(pe);
                 }
                 ("VLESS", ob)
             }
-            "vmess" => (
-                "VMess",
-                json!({"type":"vmess","uuid":uuid(&user)?,"security":p.first(&["scy"],"auto"),"alter_id":p.get("aid").parse::<u32>().unwrap_or(0)}),
-            ),
+            "vmess" => {
+                let aid_raw = p.get("aid");
+                let aid = if aid_raw.is_empty() {
+                    0u32
+                } else {
+                    aid_raw
+                        .parse::<u32>()
+                        .ok()
+                        .context("Проверьте параметр aid VMess.")?
+                };
+                if aid > 0 {
+                    warning = Some("VMess с alter_id > 0 использует устаревший режим безопасности. Рекомендуется alter_id = 0.");
+                }
+                (
+                    "VMess",
+                    json!({"type":"vmess","uuid":uuid(&user)?,"security":p.first(&["scy"],"auto"),"alter_id":aid}),
+                )
+            }
             "trojan" => (
                 "Trojan",
                 json!({"type":"trojan","password":required(&auth)?}),
@@ -252,10 +275,22 @@ impl Endpoint {
                 ensure!(p.get("mport").is_empty(), "Укажите один порт Hysteria 2.");
                 ("Hysteria 2", ob)
             }
-            "tuic" => (
-                "TUIC",
-                json!({"type":"tuic","uuid":uuid(&user)?,"password":required(pass.as_deref().unwrap_or(""))?,"congestion_control":p.first(&["congestion_control","congestion"],"cubic"),"udp_relay_mode":p.first(&["udp_relay_mode"],"native")}),
-            ),
+            "tuic" => {
+                let cc = p.first(&["congestion_control", "congestion"], "cubic");
+                ensure!(
+                    matches!(cc, "cubic" | "new_reno" | "bbr"),
+                    "Неизвестный алгоритм congestion_control для TUIC."
+                );
+                let mode = p.first(&["udp_relay_mode"], "native");
+                ensure!(
+                    matches!(mode, "native" | "quic"),
+                    "Неизвестный режим udp_relay_mode для TUIC."
+                );
+                (
+                    "TUIC",
+                    json!({"type":"tuic","uuid":uuid(&user)?,"password":required(pass.as_deref().unwrap_or(""))?,"congestion_control":cc,"udp_relay_mode":mode}),
+                )
+            }
             "ss" => {
                 ensure!(
                     p.get("plugin").is_empty(),
@@ -325,7 +360,13 @@ impl Endpoint {
                     ob["transport"] = tr;
                 }
                 "grpc" => {
-                    ob["transport"] = json!({"type":"grpc","service_name":p.first(&["servicename","service_name","path"],"").trim_start_matches('/')});
+                    ob["transport"] = json!({
+                        "type":"grpc",
+                        "service_name":p.first(&["servicename","service_name","path"],"").trim_start_matches('/'),
+                        "idle_timeout":"15s",
+                        "ping_timeout":"10s",
+                        "permit_without_stream":false
+                    });
                 }
                 "http" | "h2" => {
                     ob["transport"] = json!({"type":"http","host":host.split(',').filter(|s|!s.is_empty()).collect::<Vec<_>>(),"path":path});
@@ -357,6 +398,24 @@ impl Endpoint {
             let sni = p.first(&["sni", "servername", "peer"], &server);
             let mut tls = json!({"enabled":true,"server_name":sni});
             let fp = p.get("fp");
+            if !fp.is_empty() {
+                ensure!(
+                    matches!(
+                        fp,
+                        "chrome"
+                            | "firefox"
+                            | "edge"
+                            | "safari"
+                            | "360"
+                            | "qq"
+                            | "ios"
+                            | "android"
+                            | "random"
+                            | "randomized"
+                    ),
+                    "Неизвестный профиль uTLS (fp)."
+                );
+            }
             if sec == "reality" {
                 let key = p.get("pbk");
                 ensure!(
@@ -372,8 +431,11 @@ impl Endpoint {
                 );
                 tls["reality"] = json!({"enabled":true,"public_key":key,"short_id":sid});
             }
-            if (sec == "reality" || !fp.is_empty()) && !matches!(protocol, "TUIC" | "Hysteria 2") {
-                tls["utls"] = json!({"enabled":true,"fingerprint":p.first(&["fp"],"chrome")});
+            if !matches!(protocol, "TUIC" | "Hysteria 2") {
+                tls["utls"] = json!({
+                    "enabled":true,
+                    "fingerprint":if fp.is_empty() { "chrome" } else { fp }
+                });
             }
             let alpn = p.first(&["alpn"], if protocol == "TUIC" { "h3" } else { "" });
             if !alpn.is_empty() {
@@ -465,8 +527,29 @@ fn vmess(encoded: &str) -> Result<Endpoint> {
     Endpoint::parse(&format!("{}#{}", s, esc(field("ps"))))
 }
 
+fn check_wg_cidr(s: &str) -> Result<()> {
+    let (addr, prefix) = s
+        .split_once('/')
+        .context("Укажите адрес WireGuard с маской CIDR.")?;
+    let ip = addr
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .context("Неверный IP в конфигурации WireGuard.")?;
+    let max_bits = match ip {
+        std::net::IpAddr::V4(_) => 32u8,
+        std::net::IpAddr::V6(_) => 128u8,
+    };
+    prefix
+        .parse::<u8>()
+        .ok()
+        .filter(|b| *b <= max_bits)
+        .context("Неверная маска CIDR в конфигурации WireGuard.")?;
+    Ok(())
+}
+
 fn wireguard(text: &str) -> Result<Endpoint> {
     let mut sections = Vec::new();
+    let mut current_section = String::new();
     let mut items = BTreeMap::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -474,25 +557,24 @@ fn wireguard(text: &str) -> Result<Endpoint> {
             continue;
         }
         if line.starts_with('[') {
-            sections.push(line.to_lowercase());
+            ensure!(line.ends_with(']'), "Проверьте заголовок секции WireGuard.");
+            current_section = line.to_lowercase();
+            sections.push(current_section.clone());
             continue;
         }
         let (k, v) = line.split_once('=').context("Неверная строка WireGuard.")?;
         let key = k.trim().to_ascii_lowercase();
-        ensure!(
-            matches!(
+        let allowed = match current_section.as_str() {
+            "[interface]" => matches!(key.as_str(), "privatekey" | "address" | "mtu" | "dns"),
+            "[peer]" => matches!(
                 key.as_str(),
-                "privatekey"
-                    | "address"
-                    | "mtu"
-                    | "endpoint"
-                    | "publickey"
-                    | "presharedkey"
-                    | "allowedips"
-                    | "persistentkeepalive"
-                    | "dns"
+                "endpoint" | "publickey" | "presharedkey" | "allowedips" | "persistentkeepalive"
             ),
-            "В конфигурации WireGuard есть неподдерживаемые параметры."
+            _ => false,
+        };
+        ensure!(
+            allowed,
+            "В конфигурации WireGuard есть неподдерживаемые параметры или неверная секция."
         );
         ensure!(
             items.insert(key, v.trim()).is_none(),
@@ -528,12 +610,18 @@ fn wireguard(text: &str) -> Result<Endpoint> {
             .collect::<Vec<_>>()
     };
     let ips = list("allowedips");
+    for cidr in &ips {
+        check_wg_cidr(cidr)?;
+    }
     ensure!(
         ips.contains(&"0.0.0.0/0") || ips.contains(&"::/0"),
         "Требуется полная маршрутизация WireGuard (AllowedIPs)."
     );
     let addr = list("address");
     ensure!(!addr.is_empty(), "Укажите Address WireGuard.");
+    for cidr in &addr {
+        check_wg_cidr(cidr)?;
+    }
     let mut peer =
         json!({"address":server,"port":port,"public_key":val("publickey"),"allowed_ips":ips});
     if !val("presharedkey").is_empty() {
@@ -547,7 +635,12 @@ fn wireguard(text: &str) -> Result<Endpoint> {
     }
     let mut outbound = json!({"type":"wireguard","tag":"vip","system":false,"address":addr,"private_key":val("privatekey"),"peers":[peer]});
     if !val("mtu").is_empty() {
-        outbound["mtu"] = json!(val("mtu").parse::<u16>().ok().context("Проверьте MTU.")?);
+        let mtu = val("mtu")
+            .parse::<u16>()
+            .ok()
+            .filter(|m| (1280..=1500).contains(m))
+            .context("MTU WireGuard должен быть от 1280 до 1500.")?;
+        outbound["mtu"] = json!(mtu);
     }
     Ok(Endpoint {
         title: server.clone(),
@@ -680,5 +773,97 @@ impl Form<'_> {
             }
         }
         Ok(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ID: &str = "cb697c6a-c3ee-4763-b186-19b0d45be993";
+
+    #[test]
+    fn query_control_chars_and_allowlists_are_enforced() {
+        assert!(Endpoint::parse(&format!(
+            "vless://{ID}@example.org:443?security=tls&sni=example.org%0d%0aInjected"
+        ))
+        .is_err());
+        assert!(Endpoint::parse(&format!(
+            "vless://{ID}@example.org:443?security=tls&fp=unknown"
+        ))
+        .is_err());
+        assert!(Endpoint::parse(&format!(
+            "vless://{ID}@example.org:443?security=tls&packetEncoding=bad"
+        ))
+        .is_err());
+        assert!(Endpoint::parse(&format!(
+            "tuic://{ID}:pass@example.org:443?congestion_control=reno"
+        ))
+        .is_err());
+        assert!(Endpoint::parse(&format!(
+            "tuic://{ID}:pass@example.org:443?udp_relay_mode=tcp"
+        ))
+        .is_err());
+        let ok = Endpoint::parse(&format!(
+            "vless://{ID}@example.org:443?security=tls&packetEncoding=xudp&type=grpc&serviceName=svc"
+        ))
+        .unwrap();
+        assert_eq!(ok.outbound["packet_encoding"], "xudp");
+        assert_eq!(ok.outbound["tls"]["utls"]["fingerprint"], "chrome");
+        assert_eq!(ok.outbound["transport"]["idle_timeout"], "15s");
+        assert_eq!(ok.outbound["transport"]["ping_timeout"], "10s");
+        assert_eq!(ok.outbound["transport"]["permit_without_stream"], false);
+        let tuic = Endpoint::parse(&format!(
+            "tuic://{ID}:pass@example.org:443?congestion_control=bbr&udp_relay_mode=quic"
+        ))
+        .unwrap();
+        assert_eq!(tuic.outbound["congestion_control"], "bbr");
+        assert_eq!(tuic.outbound["udp_relay_mode"], "quic");
+    }
+
+    #[test]
+    fn default_utls_and_vmess_alter_id_strict_warning() {
+        let trojan = Endpoint::parse("trojan://secret@example.org:443?sni=example.org").unwrap();
+        assert_eq!(trojan.outbound["tls"]["utls"]["enabled"], true);
+        assert_eq!(trojan.outbound["tls"]["utls"]["fingerprint"], "chrome");
+        let https = Endpoint::parse("https://user:pass@example.org:443").unwrap();
+        assert_eq!(https.outbound["tls"]["utls"]["enabled"], true);
+        assert_eq!(https.outbound["tls"]["utls"]["fingerprint"], "chrome");
+        let vmess_legacy =
+            Endpoint::parse(&format!("vmess://{ID}@example.org:443?security=tls&aid=4")).unwrap();
+        assert!(vmess_legacy.check_security(true).is_err());
+        assert!(vmess_legacy.check_security(false).is_ok());
+        let vmess_ok =
+            Endpoint::parse(&format!("vmess://{ID}@example.org:443?security=tls&aid=0")).unwrap();
+        assert!(vmess_ok.check_security(true).is_ok());
+    }
+
+    #[test]
+    fn wireguard_validates_sections_cidrs_and_mtu() {
+        let priv_k = STANDARD.encode([1u8; 32]);
+        let pub_k = STANDARD.encode([2u8; 32]);
+        let valid = format!(
+            "[Interface]\nAddress = 10.1.1.1/32\nPrivateKey = {priv_k}\nMTU = 1380\n[Peer]\nPublicKey = {pub_k}\nEndpoint = example.org:51820\nAllowedIPs = 0.0.0.0/0, ::/0"
+        );
+        let e = Endpoint::parse(&valid).unwrap();
+        assert_eq!(e.outbound["mtu"], 1380);
+        // Ключ Peer внутри [Interface]
+        let wrong_section = format!(
+            "[Interface]\nAddress = 10.1.1.1/32\nPrivateKey = {priv_k}\nPublicKey = {pub_k}\n[Peer]\nEndpoint = example.org:51820\nAllowedIPs = 0.0.0.0/0"
+        );
+        assert!(Endpoint::parse(&wrong_section).is_err());
+        // Неверный CIDR
+        let bad_cidr = format!(
+            "[Interface]\nAddress = 10.1.1.1\nPrivateKey = {priv_k}\n[Peer]\nPublicKey = {pub_k}\nEndpoint = example.org:51820\nAllowedIPs = 0.0.0.0/0"
+        );
+        assert!(Endpoint::parse(&bad_cidr).is_err());
+        // MTU вне 1280..=1500
+        let bad_mtu = format!(
+            "[Interface]\nAddress = 10.1.1.1/32\nPrivateKey = {priv_k}\nMTU = 1200\n[Peer]\nPublicKey = {pub_k}\nEndpoint = example.org:51820\nAllowedIPs = 0.0.0.0/0"
+        );
+        assert!(Endpoint::parse(&bad_mtu).is_err());
+        let huge_mtu = format!(
+            "[Interface]\nAddress = 10.1.1.1/32\nPrivateKey = {priv_k}\nMTU = 1501\n[Peer]\nPublicKey = {pub_k}\nEndpoint = example.org:51820\nAllowedIPs = 0.0.0.0/0"
+        );
+        assert!(Endpoint::parse(&huge_mtu).is_err());
     }
 }

@@ -2,6 +2,10 @@
 from loopback import *
 
 def exercise(exe):
+    os.environ["VIP_VPN_NO_AUTO_UPDATE"]="1"
+    os.environ["VIP_VPN_INSTANCE_SUFFIX"]=QA_INSTANCE_SUFFIX
+    verify_core_hash()
+    qa.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=qa) as tmp:
         base=pathlib.Path(tmp)
         local=base/"VIP VPN.exe"
@@ -40,7 +44,7 @@ def exercise(exe):
             elapsed=time.monotonic()-start
             assert send(get(h,120),0x188,0,0)==1, "Огонь должен перейти на резерв"
             assert "loopback-only" not in read(h,176)
-            result=subprocess.check_output(["curl.exe","--silent","--show-error","--fail","--noproxy","","--max-time","12","--proxy",f"http://127.0.0.1:{p}","https://www.gstatic.com/generate_204","--write-out","%{response_code}","--output","NUL"],text=True)
+            result=subprocess.check_output([str(CURL_EXE),"--silent","--show-error","--fail","--noproxy","","--max-time","12","--proxy",f"http://127.0.0.1:{p}","https://www.gstatic.com/generate_204","--write-out","%{response_code}","--output","NUL"],text=True)
             assert result=="204"
             time.sleep(1.25)
             capture(log,"reserve-log")

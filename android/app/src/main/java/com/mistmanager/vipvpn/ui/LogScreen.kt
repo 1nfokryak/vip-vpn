@@ -37,8 +37,11 @@ fun LogScreen(
         ) {
             RetroSprite(RetroArt.PC, 16.dp, contentDescription = null)
             Spacer(Modifier.width(6.dp))
+            val displayPort = (state.status as? VpnStatus.Connected)?.localPort
+                ?.takeIf { it in 1..65535 }
+                ?: state.settings.port
             BasicText(
-                text = "127.0.0.1:${state.settings.port}",
+                text = "127.0.0.1:$displayPort",
                 style = qipTextStyle(size = 12.sp, color = QipColors.Blue),
             )
             Spacer(Modifier.width(12.dp))

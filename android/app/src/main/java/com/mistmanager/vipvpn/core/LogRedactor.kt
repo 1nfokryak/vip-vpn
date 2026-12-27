@@ -1,24 +1,52 @@
 package com.mistmanager.vipvpn.core
 
 object LogRedactor {
+    private val SECRET_FIELD_NAMES =
+        "password|pass|pwd|private_?key|pre_?shared_?key|presharedkey|public_?key|pbk|sid|short_?id|token|probe_?token|secret|api_?secret|api_?key|obfs_?password|auth|uuid|key"
+
     private val VPN_URI_REGEX = Regex(
-        """(?i)\b(?:vless|vmess|trojan|hy2|hysteria2|tuic|ss|socks5|socks|wg)://[^\s"'<>]+"""
+        """(?i)\b(?:vless|vmess|trojan|hy2|hysteria2|hysteria|tuic|ss|shadowsocks|socks5|socks4a?|socks|wg|wireguard|anytls)://[^\s"'<>]+"""
     )
 
     private val HTTP_CRED_URI_REGEX = Regex(
         """(?i)\b(https?://)[^\s/@"'<>]+@([^\s"'<>]+)"""
     )
 
-    private val BEARER_REGEX = Regex(
-        """(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+"""
+    private val GITHUB_HOSTS = setOf(
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    )
+
+    // Plain https:// URLs without userinfo whose host is not GitHub — hide path/query/fragment.
+    private val PLAIN_HTTPS_URL_REGEX = Regex(
+        """(?i)\b(https://)([^\s/@"'<>:?#]+(?::\d+)?)(/[^\s"'<>?#]+(?:\?[^\s"'<>#]*)?(?:#[^\s"'<>]*)?|\?[^\s"'<>#]+(?:#[^\s"'<>]*)?|#[^\s"'<>]+)"""
+    )
+
+    // Query strings on credentialed http(s) URLs for non-GitHub hosts.
+    private val HTTP_CRED_QUERY_REGEX = Regex(
+        """(?i)\b(https?://\[СКРЫТО\]@[^\s"'<>?#]+)\?[^\s"'<>#]+"""
+    )
+
+    private val AUTH_HEADER_REGEX = Regex(
+        """(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"""
+    )
+
+    private val ESCAPED_JSON_SECRET_REGEX = Regex(
+        """(?i)(\\"(?:$SECRET_FIELD_NAMES)\\"\s*:\s*\\")(.*?)(\\")"""
     )
 
     private val JSON_SECRET_REGEX = Regex(
-        """(?i)("(?:password|pass|private_key|privatekey|pre_shared_key|presharedkey|public_key|publickey|pbk|sid|short_id|token|secret|auth|uuid|key)"\s*:\s*")[^"]*(")"""
+        """(?i)("(?:$SECRET_FIELD_NAMES)"\s*:\s*")((?:\\.|[^"\\])*)(")"""
     )
 
     private val KV_SECRET_REGEX = Regex(
-        """(?i)\b(pbk|sid|short_id|password|pass|private_key|privatekey|pre_shared_key|presharedkey|public_key|publickey|token|secret|auth|uuid)=([^\s&"'<>;,)]+)"""
+        """(?i)\b($SECRET_FIELD_NAMES)(\s*=\s*)([^\s&"'<>;,)]+)"""
+    )
+
+    private val HEX_TOKEN_AFTER_KEY_REGEX = Regex(
+        """(?i)\b((?:$SECRET_FIELD_NAMES)[\s:=]+)[0-9a-f]{32}(?:[0-9a-f]{32})?\b"""
     )
 
     private val UUID_REGEX = Regex(
@@ -44,14 +72,32 @@ object LogRedactor {
         out = HTTP_CRED_URI_REGEX.replace(out) { m ->
             "${m.groupValues[1]}[СКРЫТО]@${m.groupValues[2]}"
         }
-        out = BEARER_REGEX.replace(out) { m ->
+        out = HTTP_CRED_QUERY_REGEX.replace(out) { m ->
+            "${m.groupValues[1]}?[СКРЫТО]"
+        }
+        out = PLAIN_HTTPS_URL_REGEX.replace(out) { m ->
+            val hostPort = m.groupValues[2]
+            val host = hostPort.substringBefore(':').lowercase()
+            if (host in GITHUB_HOSTS) {
+                m.value
+            } else {
+                "${m.groupValues[1]}$hostPort/[СКРЫТО]"
+            }
+        }
+        out = AUTH_HEADER_REGEX.replace(out) { m ->
             "${m.groupValues[1]} [СКРЫТО]"
         }
+        out = ESCAPED_JSON_SECRET_REGEX.replace(out) { m ->
+            "${m.groupValues[1]}[СКРЫТО]${m.groupValues[3]}"
+        }
         out = JSON_SECRET_REGEX.replace(out) { m ->
-            "${m.groupValues[1]}[СКРЫТО]${m.groupValues[2]}"
+            "${m.groupValues[1]}[СКРЫТО]${m.groupValues[3]}"
         }
         out = KV_SECRET_REGEX.replace(out) { m ->
-            "${m.groupValues[1]}=[СКРЫТО]"
+            "${m.groupValues[1]}${m.groupValues[2]}[СКРЫТО]"
+        }
+        out = HEX_TOKEN_AFTER_KEY_REGEX.replace(out) { m ->
+            "${m.groupValues[1]}[СКРЫТО]"
         }
         out = UUID_REGEX.replace(out, "[UUID]")
         out = IPV6_REGEX.replace(out) { m ->

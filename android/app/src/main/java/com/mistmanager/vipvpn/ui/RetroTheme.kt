@@ -19,13 +19,20 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -486,12 +493,14 @@ fun RetroCheckbox(
     Row(
         modifier = modifier
             .defaultMinSize(minHeight = 32.dp)
-            .clickable(
+            .toggleable(
+                value = checked,
                 enabled = enabled,
                 role = Role.Checkbox,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-            ) { onCheckedChange(!checked) }
+                onValueChange = onCheckedChange,
+            )
             .padding(vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -541,7 +550,8 @@ fun RetroRadioButton(
         modifier = modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 32.dp)
-            .clickable(
+            .selectable(
+                selected = selected,
                 enabled = enabled,
                 role = Role.RadioButton,
                 interactionSource = remember { MutableInteractionSource() },
@@ -749,11 +759,14 @@ fun <T> RetroDropdown(
         ) {
             Column(
                 modifier = Modifier
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
                     .padding(horizontal = 24.dp, vertical = 32.dp)
                     .fillMaxWidth()
                     .background(QipColors.White)
                     .border(BorderStroke(1.dp, QipColors.Ink), RectangleShape)
-                    .padding(1.dp),
+                    .padding(1.dp)
+                    .verticalScroll(rememberScrollState()),
             ) {
                 items.forEachIndexed { idx, item ->
                     val isSelected = idx == selectedIndex
@@ -801,6 +814,9 @@ fun RetroWindowDialog(
         Column(
             modifier = modifier
                 .fillMaxWidth()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 8.dp, vertical = 18.dp)
                 .background(QipColors.Face)
                 .retroRaised()
@@ -838,7 +854,11 @@ fun RetroTabButton(
             .then(
                 if (selected) Modifier.retroSunken(singleLine = true) else Modifier.retroRaised(),
             )
-            .clickable(onClick = onClick)
+            .selectable(
+                selected = selected,
+                role = Role.Tab,
+                onClick = onClick,
+            )
             .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center,
     ) {

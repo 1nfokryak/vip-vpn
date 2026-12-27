@@ -302,6 +302,7 @@ impl App {
                     WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
                     WS_EX_CLIENTEDGE,
                 );
+                self.send(HISTORY, Controls::EM_SETLIMITTEXT, 262144, 0);
                 self.show_logs();
                 self.button(COPY, 13, 384, 139, 31, "Копировать", FILE, Button);
                 self.button(CLEAR, 159, 384, 130, 31, "Очистить", REMOVE, Button);
@@ -314,7 +315,7 @@ impl App {
                 self.combo(PROTOCOL, 465, 59, 155, TYPES, 0);
                 self.edit(HOST, 144, 91, 230, "", false);
                 self.edit(PORT, 465, 91, 155, "443", false);
-                self.edit(USER, 144, 124, 230, "", false);
+                self.edit(USER, 144, 124, 230, "", true);
                 self.edit(PASS, 465, 124, 155, "", true);
                 self.combo(SEC, 144, 182, 120, &["TLS", "REALITY", "Без TLS"], 0);
                 self.edit(SNI, 354, 181, 266, "", false);
@@ -398,17 +399,29 @@ impl App {
                 });
             }
             Page::About => {
+                let update_label = if self.staged_update.is_some() {
+                    "Установить"
+                } else {
+                    "Обновления"
+                };
                 self.button(
                     UPDATE,
                     w - 285,
                     h - 43,
                     142,
                     31,
-                    "Обновления",
+                    update_label,
                     art::GLOBE,
                     Button,
                 );
+                self.enable(
+                    UPDATE,
+                    self.update_check.is_none() && self.update_dl.is_none(),
+                );
                 self.button(CANCEL, w - 135, h - 43, 122, 31, "Закрыть", "", Default);
+            }
+            Page::Update => {
+                self.button(CANCEL, w - 124, h - 43, 110, 31, "Отмена", "", Button);
             }
         }
         match self.page {
@@ -454,12 +467,28 @@ impl App {
         let i = self.index(PROTOCOL);
         let vless = i == 0;
         let vmess = i == 8;
-        let sec = self.index(SEC);
-        let reality = (vless || vmess) && sec == 1;
+        let is_uuid = matches!(i, 0 | 7 | 8);
+        let mut sec = self.index(SEC);
+        if vmess && sec == 1 {
+            self.send(SEC, CB_SETCURSEL, 0, 0);
+            sec = 0;
+        }
+        let reality = vless && sec == 1;
         let tr = self.index(TRANSPORT);
         self.enable(USER, !matches!(i, 1 | 2));
         self.enable(PASS, !vless && !vmess);
-        self.enable(REVEAL, !vless && !vmess);
+        self.enable(REVEAL, true);
+        self.send(
+            USER,
+            Controls::EM_SETPASSWORDCHAR,
+            if is_uuid && !self.checked(REVEAL) {
+                42
+            } else {
+                0
+            },
+            0,
+        );
+        self.refresh(USER);
         self.enable(SEC, vless || vmess);
         self.enable(
             SNI,

@@ -3,8 +3,11 @@ package com.mistmanager.vipvpn.core
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 import java.security.MessageDigest
 
 class UpdateManagerTest {
@@ -97,5 +100,49 @@ class UpdateManagerTest {
             ),
         )
         UpdateManager.selectAndroidRelease(payload, "1.3.0")
+    }
+
+    @Test
+    fun canonicalPathAndMetadataVerification() {
+        val cacheDir = Files.createTempDirectory("vip-upd-path-test").toFile()
+        try {
+            val updatesDir = File(cacheDir, UpdateManager.UPDATE_DIR_NAME).apply { mkdirs() }
+            val validApk = File(updatesDir, UpdateManager.UPDATE_APK_NAME)
+            val checked = UpdateManager.verifyApkCanonicalPath(validApk, cacheDir)
+            assertEquals(validApk.canonicalPath, checked.canonicalPath)
+
+            val outside = File(cacheDir, "evil.apk")
+            assertThrows(SecurityException::class.java) {
+                UpdateManager.verifyApkCanonicalPath(outside, cacheDir)
+            }
+            val traversal = File(updatesDir, "../evil.apk")
+            assertThrows(SecurityException::class.java) {
+                UpdateManager.verifyApkCanonicalPath(traversal, cacheDir)
+            }
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+
+        val cert = setOf("a".repeat(64))
+        UpdateManager.verifyApkMetadata(
+            expectedPackage = "com.mistmanager.vipvpn",
+            archivePackage = "com.mistmanager.vipvpn",
+            installedVersionCode = 10L,
+            archiveVersionCode = 11L,
+            installedCertDigests = cert,
+            archiveCertDigests = cert,
+        )
+        assertThrows(SecurityException::class.java) {
+            UpdateManager.verifyApkMetadata("com.mistmanager.vipvpn", "com.evil.app", 10L, 11L, cert, cert)
+        }
+        assertThrows(SecurityException::class.java) {
+            UpdateManager.verifyApkMetadata("com.mistmanager.vipvpn", "com.mistmanager.vipvpn", 10L, 10L, cert, cert)
+        }
+        assertThrows(SecurityException::class.java) {
+            UpdateManager.verifyApkMetadata("com.mistmanager.vipvpn", "com.mistmanager.vipvpn", 10L, 11L, cert, setOf("b".repeat(64)))
+        }
+        assertThrows(SecurityException::class.java) {
+            UpdateManager.verifyApkMetadata("com.mistmanager.vipvpn", "com.mistmanager.vipvpn", 10L, 11L, emptySet(), emptySet())
+        }
     }
 }

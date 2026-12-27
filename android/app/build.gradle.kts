@@ -1,5 +1,7 @@
 import java.io.FileInputStream
+import java.security.MessageDigest
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
@@ -42,8 +44,8 @@ android {
         applicationId = "com.mistmanager.vipvpn"
         minSdk = 24
         targetSdk = 35
-        versionCode = 133
-        versionName = "1.3.3"
+        versionCode = 134
+        versionName = "1.3.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -100,6 +102,52 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+}
+
+val expectedLibboxSha256 = "28fbeeaa07ce3dbf0f4a9280171717974ae6bff8ad6c462cdccdecff0a3993d4"
+
+val verifyLibboxHash = tasks.register("verifyLibboxHash") {
+    group = "verification"
+    description = "Проверяет SHA-256 файла libs/libbox.aar"
+    val aarFile = layout.projectDirectory.file("libs/libbox.aar")
+    inputs.file(aarFile)
+    doLast {
+        val file = aarFile.asFile
+        if (!file.isFile) {
+            throw GradleException("Не найден файл ${file.path} для проверки SHA-256")
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (actual != expectedLibboxSha256) {
+            throw GradleException(
+                "Несовпадение SHA-256 для libs/libbox.aar: ожидалось $expectedLibboxSha256, получено $actual"
+            )
+        }
+    }
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(verifyLibboxHash)
+}
+
+gradle.taskGraph.whenReady {
+    val releaseTaskNames = setOf("assembleRelease", "bundleRelease", "signReleaseBundle")
+    val requestedRelease = allTasks.any { task ->
+        task.project == project && task.name in releaseTaskNames
+    }
+    if (requestedRelease && !hasReleaseSigning) {
+        throw GradleException(
+            "Релизная сборка заблокирована: не настроена подпись в android/keystore/keystore.properties"
+        )
     }
 }
 

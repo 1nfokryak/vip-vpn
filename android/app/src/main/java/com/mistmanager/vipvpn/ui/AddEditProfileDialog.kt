@@ -181,6 +181,7 @@ fun AddEditProfileDialog(
                             RetroButton(
                                 text = "Файл",
                                 icon = RetroArt.FOLDER,
+                                enabled = !state.isBusy,
                                 fontSize = 11.sp,
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                                 onClick = actions::onOpenFileImport,

@@ -2,10 +2,13 @@ package com.mistmanager.vipvpn
 
 import android.app.Application
 import android.content.pm.ApplicationInfo
+import android.net.VpnService
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mistmanager.vipvpn.core.AppState
 import com.mistmanager.vipvpn.core.BundleCodec
+import com.mistmanager.vipvpn.core.IncomingImport
+import com.mistmanager.vipvpn.core.LogRedactor
 import com.mistmanager.vipvpn.core.Profile
 import com.mistmanager.vipvpn.core.ProfileParser
 import com.mistmanager.vipvpn.core.Settings
@@ -15,13 +18,15 @@ import com.mistmanager.vipvpn.engine.UsageAccess
 import com.mistmanager.vipvpn.engine.VipVpnService
 import com.mistmanager.vipvpn.engine.VpnEngineBus
 import com.mistmanager.vipvpn.ui.ActiveDialog
-import com.mistmanager.vipvpn.ui.AddTab
 import com.mistmanager.vipvpn.ui.InstalledAppInfo
 import com.mistmanager.vipvpn.ui.ProfileRowInfo
 import com.mistmanager.vipvpn.ui.UiActions
 import com.mistmanager.vipvpn.ui.UiState
 import com.mistmanager.vipvpn.ui.UpdateUiState
 import com.mistmanager.vipvpn.ui.VpnStatus
+import com.mistmanager.vipvpn.ui.requestProxyPort
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -30,16 +35,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.security.SecureRandom
 import java.util.Arrays
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
 
 sealed interface UiEffect {
     data class RequestStartVpn(val profileIndex: Int) : UiEffect
@@ -65,6 +76,14 @@ private data class TransientUiState(
     val errorDialog: String? = null,
     val pendingImportProfilesCount: Int = 0,
     val updateState: UpdateUiState = UpdateUiState.Idle,
+    val storageLoadFailed: Boolean = false,
+)
+
+private data class StatusSnapshot(
+    val status: VpnStatus,
+    val statusText: String,
+    val activeProfileIndex: Int?,
+    val logs: List<String>,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application), UiActions {
@@ -76,18 +95,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
     private val _effects = Channel<UiEffect>(Channel.BUFFERED)
     val effects = _effects.receiveAsFlow()
 
+    @Volatile
+    private var savedStateLoaded = CompletableDeferred<Boolean>()
+    private val saveLock = Mutex()
+    private var lastSave: Job? = null
+    @Volatile
+    private var saveSucceeded = true
+    private var autoConnectAttempted = false
+
+    private var provisioningJob: Job? = null
+    private val provisioningRequeue = AtomicBoolean(false)
+    private var pendingImport: IncomingImport? = null
+    private var importId = 0L
+
     private var updateDownloadJob: Job? = null
     private val updateDownloadCancelled = AtomicBoolean(false)
 
+    private val activeSubConn = AtomicReference<HttpsURLConnection?>()
+    private val activeSubPort = AtomicReference<Int?>(null)
+    private val activeUpdateCheckConn = AtomicReference<HttpsURLConnection?>()
+    private val activeUpdateCheckPort = AtomicReference<Int?>(null)
+    private val activeUpdateDownloadConn = AtomicReference<HttpsURLConnection?>()
+    private val activeUpdateDownloadPort = AtomicReference<Int?>(null)
+
+    var pendingExportJson: String? = null
     var clipboardReader: (() -> String?) = { null }
 
-    val uiState: StateFlow<UiState> = combine(
-        _appState,
-        _transient,
-        VpnEngineBus.status,
-        VpnEngineBus.statusText,
-        combine(VpnEngineBus.logs, VpnEngineBus.profilePings) { logs, pings -> logs to pings },
-    ) { appState, transient, status, statusText, (logs, pings) ->
+    // Новая строка журнала, прогресс загрузки и пинг не требуют повторного
+    // разбора каждого ключа из подписки.
+    private val appRows = _appState.map { appState ->
         val reserveIdx = appState.reserveIndex()
         val meta = buildMap<Int, ProfileRowInfo>(appState.profiles.size) {
             appState.profiles.forEachIndexed { idx, profile ->
@@ -96,21 +132,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                     idx,
                     ProfileRowInfo(
                         protocol = parsed?.protocol ?: "Ошибка",
-                        pingMs = pings[idx],
                         warning = parsed?.warning,
                         isReserve = reserveIdx == idx,
                     ),
                 )
             }
         }
+        appState to meta
+    }.combine(VpnEngineBus.profilePings) { (state, meta), pings ->
+        state to meta.mapValues { (idx, info) -> info.copy(pingMs = pings[idx]) }
+    }
+
+    private val statusFlow = combine(
+        VpnEngineBus.status,
+        VpnEngineBus.statusText,
+        VpnEngineBus.activeProfileIndex,
+        VpnEngineBus.logs,
+    ) { status, statusText, activeIdx, logs ->
+        StatusSnapshot(status, statusText, activeIdx, logs)
+    }
+
+    val uiState: StateFlow<UiState> = combine(
+        appRows,
+        _transient,
+        statusFlow,
+    ) { (appState, meta), transient, snap ->
         UiState(
             profiles = appState.profiles,
             profileMeta = meta,
             selectedIndex = appState.selected.coerceIn(0, (appState.profiles.size - 1).coerceAtLeast(0)),
-            status = status,
-            statusText = statusText,
+            activeProfileIndex = snap.activeProfileIndex,
+            status = snap.status,
+            statusText = snap.statusText,
             settings = appState.settings,
-            logs = logs,
+            logs = snap.logs,
             activeDialog = transient.activeDialog,
             installedApps = transient.installedApps,
             hasUsageAccess = transient.hasUsageAccess,
@@ -120,6 +175,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             errorDialog = transient.errorDialog,
             pendingImportProfilesCount = transient.pendingImportProfilesCount,
             updateState = transient.updateState,
+            storageLoadFailed = transient.storageLoadFailed,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -130,16 +186,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
     init {
         loadSavedState()
         refreshUsageAccess()
+        observeRouteChanges()
         viewModelScope.launch(Dispatchers.IO) {
             UpdateManager.cleanupOldUpdates(app.cacheDir)
         }
         viewModelScope.launch {
             delay(3_000L)
+            VpnEngineBus.status.first { it is VpnStatus.Connected }
             onCheckUpdate(silent = true)
         }
     }
 
+    private fun observeRouteChanges() {
+        viewModelScope.launch {
+            VpnEngineBus.status.collect { status ->
+                val currentPort = runCatching { status.requestProxyPort() }
+                val toDisconnect = mutableListOf<HttpsURLConnection>()
+                fun checkConn(
+                    connRef: AtomicReference<HttpsURLConnection?>,
+                    portRef: AtomicReference<Int?>,
+                ) {
+                    val conn = connRef.get() ?: return
+                    val expected = portRef.get()
+                    if (currentPort.isFailure || currentPort.getOrNull() != expected) {
+                        if (connRef.compareAndSet(conn, null)) {
+                            toDisconnect.add(conn)
+                        }
+                    }
+                }
+                checkConn(activeSubConn, activeSubPort)
+                checkConn(activeUpdateCheckConn, activeUpdateCheckPort)
+                checkConn(activeUpdateDownloadConn, activeUpdateDownloadPort)
+                if (toDisconnect.isNotEmpty()) {
+                    launch(Dispatchers.IO) {
+                        toDisconnect.forEach { conn -> runCatching { conn.disconnect() } }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isActiveVpnStatus(status: VpnStatus): Boolean =
+        status is VpnStatus.Connecting ||
+            status is VpnStatus.Connected ||
+            status is VpnStatus.Degraded ||
+            status is VpnStatus.Paused
+
+    private fun isEngineBusy(): Boolean =
+        isActiveVpnStatus(VpnEngineBus.status.value) || _transient.value.testingIndex != null
+
     private fun loadSavedState() {
+        val loadDeferred = CompletableDeferred<Boolean>()
+        savedStateLoaded = loadDeferred
         viewModelScope.launch {
             val loaded = withContext(Dispatchers.IO) {
                 try {
@@ -150,24 +248,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                 }
             }
             if (loaded != null) {
-                _appState.value = loaded.normalizedSelection()
+                val normalized = loaded.normalizedSelection()
+                _appState.value = normalized
+                saveSucceeded = true
+                _transient.update { it.copy(storageLoadFailed = false) }
+                loadDeferred.complete(true)
+                maybeAutoConnect(normalized)
             } else {
+                saveSucceeded = false
                 _transient.update {
-                    it.copy(errorDialog = "Не удалось прочитать сохранённые профили.")
+                    it.copy(
+                        storageLoadFailed = true,
+                        errorDialog = LogRedactor.redact(
+                            "Не удалось прочитать сохранённые профили. Повторите загрузку или сбросьте хранилище.",
+                        ),
+                    )
                 }
+                loadDeferred.complete(false)
             }
         }
     }
 
-    private fun persistState(next: AppState, onSaved: (() -> Unit)? = null) {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                store.saveState(next)
-                onSaved?.invoke()
-            } catch (e: Exception) {
-                val msg = e.message ?: "Не удалось сохранить настройки."
-                VpnEngineBus.appendLog("Ошибка сохранения: $msg")
-                _transient.update { it.copy(errorDialog = msg) }
+    private fun maybeAutoConnect(state: AppState) {
+        if (autoConnectAttempted) return
+        autoConnectAttempted = true
+        if (!state.settings.auto) return
+        val profile = state.current() ?: return
+        if (VpnEngineBus.status.value !is VpnStatus.Disconnected) return
+        if (VpnService.prepare(app) != null) return
+        val allowed = runCatching {
+            ProfileParser.parse(profile.key).checkSecurity(state.settings.strict)
+        }
+        if (allowed.isSuccess) {
+            _effects.trySend(UiEffect.RequestStartVpn(state.selected))
+        } else {
+            showError(allowed.exceptionOrNull()?.message ?: "Профиль не прошёл проверку защиты.")
+        }
+    }
+
+    override fun onRetryLoadStorage() {
+        _transient.update { it.copy(errorDialog = null) }
+        loadSavedState()
+    }
+
+    override fun onResetStorage() {
+        viewModelScope.launch {
+            saveLock.withLock {
+                val deleted = withContext(Dispatchers.IO) { runCatching { store.delete() }.getOrDefault(false) }
+                if (!deleted) {
+                    showError("Не удалось удалить повреждённый файл хранилища.")
+                    return@withLock
+                }
+                _appState.value = AppState()
+                saveSucceeded = true
+                val done = CompletableDeferred<Boolean>().apply { complete(true) }
+                savedStateLoaded = done
+                _transient.update {
+                    it.copy(
+                        storageLoadFailed = false,
+                        errorDialog = null,
+                        bannerNotice = "Хранилище сброшено.",
+                    )
+                }
+                VpnEngineBus.appendLog("Хранилище профилей сброшено пользователем.")
+            }
+        }
+    }
+
+    private fun persistState(
+        previous: AppState,
+        next: AppState,
+        onSaved: (() -> Unit)? = null,
+    ) {
+        val deferredRef = savedStateLoaded
+        val readyWhenEdited = deferredRef.isCompleted
+        lastSave = viewModelScope.launch {
+            saveLock.withLock {
+                if (!readyWhenEdited || !deferredRef.await()) {
+                    saveSucceeded = false
+                    if (_appState.value == next) {
+                        _appState.value = previous
+                    }
+                    showError("Сохранённые профили не загружены. Файл оставлен без изменений.")
+                    return@withLock
+                }
+                try {
+                    withContext(Dispatchers.IO) { store.saveState(next) }
+                    saveSucceeded = true
+                    onSaved?.invoke()
+                } catch (e: Exception) {
+                    saveSucceeded = false
+                    if (_appState.value == next) {
+                        _appState.value = previous
+                    }
+                    val msg = LogRedactor.redact(e.message ?: "Не удалось сохранить настройки.")
+                    VpnEngineBus.appendLog("Ошибка сохранения: $msg")
+                    _transient.update { it.copy(errorDialog = msg) }
+                }
             }
         }
     }
@@ -176,61 +353,92 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         onSaved: (() -> Unit)? = null,
         transform: (AppState) -> AppState,
     ): AppState {
-        val next = transform(_appState.value).normalizedSelection()
+        val previous = _appState.value
+        val next = transform(previous).normalizedSelection()
         _appState.value = next
-        persistState(next, onSaved)
+        persistState(previous, next, onSaved)
         return next
     }
 
     /**
      * Однократный импорт setup-bundle.json из getExternalFilesDir("import").
-     * Файл немедленно затирается и удаляется после чтения (даже при ошибке).
+     * Файл немедленно затирается и удаляется после чтения (даже при ошибке),
+     * а содержимое всегда показывается пользователю на подтверждение на всех версиях Android.
      */
     fun checkOneShotProvisioningImport() {
-        val importDir = app.getExternalFilesDir("import") ?: return
-        val bundleFile = File(importDir, ONE_SHOT_BUNDLE_NAME)
-        if (!bundleFile.isFile) return
-
-        viewModelScope.launch {
-            val rawText = withContext(Dispatchers.IO) {
-                try {
-                    if (bundleFile.length() > MAX_IMPORT_BYTES.toLong()) {
+        if (provisioningJob?.isActive == true) {
+            provisioningRequeue.set(true)
+            return
+        }
+        provisioningJob = viewModelScope.launch {
+            try {
+                val loadedOk = savedStateLoaded.await()
+                val importDir = app.getExternalFilesDir("import") ?: return@launch
+                val bundleFile = File(importDir, ONE_SHOT_BUNDLE_NAME)
+                if (!bundleFile.isFile) return@launch
+                val rawText = withContext(Dispatchers.IO) {
+                    try {
+                        if (bundleFile.length() > MAX_IMPORT_BYTES.toLong()) {
+                            null
+                        } else {
+                            bundleFile.readText(Charsets.UTF_8)
+                        }
+                    } catch (_: Exception) {
                         null
-                    } else {
-                        bundleFile.readText(Charsets.UTF_8)
+                    } finally {
+                        shredAndDelete(bundleFile, importDir)
                     }
-                } catch (_: Exception) {
-                    null
-                } finally {
-                    shredAndDelete(bundleFile)
+                }
+
+                if (!loadedOk) {
+                    showError("Хранилище не загружено; setup-bundle.json удалён без применения.")
+                    return@launch
+                }
+                if (rawText == null) {
+                    showError("Не удалось прочитать setup-bundle.json (файл удалён).")
+                    return@launch
+                }
+
+                handleIncomingSharedOrDeepLink(rawText)
+            } finally {
+                provisioningJob = null
+                if (provisioningRequeue.getAndSet(false)) {
+                    checkOneShotProvisioningImport()
                 }
             }
-
-            if (rawText == null) {
-                _transient.update {
-                    it.copy(errorDialog = "Не удалось прочитать setup-bundle.json (файл удалён).")
-                }
-                return@launch
-            }
-
-            handleImportedText(rawText, sourceLabel = "setup-bundle.json")
         }
     }
 
     fun handleImportedText(rawText: String, sourceLabel: String = "файл") {
+        viewModelScope.launch {
+            if (!savedStateLoaded.await()) return@launch
+            if (isEngineBusy()) {
+                showError("Отключите VPN перед импортом профилей или настроек.")
+                return@launch
+            }
+            applyImportedText(rawText, sourceLabel)
+        }
+    }
+
+    private fun applyImportedText(rawText: String, sourceLabel: String) {
+        if (isEngineBusy()) {
+            showError("Отключите VPN перед импортом профилей или настроек.")
+            return
+        }
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) {
-            _transient.update { it.copy(errorDialog = "Пустой файл или текст импорта.") }
+            showError("Пустой файл или текст импорта.")
             return
         }
 
         if (BundleCodec.isBundleText(trimmed)) {
             try {
                 val bundle = BundleCodec.parse(trimmed)
-                val (applied, added) = _appState.value.applyBundle(bundle)
+                val previous = _appState.value
+                val (applied, added) = previous.applyBundle(bundle)
                 val nextState = applied.normalizedSelection()
                 _appState.value = nextState
-                persistState(nextState)
+                persistState(previous, nextState) { notifyServiceReloadAutoPause() }
 
                 val summary = buildString {
                     append("Импорт из $sourceLabel завершён.\n")
@@ -246,9 +454,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                     )
                 }
             } catch (e: Exception) {
-                _transient.update {
-                    it.copy(errorDialog = e.message ?: "Неверный файл конфигурации VIP VPN.")
-                }
+                showError(e.message ?: "Неверный файл конфигурации VIP VPN.")
             }
             return
         }
@@ -259,75 +465,105 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             for (p in incoming) {
                 ProfileParser.parse(p.key).checkSecurity(strict)
             }
-            val (nextState, added) = _appState.value.merge(incoming)
-            _appState.value = nextState.normalizedSelection()
-            persistState(nextState.normalizedSelection())
+            val previous = _appState.value
+            val (nextState, added) = previous.merge(incoming)
+            val normalized = nextState.normalizedSelection()
+            _appState.value = normalized
+            persistState(previous, normalized)
             val msg = "Импортировано профилей: $added (всего в файле: ${incoming.size})."
             VpnEngineBus.appendLog("Импорт из $sourceLabel: +$added профилей.")
-            _transient.update { it.copy(bannerNotice = msg, activeDialog = ActiveDialog.None) }
-        } catch (e: Exception) {
             _transient.update {
-                it.copy(errorDialog = e.message ?: "Не удалось распознать ключи из $sourceLabel.")
+                it.copy(
+                    bannerNotice = LogRedactor.redact(msg),
+                    activeDialog = ActiveDialog.None,
+                )
             }
+        } catch (e: Exception) {
+            showError(e.message ?: "Не удалось распознать ключи из $sourceLabel.")
         }
     }
 
     fun handleIncomingSharedOrDeepLink(rawText: String) {
-        val trimmed = rawText.trim()
-        if (trimmed.isEmpty()) return
-        if (BundleCodec.isBundleText(trimmed)) {
-            handleImportedText(trimmed, sourceLabel = "ссылка")
+        viewModelScope.launch {
+            if (!savedStateLoaded.await()) return@launch
+            if (isEngineBusy()) {
+                showError("Отключите VPN перед импортом профилей или настроек.")
+                return@launch
+            }
+            val trimmed = rawText.trim()
+            if (trimmed.startsWith("https://", ignoreCase = true) && !BundleCodec.isBundleText(trimmed)) {
+                _transient.update {
+                    it.copy(
+                        activeDialog = ActiveDialog.AddProfile(
+                            initialTab = com.mistmanager.vipvpn.ui.AddTab.Subscription,
+                            prefillText = trimmed,
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val incoming = try {
+                IncomingImport.preview(trimmed, _appState.value.settings.strict)
+            } catch (e: Exception) {
+                showError(e.message ?: "Не удалось проверить входящий профиль или конфигурацию VIP VPN.")
+                return@launch
+            }
+            val requestId = ++importId
+            pendingImport = incoming
+            _transient.update {
+                it.copy(
+                    activeDialog = ActiveDialog.ImportBundlePreview(
+                        LogRedactor.redact(incoming.summary),
+                        requestId,
+                    ),
+                    pendingImportProfilesCount = incoming.count,
+                )
+            }
+        }
+    }
+
+    override fun onConfirmImport(requestId: Long) {
+        val preview = _transient.value.activeDialog as? ActiveDialog.ImportBundlePreview ?: return
+        if (preview.requestId != requestId || importId != requestId) return
+        if (isEngineBusy()) {
+            onDismissDialog()
+            showError("Отключите VPN перед импортом профилей или настроек.")
             return
         }
-        val err = onAddProfileFromKey(trimmed, "")
-        if (err != null) {
-            _transient.update {
-                it.copy(
-                    activeDialog = ActiveDialog.AddProfile(
-                        initialTab = AddTab.Paste,
-                        prefillText = trimmed,
-                    ),
-                    bannerNotice = err,
-                )
-            }
-        } else {
-            _transient.update {
-                it.copy(
-                    activeDialog = ActiveDialog.None,
-                    bannerNotice = "Профиль добавлен.",
-                )
-            }
-        }
+        val incoming = pendingImport ?: return
+        onDismissDialog()
+        applyImportedText(incoming.text, "входящего запроса")
+    }
+
+    override fun onHandleIncomingImport(rawText: String) {
+        handleIncomingSharedOrDeepLink(rawText)
     }
 
     fun showError(message: String) {
-        _transient.update { it.copy(errorDialog = message) }
+        _transient.update { it.copy(errorDialog = LogRedactor.redact(message)) }
     }
 
     fun showNotice(message: String) {
-        _transient.update { it.copy(bannerNotice = message) }
+        _transient.update { it.copy(bannerNotice = LogRedactor.redact(message)) }
     }
 
     override fun onSelectProfile(index: Int) {
         val count = _appState.value.profiles.size
-        if (index !in 0 until count) return
+        if (index !in 0 until count || index == _appState.value.selected) return
         updateAppState { it.copy(selected = index) }
     }
 
     fun refreshUsageAccess() {
         val granted = UsageAccess.hasPermission(app)
+        val changed = granted != _transient.value.hasUsageAccess
         _transient.update { current ->
             if (current.hasUsageAccess == granted) current else current.copy(hasUsageAccess = granted)
         }
+        if (changed) notifyServiceReloadAutoPause()
     }
 
     private fun notifyServiceReloadAutoPause() {
-        val status = VpnEngineBus.status.value
-        val activeOrPaused = status is VpnStatus.Connected ||
-            status is VpnStatus.Connecting ||
-            status is VpnStatus.Degraded ||
-            status is VpnStatus.Paused
-        if (!activeOrPaused) return
+        if (!isActiveVpnStatus(VpnEngineBus.status.value)) return
         runCatching {
             app.startService(VipVpnService.reloadAutoPauseIntent(app))
         }
@@ -335,29 +571,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
 
     override fun onToggleConnect() {
         val status = VpnEngineBus.status.value
-        val active = status is VpnStatus.Connected ||
-            status is VpnStatus.Connecting ||
-            status is VpnStatus.Degraded ||
-            status is VpnStatus.Paused
-
-        if (active) {
+        if (isActiveVpnStatus(status)) {
             _effects.trySend(UiEffect.StopVpn)
+            return
+        }
+
+        if (_transient.value.storageLoadFailed) {
+            showError("Сохранённые профили не загружены. Повторите загрузку или сбросьте хранилище.")
             return
         }
 
         val state = _appState.value
         val profile = state.current()
         if (profile == null) {
-            _transient.update { it.copy(errorDialog = "Сначала добавьте профиль подключения.") }
+            showError("Сначала добавьте профиль подключения.")
             return
         }
         try {
             ProfileParser.parse(profile.key).checkSecurity(state.settings.strict)
         } catch (e: Exception) {
-            _transient.update { it.copy(errorDialog = e.message ?: "Профиль не прошёл проверку защиты.") }
+            showError(e.message ?: "Профиль не прошёл проверку защиты.")
             return
         }
-        _effects.trySend(UiEffect.RequestStartVpn(state.selected))
+        viewModelScope.launch {
+            lastSave?.join()
+            val loadedOk = savedStateLoaded.await()
+            if (!loadedOk) {
+                showError("Сохранённые профили не загружены.")
+                return@launch
+            }
+            if (!saveSucceeded) {
+                showError("Не удалось сохранить последние изменения. Повторите попытку.")
+                return@launch
+            }
+            if (state != _appState.value) {
+                showError("Список профилей изменился. Нажмите «Старт» ещё раз.")
+                return@launch
+            }
+            _effects.trySend(UiEffect.RequestStartVpn(state.selected))
+        }
     }
 
     override fun onTestProfile(index: Int) {
@@ -366,7 +618,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         val profile = state.profiles.getOrNull(index) ?: return
         val settings = state.settings
 
-        _transient.update { it.copy(testingIndex = index, bannerNotice = "Проверка «${profile.name}»…") }
+        _transient.update {
+            it.copy(
+                testingIndex = index,
+                bannerNotice = LogRedactor.redact("Проверка «${profile.name}»…"),
+            )
+        }
         VpnEngineBus.appendLog("Запуск проверки профиля «${profile.name}»…")
 
         viewModelScope.launch {
@@ -381,16 +638,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                 _transient.update {
                     it.copy(
                         testingIndex = null,
-                        bannerNotice = "«${profile.name}»: $ms мс",
+                        bannerNotice = LogRedactor.redact("«${profile.name}»: $ms мс"),
                     )
                 }
             }.onFailure { err ->
-                val msg = err.message ?: "Нет ответа HTTPS через VPN."
+                val msg = LogRedactor.redact(err.message ?: "Нет ответа HTTPS через VPN.")
                 VpnEngineBus.appendLog("Проверка «${profile.name}»: $msg")
                 _transient.update {
                     it.copy(
                         testingIndex = null,
-                        errorDialog = "«${profile.name}»: $msg",
+                        errorDialog = LogRedactor.redact("«${profile.name}»: $msg"),
                     )
                 }
             }
@@ -401,8 +658,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         val state = _appState.value
         val removed = state.profiles.getOrNull(index) ?: return
         val activeIdx = VpnEngineBus.activeProfileIndex.value
-        if (activeIdx == index && VpnEngineBus.status.value is VpnStatus.Connected) {
+        val curStatus = VpnEngineBus.status.value
+        val isTargetActive = activeIdx == index || (curStatus is VpnStatus.Connected && curStatus.profileIndex == index)
+        if (isTargetActive && isActiveVpnStatus(curStatus)) {
             _effects.trySend(UiEffect.StopVpn)
+        } else if (curStatus is VpnStatus.Connected && curStatus.profileIndex > index) {
+            val nextIdx = curStatus.profileIndex - 1
+            VpnEngineBus.setStatus(
+                curStatus.copy(profileIndex = nextIdx),
+                VpnEngineBus.statusText.value,
+                nextIdx,
+            )
         }
         VpnEngineBus.shiftPingsAfterDelete(index)
         updateAppState { current ->
@@ -433,54 +699,130 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         val target = index + delta
         if (index !in list.indices || target !in list.indices) return
         VpnEngineBus.shiftPingsAfterMove(index, target)
+        fun mapIndex(cur: Int): Int = when {
+            cur == index -> target
+            index < target && cur in (index + 1)..target -> cur - 1
+            target < index && cur in target until index -> cur + 1
+            else -> cur
+        }
+        val curStatus = VpnEngineBus.status.value
+        val curActive = VpnEngineBus.activeProfileIndex.value
+        val nextActive = curActive?.let(::mapIndex)
+        if (curStatus is VpnStatus.Connected) {
+            val nextProfileIdx = mapIndex(curStatus.profileIndex)
+            if (nextProfileIdx != curStatus.profileIndex || nextActive != curActive) {
+                VpnEngineBus.setStatus(
+                    curStatus.copy(profileIndex = nextProfileIdx),
+                    VpnEngineBus.statusText.value,
+                    nextActive ?: nextProfileIdx,
+                )
+            }
+        } else if (nextActive != curActive) {
+            VpnEngineBus.setStatus(curStatus, VpnEngineBus.statusText.value, nextActive)
+        }
         updateAppState { current ->
             val nextProfiles = current.profiles.toMutableList()
             val item = nextProfiles.removeAt(index)
             nextProfiles.add(target, item)
-            val nextSelected = when (current.selected) {
-                index -> target
-                target -> index
-                else -> current.selected
-            }
+            val nextSelected = mapIndex(current.selected)
             current.copy(profiles = nextProfiles, selected = nextSelected)
         }
     }
 
     override fun onAddProfileFromKey(key: String, name: String): String? {
+        if (isEngineBusy()) {
+            return "Отключите VPN перед добавлением профилей."
+        }
         val trimmedKey = key.trim()
+        if (trimmedKey.isEmpty()) {
+            return "Вставьте ключ подключения."
+        }
+        if (BundleCodec.isBundleText(trimmedKey)) {
+            return try {
+                val bundle = BundleCodec.parse(trimmedKey)
+                val previous = _appState.value
+                val (applied, added) = previous.applyBundle(bundle)
+                val nextState = applied.normalizedSelection()
+                _appState.value = nextState
+                persistState(previous, nextState) { notifyServiceReloadAutoPause() }
+                VpnEngineBus.appendLog("Импортирована конфигурация из буфера (+$added профилей).")
+                _transient.update {
+                    it.copy(
+                        activeDialog = ActiveDialog.None,
+                        bannerNotice = "Импортировано профилей: $added",
+                    )
+                }
+                null
+            } catch (e: Exception) {
+                LogRedactor.redact(e.message ?: "Неверный файл конфигурации VIP VPN.")
+            }
+        }
+        val isWireGuard = trimmedKey.startsWith("[interface]", ignoreCase = true)
+        val isMultiLine = !isWireGuard && trimmedKey.contains('\n')
+        val isLikelyBase64List = !isWireGuard && !trimmedKey.contains("://")
+        if (isMultiLine || isLikelyBase64List) {
+            return try {
+                val incoming = ProfileParser.parseList(trimmedKey)
+                val strict = _appState.value.settings.strict
+                for (p in incoming) {
+                    ProfileParser.parse(p.key).checkSecurity(strict)
+                }
+                val previous = _appState.value
+                val (nextState, added) = previous.merge(incoming)
+                val normalized = nextState.normalizedSelection()
+                _appState.value = normalized
+                persistState(previous, normalized)
+                VpnEngineBus.appendLog("Добавлено профилей из списка: +$added (всего: ${incoming.size}).")
+                _transient.update {
+                    it.copy(
+                        activeDialog = ActiveDialog.None,
+                        bannerNotice = "Добавлено профилей: $added (всего в списке: ${incoming.size})",
+                    )
+                }
+                null
+            } catch (e: Exception) {
+                LogRedactor.redact(e.message ?: "Не удалось разобрать список ключей.")
+            }
+        }
+
         val endpoint = try {
             ProfileParser.parse(trimmedKey).also {
                 it.checkSecurity(_appState.value.settings.strict)
             }
         } catch (e: Exception) {
-            return e.message ?: "Не удалось разобрать ключ."
+            return LogRedactor.redact(e.message ?: "Не удалось разобрать ключ.")
         }
         val finalName = name.trim().ifEmpty { endpoint.title }
         val profile = Profile(name = finalName, key = trimmedKey)
         return try {
-            val (nextState, added) = _appState.value.merge(listOf(profile))
-            _appState.value = nextState.normalizedSelection()
-            persistState(nextState.normalizedSelection())
+            val previous = _appState.value
+            val (nextState, added) = previous.merge(listOf(profile))
+            val normalized = nextState.normalizedSelection()
+            _appState.value = normalized
+            persistState(previous, normalized)
             VpnEngineBus.appendLog(
                 if (added > 0) "Добавлен профиль «$finalName»." else "Выбран существующий профиль «$finalName».",
             )
             _transient.update { it.copy(activeDialog = ActiveDialog.None) }
             null
         } catch (e: Exception) {
-            e.message ?: "Не удалось добавить профиль."
+            LogRedactor.redact(e.message ?: "Не удалось добавить профиль.")
         }
     }
 
     override fun onUpdateProfile(index: Int, key: String, name: String): String? {
+        if (isEngineBusy()) {
+            return "Отключите VPN перед изменением профиля."
+        }
         val current = _appState.value
         val existing = current.profiles.getOrNull(index) ?: return "Профиль не найден."
-        val trimmedKey = key.trim()
+        val trimmedKey = key.trim().ifEmpty { existing.key }
         val endpoint = try {
             ProfileParser.parse(trimmedKey).also {
                 it.checkSecurity(current.settings.strict)
             }
         } catch (e: Exception) {
-            return e.message ?: "Не удалось разобрать ключ."
+            return LogRedactor.redact(e.message ?: "Не удалось разобрать ключ.")
         }
         val finalName = name.trim().ifEmpty { endpoint.title }
         val updatedProfile = Profile(name = finalName, key = trimmedKey)
@@ -509,10 +851,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
 
     override fun onImportSubscription(url: String) {
         if (_transient.value.loadingSubscription) return
+        val requestStatus = VpnEngineBus.status.value
+        val port = try {
+            requestStatus.requestProxyPort()
+        } catch (e: Exception) {
+            showError(e.message ?: "Дождитесь подключения VPN и повторите загрузку.")
+            return
+        }
+        activeSubPort.set(port)
         _transient.update { it.copy(loadingSubscription = true) }
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { SubscriptionClient.fetch(url) }
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        SubscriptionClient.fetch(
+                            link = url,
+                            proxyPort = port,
+                            activeConnection = activeSubConn,
+                            isCancelled = { requestRouteChanged(port) },
+                        )
+                    }
+                }
+            } finally {
+                activeSubConn.set(null)
+                activeSubPort.set(null)
             }
             result.onSuccess { incoming ->
                 try {
@@ -520,22 +882,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                     for (p in incoming) {
                         ProfileParser.parse(p.key).checkSecurity(strict)
                     }
-                    val (nextState, added) = _appState.value.merge(incoming)
-                    _appState.value = nextState.normalizedSelection()
-                    persistState(nextState.normalizedSelection())
+                    val previous = _appState.value
+                    val (nextState, added) = previous.merge(incoming)
+                    val normalized = nextState.normalizedSelection()
+                    _appState.value = normalized
+                    persistState(previous, normalized)
                     VpnEngineBus.appendLog("Подписка загружена: +$added профилей.")
                     _transient.update {
                         it.copy(
                             loadingSubscription = false,
                             activeDialog = ActiveDialog.None,
-                            bannerNotice = "Добавлено из подписки: $added",
+                            bannerNotice = LogRedactor.redact("Добавлено из подписки: $added"),
                         )
                     }
                 } catch (e: Exception) {
                     _transient.update {
                         it.copy(
                             loadingSubscription = false,
-                            errorDialog = e.message ?: "Профили из подписки не прошли проверку.",
+                            errorDialog = LogRedactor.redact(e.message ?: "Профили из подписки не прошли проверку."),
                         )
                     }
                 }
@@ -543,7 +907,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                 _transient.update {
                     it.copy(
                         loadingSubscription = false,
-                        errorDialog = err.message ?: "Не удалось загрузить подписку.",
+                        errorDialog = LogRedactor.redact(err.message ?: "Не удалось загрузить подписку."),
                     )
                 }
             }
@@ -551,10 +915,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
     }
 
     override fun onOpenFileImport() {
+        if (isEngineBusy()) {
+            showError("Отключите VPN перед импортом профилей или настроек.")
+            return
+        }
         _effects.trySend(UiEffect.OpenFileImport)
     }
 
     override fun onOpenQrImageImport() {
+        if (isEngineBusy()) {
+            showError("Отключите VPN перед импортом профилей или настроек.")
+            return
+        }
         _effects.trySend(UiEffect.OpenQrImageImport)
     }
 
@@ -563,7 +935,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             val json = BundleCodec.exportSettings(_appState.value.settings)
             _effects.trySend(UiEffect.ExportJson("vip-vpn-settings.json", json))
         } catch (e: Exception) {
-            _transient.update { it.copy(errorDialog = e.message ?: "Ошибка экспорта настроек.") }
+            showError(e.message ?: "Ошибка экспорта настроек.")
         }
     }
 
@@ -573,7 +945,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             val json = BundleCodec.exportBundle(state.settings, state.profiles)
             _effects.trySend(UiEffect.ExportJson("vip-vpn-bundle.json", json))
         } catch (e: Exception) {
-            _transient.update { it.copy(errorDialog = e.message ?: "Ошибка экспорта конфигурации.") }
+            showError(e.message ?: "Ошибка экспорта конфигурации.")
         }
     }
 
@@ -587,10 +959,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             val normalized = settings.copy(reserve = keptReserve)
             updateAppState(onSaved = { notifyServiceReloadAutoPause() }) { it.copy(settings = normalized) }
             VpnEngineBus.appendLog("Настройки сохранены.")
-            _transient.update { it.copy(bannerNotice = "Настройки сохранены.") }
+            showNotice("Настройки сохранены.")
             null
         } catch (e: Exception) {
-            e.message ?: "Неверные настройки."
+            LogRedactor.redact(e.message ?: "Неверные настройки.")
         }
     }
 
@@ -612,6 +984,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             .filter { it.isNotEmpty() }
             .distinct()
             .sorted()
+        val candidateSettings = _appState.value.settings.copy(autoPausePackages = normalized)
+        try {
+            candidateSettings.validate()
+        } catch (e: Exception) {
+            showError(e.message ?: "Некорректный список приложений для автопаузы.")
+            return
+        }
         updateAppState(onSaved = { notifyServiceReloadAutoPause() }) { current ->
             current.copy(settings = current.settings.copy(autoPausePackages = normalized))
         }
@@ -619,7 +998,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         _transient.update {
             it.copy(
                 activeDialog = ActiveDialog.Settings,
-                bannerNotice = "Приложений для автопаузы: ${normalized.size}",
+                bannerNotice = LogRedactor.redact("Приложений для автопаузы: ${normalized.size}"),
             )
         }
     }
@@ -655,7 +1034,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
     override fun onCopyLogs() {
         val text = VpnEngineBus.logs.value.joinToString("\n")
         _effects.trySend(UiEffect.CopyText("VIP VPN Logs", text))
-        _transient.update { it.copy(bannerNotice = "Журнал скопирован.") }
+        showNotice("Журнал скопирован.")
     }
 
     override fun onClearLogs() {
@@ -667,11 +1046,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
     }
 
     override fun onDismissDialog() {
+        pendingImport = null
         _transient.update { it.copy(activeDialog = ActiveDialog.None) }
     }
 
     override fun onDismissError() {
         _transient.update { it.copy(errorDialog = null) }
+        if (VpnEngineBus.status.value is VpnStatus.Error) {
+            VpnEngineBus.setStatus(VpnStatus.Disconnected, "Отключено", null)
+        }
+    }
+
+    override fun onClearErrorStatus() {
+        if (VpnEngineBus.status.value is VpnStatus.Error) {
+            VpnEngineBus.setStatus(VpnStatus.Disconnected, "Отключено", null)
+        }
     }
 
     override fun onDismissNotice() {
@@ -682,16 +1071,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         _effects.trySend(UiEffect.OpenUrl(url))
     }
 
-    private fun currentUpdateProxyPort(): Int? =
-        if (VpnEngineBus.status.value is VpnStatus.Connected) {
-            _appState.value.settings.port
-        } else {
-            null
-        }
+    private fun requestRouteChanged(port: Int?): Boolean =
+        runCatching { VpnEngineBus.status.value.requestProxyPort() != port }.getOrDefault(true)
 
     override fun onCheckUpdate(silent: Boolean) {
         val current = _transient.value.updateState
+        if (silent && (current !is UpdateUiState.Idle || VpnEngineBus.status.value !is VpnStatus.Connected)) return
         if (current is UpdateUiState.Checking || current is UpdateUiState.Downloading) return
+        val requestStatus = VpnEngineBus.status.value
+        val proxyPort = try {
+            requestStatus.requestProxyPort()
+        } catch (e: Exception) {
+            if (!silent) {
+                val msg = LogRedactor.redact(e.message ?: "Дождитесь подключения VPN и повторите проверку.")
+                _transient.update {
+                    it.copy(
+                        updateState = UpdateUiState.Error(msg),
+                        activeDialog = ActiveDialog.Update,
+                    )
+                }
+            }
+            return
+        }
+        activeUpdateCheckPort.set(proxyPort)
         if (!silent) {
             _transient.update {
                 it.copy(
@@ -702,15 +1104,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         } else {
             _transient.update { it.copy(updateState = UpdateUiState.Checking) }
         }
-        val proxyPort = currentUpdateProxyPort()
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    UpdateManager.check(
-                        currentVersion = BuildConfig.VERSION_NAME,
-                        proxyPort = proxyPort,
-                    )
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        UpdateManager.check(
+                            currentVersion = BuildConfig.VERSION_NAME,
+                            proxyPort = proxyPort,
+                            activeConnection = activeUpdateCheckConn,
+                            isCancelled = { requestRouteChanged(proxyPort) },
+                        )
+                    }
                 }
+            } finally {
+                activeUpdateCheckConn.set(null)
+                activeUpdateCheckPort.set(null)
             }
             result.onSuccess { check ->
                 when (check) {
@@ -733,7 +1141,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                     }
                 }
             }.onFailure { err ->
-                val msg = err.message ?: "Не удалось проверить обновления."
+                val msg = LogRedactor.redact(err.message ?: "Не удалось проверить обновления.")
                 if (silent) {
                     _transient.update { it.copy(updateState = UpdateUiState.Idle) }
                 } else {
@@ -749,23 +1157,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             is UpdateUiState.Available -> st.release
             else -> return
         }
+        val requestStatus = VpnEngineBus.status.value
+        val proxyPort = try {
+            requestStatus.requestProxyPort()
+        } catch (e: Exception) {
+            _transient.update {
+                it.copy(updateState = UpdateUiState.Error(e.message ?: "Дождитесь подключения VPN."))
+            }
+            return
+        }
         updateDownloadCancelled.set(false)
+        activeUpdateDownloadPort.set(proxyPort)
         _transient.update {
             it.copy(
                 updateState = UpdateUiState.Downloading(release, 0L, release.sizeBytes),
                 activeDialog = ActiveDialog.Update,
             )
         }
-        val proxyPort = currentUpdateProxyPort()
         updateDownloadJob = viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                var lastEmitMs = 0L
-                runCatching {
+            var lastEmitMs = 0L
+            try {
+                val apkFile = withContext(Dispatchers.IO) {
                     UpdateManager.downloadVerified(
                         release = release,
                         cacheDir = app.cacheDir,
                         currentVersion = BuildConfig.VERSION_NAME,
                         proxyPort = proxyPort,
+                        activeConnection = activeUpdateDownloadConn,
+                        apkVerifier = { file -> UpdateManager.verifyApkSignatureAndMeta(app, file) },
                         onProgress = { done, total ->
                             val now = System.currentTimeMillis()
                             if (now - lastEmitMs >= 150L || (total > 0L && done >= total)) {
@@ -779,59 +1198,111 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                                 }
                             }
                         },
-                        isCancelled = { updateDownloadCancelled.get() },
+                        isCancelled = { updateDownloadCancelled.get() || requestRouteChanged(proxyPort) },
                     )
                 }
-            }
-            result.onSuccess { apkFile ->
-                VpnEngineBus.appendLog("Обновление ${release.version} скачано и проверено по SHA-256.")
+                VpnEngineBus.appendLog("Обновление ${release.version} скачано и проверено.")
                 _transient.update {
                     it.copy(
                         updateState = UpdateUiState.ReadyToInstall(release, apkFile.absolutePath),
                         activeDialog = ActiveDialog.Update,
                     )
                 }
-                _effects.trySend(UiEffect.InstallApk(apkFile.absolutePath))
-            }.onFailure { err ->
-                if (updateDownloadCancelled.get()) {
-                    _transient.update { it.copy(updateState = UpdateUiState.Available(release)) }
+                if (isActiveVpnStatus(VpnEngineBus.status.value)) {
+                    showNotice("Нажмите «Установить»: VPN будет остановлен для обновления.")
                 } else {
-                    val msg = err.message ?: "Не удалось загрузить обновление."
+                    _effects.trySend(UiEffect.InstallApk(apkFile.absolutePath))
+                }
+            } catch (e: CancellationException) {
+                if (updateDownloadCancelled.get()) {
+                    _transient.update { st ->
+                        if (st.updateState is UpdateUiState.Downloading) {
+                            st.copy(updateState = UpdateUiState.Available(release))
+                        } else {
+                            st
+                        }
+                    }
+                }
+                throw e
+            } catch (err: Exception) {
+                if (updateDownloadCancelled.get()) {
+                    _transient.update { st ->
+                        if (st.updateState is UpdateUiState.Downloading) {
+                            st.copy(updateState = UpdateUiState.Available(release))
+                        } else {
+                            st
+                        }
+                    }
+                } else {
+                    val msg = LogRedactor.redact(err.message ?: "Не удалось загрузить обновление.")
                     VpnEngineBus.appendLog("Ошибка загрузки обновления: $msg")
                     _transient.update { it.copy(updateState = UpdateUiState.Error(msg)) }
                 }
+            } finally {
+                activeUpdateDownloadConn.set(null)
+                activeUpdateDownloadPort.set(null)
+                updateDownloadJob = null
             }
         }
     }
 
     override fun onCancelUpdateDownload() {
+        val currentRelease = (_transient.value.updateState as? UpdateUiState.Downloading)?.release
         updateDownloadCancelled.set(true)
+        if (currentRelease != null) {
+            _transient.update { it.copy(updateState = UpdateUiState.Available(currentRelease)) }
+        }
+        val conn = activeUpdateDownloadConn.getAndSet(null)
+        if (conn != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { conn.disconnect() }
+            }
+        }
         updateDownloadJob?.cancel()
         updateDownloadJob = null
     }
 
     override fun onInstallDownloadedUpdate() {
         val st = _transient.value.updateState as? UpdateUiState.ReadyToInstall ?: return
+        val apkFile = File(st.apkPath)
+        if (!apkFile.isFile) {
+            onDownloadedApkMissing()
+            return
+        }
+        if (isActiveVpnStatus(VpnEngineBus.status.value)) {
+            _effects.trySend(UiEffect.StopVpn)
+        }
         _effects.trySend(UiEffect.InstallApk(st.apkPath))
     }
 
-    private fun shredAndDelete(file: File) {
+    fun onDownloadedApkMissing() {
+        val st = _transient.value.updateState as? UpdateUiState.ReadyToInstall ?: return
+        _transient.update { it.copy(updateState = UpdateUiState.Available(st.release)) }
+        showNotice("Файл обновления был очищен системой. Скачайте его снова.")
+    }
+
+    private fun shredAndDelete(file: File, rootDir: File) {
         try {
-            val len = file.length()
-            if (len in 1..(MAX_IMPORT_BYTES.toLong())) {
-                val zeros = ByteArray(len.toInt().coerceAtMost(4096))
-                SecureRandom().nextBytes(zeros)
-                FileOutputStream(file).use { out ->
-                    var remaining = len
-                    while (remaining > 0) {
-                        val chunk = remaining.coerceAtMost(zeros.size.toLong()).toInt()
-                        out.write(zeros, 0, chunk)
-                        remaining -= chunk
+            val rootCanonical = rootDir.canonicalPath
+            val fileCanonical = file.canonicalPath
+            val prefix = if (rootCanonical.endsWith(File.separator)) rootCanonical else "$rootCanonical${File.separator}"
+            if (fileCanonical.startsWith(prefix) && file.isFile) {
+                val len = file.length()
+                val overwriteLen = len.coerceAtMost(MAX_IMPORT_BYTES.toLong())
+                if (overwriteLen > 0L) {
+                    val noise = ByteArray(overwriteLen.toInt().coerceAtMost(4096))
+                    SecureRandom().nextBytes(noise)
+                    RandomAccessFile(file, "rws").use { raf ->
+                        raf.seek(0L)
+                        var remaining = overwriteLen
+                        while (remaining > 0L) {
+                            val chunk = remaining.coerceAtMost(noise.size.toLong()).toInt()
+                            raf.write(noise, 0, chunk)
+                            remaining -= chunk
+                        }
                     }
-                    out.flush()
-                    out.fd.sync()
+                    Arrays.fill(noise, 0.toByte())
                 }
-                Arrays.fill(zeros, 0.toByte())
             }
         } catch (_: Exception) {
             // Proceed to delete regardless.

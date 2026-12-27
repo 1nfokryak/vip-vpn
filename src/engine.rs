@@ -6,17 +6,24 @@ use crate::{
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::process::{Command, Stdio};
 use std::{
+    ffi::OsString,
+    fs::{File, OpenOptions},
     io::{Read, Write},
     net::TcpListener,
-    os::windows::{io::AsRawHandle, process::CommandExt},
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    ptr::null,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration as D, Instant},
@@ -24,19 +31,125 @@ use std::{
 mod health;
 mod lock;
 mod plan;
+mod traffic;
 use plan::Plan;
+#[cfg(test)]
+mod measurement;
 #[cfg(test)]
 mod tests;
 #[cfg(not(test))]
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE},
+    Foundation::{
+        CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
+    Security::SECURITY_ATTRIBUTES,
     System::{
         JobObjects::*,
-        Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
+        Threading::{
+            CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess,
+            WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+            PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+        },
     },
 };
 use zeroize::Zeroizing;
+
+const FILE_SHARE_READ: u32 = 0x1;
+const FILE_NAME_NORMALIZED_DOS: u32 = 0x0;
+const STDERR_CAP: usize = 4096;
+const RETRY_BACKOFF: [D; 3] = [D::from_secs(2), D::from_secs(5), D::from_secs(10)];
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreatePipe(
+        hReadPipe: *mut HANDLE,
+        hWritePipe: *mut HANDLE,
+        lpPipeAttributes: *const SECURITY_ATTRIBUTES,
+        nSize: u32,
+    ) -> i32;
+    fn GetFinalPathNameByHandleW(
+        hFile: HANDLE,
+        lpszFilePath: *mut u16,
+        cchFilePath: u32,
+        dwFlags: u32,
+    ) -> u32;
+}
+
+#[cfg(not(test))]
+static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
+
+fn retry_delay(attempt: usize) -> D {
+    RETRY_BACKOFF[attempt.saturating_sub(1).min(RETRY_BACKOFF.len() - 1)]
+}
+
+fn wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain([0]).collect()
+}
+
+fn strip_extended_prefix(path: String) -> PathBuf {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+fn final_path_for_handle(file: &File) -> Result<PathBuf> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED_DOS,
+            )
+        };
+        ensure!(len != 0, "Не удалось подтвердить путь к sing-box.exe.");
+        if (len as usize) < buf.len() {
+            let text = OsString::from_wide(&buf[..len as usize])
+                .to_string_lossy()
+                .into_owned();
+            return Ok(strip_extended_prefix(text));
+        }
+        ensure!(len <= 32768, "Слишком длинный путь к sing-box.exe.");
+        buf.resize(len as usize + 1, 0);
+    }
+}
+
+struct VerifiedCore {
+    path: PathBuf,
+    _handle: File,
+}
+
+fn hash_file(file: &mut File) -> Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn open_verified(path: &Path) -> Result<Option<VerifiedCore>> {
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+    else {
+        return Ok(None);
+    };
+    let digest = hash_file(&mut file)?;
+    if digest != HASH {
+        return Ok(None);
+    }
+    let canonical = final_path_for_handle(&file)?;
+    Ok(Some(VerifiedCore {
+        path: canonical,
+        _handle: file,
+    }))
+}
 
 const HASH: &str = "221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6";
 #[cfg(any(not(feature = "standalone"), test))]
@@ -56,21 +169,20 @@ fn core_path() -> Result<PathBuf> {
     );
     Ok(file)
 }
-fn valid_core(path: &std::path::Path) -> Result<bool> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()) == HASH)
+#[cfg(test)]
+fn valid_core(path: &Path) -> Result<bool> {
+    let mut file = File::open(path)?;
+    Ok(hash_file(&mut file)? == HASH)
 }
 
 #[cfg(feature = "standalone")]
-fn unpack_core(directory: &std::path::Path) -> Result<PathBuf> {
+fn unpack_core(directory: &Path) -> Result<VerifiedCore> {
     use flate2::read::DeflateDecoder;
-    use std::fs::{self, File};
+    use std::fs;
     const PACKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sing-box.deflate"));
     let dest = directory.join("sing-box.exe");
-    if dest.is_file() && valid_core(&dest)? {
-        return Ok(dest);
+    if let Some(verified) = open_verified(&dest)? {
+        return Ok(verified);
     }
     fs::create_dir_all(directory)?;
     let id = getrandom::u64().map_err(|_| anyhow!("Не удалось создать временное имя ядра."))?;
@@ -78,12 +190,27 @@ fn unpack_core(directory: &std::path::Path) -> Result<PathBuf> {
     let mut out = File::create_new(&tmp)?;
     // Временный файл находится в той же папке. Незавершённая распаковка
     // не заменит рабочую версию, проверка выполняется до переименования.
-    let write =
-        std::io::copy(&mut DeflateDecoder::new(PACKED), &mut out).and_then(|_| out.sync_all());
+    let mut hasher = Sha256::new();
+    let mut decoder = DeflateDecoder::new(PACKED);
+    let mut buf = [0u8; 64 * 1024];
+    let write = (|| -> std::io::Result<()> {
+        loop {
+            let n = decoder.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+        }
+        out.sync_all()
+    })();
     drop(out);
     let install = (|| -> Result<()> {
         write?;
-        ensure!(valid_core(&tmp)?, "Встроенное ядро повреждено.");
+        ensure!(
+            format!("{:x}", hasher.finalize()) == HASH,
+            "Встроенное ядро повреждено."
+        );
         fs::rename(&tmp, &dest)?;
         Ok(())
     })();
@@ -91,36 +218,193 @@ fn unpack_core(directory: &std::path::Path) -> Result<PathBuf> {
         let _ = fs::remove_file(&tmp);
     }
     install?;
-    Ok(dest)
+    open_verified(&dest)?.context("Контрольная сумма sing-box не совпала. Восстановите клиент.")
 }
 
 #[cfg(all(feature = "standalone", not(test)))]
-fn verify() -> Result<PathBuf> {
+fn verify() -> Result<VerifiedCore> {
     let dir = crate::store::app_dir()?.join("core").join(&HASH[..16]);
     unpack_core(&dir).context("Не удалось подготовить встроенное ядро sing-box.")
 }
 
 #[cfg(any(not(feature = "standalone"), test))]
-fn verify() -> Result<PathBuf> {
+fn verify() -> Result<VerifiedCore> {
     let path = core_path()?;
-    ensure!(
-        valid_core(&path)?,
-        "Контрольная сумма sing-box не совпала. Восстановите клиент."
-    );
-    Ok(path)
+    open_verified(&path)?.context("Контрольная сумма sing-box не совпала. Восстановите клиент.")
 }
 
-struct Job(HANDLE);
+struct RawHandle(HANDLE);
+impl RawHandle {
+    fn new(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+    fn get(&self) -> HANDLE {
+        self.0
+    }
+    fn valid(&self) -> bool {
+        !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE
+    }
+    fn into_file(self) -> File {
+        let h = self.0;
+        std::mem::forget(self);
+        unsafe { File::from_raw_handle(h) }
+    }
+}
+impl Drop for RawHandle {
+    fn drop(&mut self) {
+        if self.valid() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn create_pipe_pair() -> Result<(RawHandle, RawHandle)> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    let mut read = null_mut();
+    let mut write = null_mut();
+    ensure!(
+        unsafe { CreatePipe(&mut read, &mut write, &sa, 0) } != 0,
+        "Не удалось создать канал обмена с sing-box."
+    );
+    Ok((RawHandle::new(read), RawHandle::new(write)))
+}
+
+fn disable_inherit(handle: &RawHandle) -> Result<()> {
+    ensure!(
+        unsafe { SetHandleInformation(handle.get(), HANDLE_FLAG_INHERIT, 0) } != 0,
+        "Не удалось настроить дескриптор процесса sing-box."
+    );
+    Ok(())
+}
+
+fn open_inheritable_nul() -> Result<RawHandle> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("NUL")
+        .context("Не удалось открыть NUL для stdout sing-box.")?;
+    let raw = file.as_raw_handle();
+    std::mem::forget(file);
+    let handle = RawHandle::new(raw);
+    ensure!(
+        unsafe { SetHandleInformation(handle.get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+            != 0,
+        "Не удалось настроить stdout sing-box."
+    );
+    Ok(handle)
+}
+
+fn is_uuid_like(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+fn is_secret_token(token: &str) -> bool {
+    let candidate = token
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(token, |(ip, _)| ip);
+    if is_uuid_like(token)
+        || is_uuid_like(candidate)
+        || candidate.parse::<std::net::Ipv4Addr>().is_ok()
+    {
+        return true;
+    }
+    if token.len() >= 16 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if token.len() >= 24
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+        && token.bytes().any(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn redact_stderr(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let hide_value = [
+            "password",
+            "secret",
+            "private_key",
+            "public_key",
+            "pre_shared_key",
+            "short_id",
+            "bearer ",
+            "authorization",
+            "token",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if hide_value {
+            if let Some((head, _)) = trimmed.split_once(':') {
+                out.push_str(head.trim());
+                out.push_str(": [скрыто]");
+            } else {
+                out.push_str("[скрыто]");
+            }
+            continue;
+        }
+        let mut first = true;
+        for word in trimmed.split_whitespace() {
+            if !first {
+                out.push(' ');
+            }
+            first = false;
+            let stripped = word.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+                )
+            });
+            if is_secret_token(stripped) || stripped.contains("://") && stripped.contains('@') {
+                out.push_str("[скрыто]");
+            } else {
+                out.push_str(word);
+            }
+        }
+    }
+    let truncated: String = out.chars().take(480).collect();
+    truncated
+}
+
+struct Job(RawHandle);
 impl Job {
     fn new() -> Result<Self> {
         unsafe {
-            let job = Self(CreateJobObjectW(null(), null()));
-            ensure!(!job.0.is_null(), "Не удалось создать группу процессов.");
+            let job = Self(RawHandle::new(CreateJobObjectW(null(), null())));
+            ensure!(job.0.valid(), "Не удалось создать группу процессов.");
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             ensure!(
                 SetInformationJobObject(
-                    job.0,
+                    job.0.get(),
                     JobObjectExtendedLimitInformation,
                     (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                     std::mem::size_of_val(&limits) as u32
@@ -131,71 +415,214 @@ impl Job {
         }
     }
 }
-impl Drop for Job {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
 
 struct Process {
-    child: Child,
+    process: RawHandle,
+    #[cfg(not(test))]
+    pid: u32,
+    exit_code: Option<u32>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_thread: Option<thread::JoinHandle<()>>,
     _job: Job,
 }
 impl Process {
-    fn spawn(exe: &std::path::Path, action: &str, config: &Value) -> Result<Self> {
+    fn spawn(exe: &Path, action: &str, config: &Value) -> Result<Self> {
+        let exe_str = exe
+            .to_str()
+            .context("Путь к sing-box.exe содержит недопустимые символы.")?;
+        ensure!(!exe_str.contains('"'), "Недопустимый путь к sing-box.exe.");
+        let parent = exe.parent().context("Нет папки sing-box.exe.")?;
         let job = Job::new()?;
-        let mut child = Command::new(exe)
-            .args([action, "-c", "stdin"])
-            .current_dir(exe.parent().unwrap())
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null())
-            .stdout(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
-            .spawn()
-            .context("Не удалось запустить sing-box.")?;
-        if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } == 0 {
-            let _ = child.kill();
-            let _ = child.wait();
+        let (stdin_r, stdin_w) = create_pipe_pair()?;
+        let (stderr_r, stderr_w) = create_pipe_pair()?;
+        let stdout_w = open_inheritable_nul()?;
+        disable_inherit(&stdin_w)?;
+        disable_inherit(&stderr_r)?;
+
+        let app_w = wide_null(exe.as_os_str());
+        let mut cmd_w = wide_null(std::ffi::OsStr::new(&format!(
+            "\"{exe_str}\" {action} -c stdin"
+        )));
+        let dir_w = wide_null(parent.as_os_str());
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: stdin_r.get(),
+            hStdOutput: stdout_w.get(),
+            hStdError: stderr_w.get(),
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let created = unsafe {
+            CreateProcessW(
+                app_w.as_ptr(),
+                cmd_w.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
+                null(),
+                dir_w.as_ptr(),
+                &si,
+                &mut pi,
+            )
+        };
+        drop(stdin_r);
+        drop(stderr_w);
+        drop(stdout_w);
+        ensure!(created != 0, "Не удалось запустить sing-box.");
+        let process = RawHandle::new(pi.hProcess);
+        let thread = RawHandle::new(pi.hThread);
+        #[cfg(not(test))]
+        let pid = pi.dwProcessId;
+        if unsafe { AssignProcessToJobObject(job.0.get(), process.get()) } == 0 {
+            unsafe {
+                TerminateProcess(process.get(), 1);
+                WaitForSingleObject(process.get(), 5000);
+            }
             bail!("Windows не разрешила контролировать процесс sing-box.");
         }
-        let mut p = Self { child, _job: job };
+        if unsafe { ResumeThread(thread.get()) } == u32::MAX {
+            unsafe {
+                TerminateProcess(process.get(), 1);
+                WaitForSingleObject(process.get(), 5000);
+            }
+            bail!("Windows не смогла возобновить процесс sing-box.");
+        }
+        drop(thread);
+
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buf = Arc::clone(&stderr);
+        let mut stderr_file = stderr_r.into_file();
+        let stderr_thread = thread::Builder::new()
+            .name("vip-stderr".into())
+            .spawn(move || {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stderr_file.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut locked = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+                            let remaining = STDERR_CAP.saturating_sub(locked.len());
+                            if remaining > 0 {
+                                locked.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let mut p = Self {
+            process,
+            #[cfg(not(test))]
+            pid,
+            exit_code: None,
+            stderr,
+            stderr_thread,
+            _job: job,
+        };
         let raw = Zeroizing::new(serde_json::to_vec(config)?);
-        p.child
-            .stdin
-            .take()
-            .context("Нет входного канала.")?
-            .write_all(&raw)?;
+        let mut stdin_file = stdin_w.into_file();
+        if let Err(err) = stdin_file.write_all(&raw) {
+            drop(stdin_file);
+            p.stop();
+            let detail = p.take_stderr();
+            if detail.is_empty() {
+                return Err(err).context("Не удалось передать конфигурацию в sing-box.");
+            }
+            bail!("Не удалось передать конфигурацию в sing-box: {detail}");
+        }
+        drop(stdin_file);
         Ok(p)
     }
+    #[cfg(not(test))]
+    fn id(&self) -> u32 {
+        self.pid
+    }
+    fn poll_exit(&mut self) -> Option<u32> {
+        if let Some(code) = self.exit_code {
+            return Some(code);
+        }
+        let wait = unsafe { WaitForSingleObject(self.process.get(), 0) };
+        if wait != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut code = 0u32;
+        if unsafe { GetExitCodeProcess(self.process.get(), &mut code) } != 0
+            && code != STILL_ACTIVE as u32
+        {
+            self.exit_code = Some(code);
+            return Some(code);
+        }
+        self.exit_code = Some(1);
+        Some(1)
+    }
     fn running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.poll_exit().is_none()
+    }
+    fn wait(&mut self) -> Result<bool> {
+        if let Some(code) = self.exit_code {
+            return Ok(code == 0);
+        }
+        let status = unsafe { WaitForSingleObject(self.process.get(), u32::MAX) };
+        ensure!(status == WAIT_OBJECT_0, "Сбой ожидания процесса sing-box.");
+        let mut code = 1u32;
+        let _ = unsafe { GetExitCodeProcess(self.process.get(), &mut code) };
+        self.exit_code = Some(code);
+        Ok(code == 0)
+    }
+    fn take_stderr(&mut self) -> String {
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        let locked = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        redact_stderr(&locked)
     }
     fn stop(&mut self) {
         if !self.running() {
+            if let Some(handle) = self.stderr_thread.take() {
+                let _ = handle.join();
+            }
             return;
         }
         #[cfg(not(test))]
-        unsafe {
-            // Отдельная консоль и отдельная группа принадлежат только этому дочернему процессу.
-            if AttachConsole(self.child.id()) != 0 {
-                GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.child.id());
-                FreeConsole();
-                for _ in 0..25 {
-                    if !self.running() {
-                        return;
-                    }
-                    thread::sleep(D::from_millis(32));
+        let sent_break = {
+            let _guard = CONSOLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                // Отдельная консоль и отдельная группа принадлежат только этому дочернему процессу.
+                if AttachConsole(self.id()) != 0 {
+                    let sent = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.id()) != 0;
+                    let _ = FreeConsole();
+                    sent
+                } else {
+                    false
                 }
+            }
+        };
+        #[cfg(not(test))]
+        if sent_break {
+            for _ in 0..25 {
+                if !self.running() {
+                    if let Some(handle) = self.stderr_thread.take() {
+                        let _ = handle.join();
+                    }
+                    return;
+                }
+                thread::sleep(D::from_millis(32));
             }
         }
         if self.running() {
-            let _ = self.child.kill();
+            unsafe {
+                TerminateProcess(self.process.get(), 1);
+            }
         }
-        let _ = self.child.wait();
+        if unsafe { WaitForSingleObject(self.process.get(), 5000) } != WAIT_TIMEOUT {
+            let _ = self.poll_exit();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 impl Drop for Process {
@@ -210,24 +637,43 @@ fn port_available(port: u16) -> Result<u16> {
     Ok(l.local_addr()?.port())
 }
 
+fn hex_secret(bytes: &[u8]) -> Zeroizing<String> {
+    Zeroizing::new(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 struct Control {
-    secret: String,
-    probe_token: String,
+    secret: Zeroizing<String>,
+    probe_token: Zeroizing<String>,
     health: u16,
     api: u16,
     port: u16,
     agent: ureq::Agent,
 }
+
+const API_TIMEOUT: D = D::from_millis(800);
+
+fn local_api(connect_timeout: D) -> ureq::Agent {
+    // В ureq 2.12 у connect свой таймаут, имеющий приоритет над общим.
+    ureq::AgentBuilder::new()
+        .timeout_connect(connect_timeout)
+        .timeout(API_TIMEOUT)
+        .try_proxy_from_env(false)
+        .redirects(0)
+        .build()
+}
+
 impl Control {
     fn new(port: u16) -> Result<Self> {
-        let mut random = [0u8; 32];
-        getrandom::fill(&mut random)
+        let mut secret_bytes = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *secret_bytes)
             .ok()
             .context("Сбой генератора случайных чисел.")?;
-        let secret = random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let mut probe_bytes = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *probe_bytes)
+            .ok()
+            .context("Сбой генератора случайных чисел.")?;
+        let secret = hex_secret(&*secret_bytes);
+        let probe_token = hex_secret(&*probe_bytes);
         let port = port_available(port)?;
         let mut api = port_available(0)?;
         while api == port {
@@ -237,77 +683,85 @@ impl Control {
         while health == port || health == api {
             health = port_available(0)?;
         }
-        let probe_token = format!("{:x}", Sha256::digest(random));
-        let agent = ureq::AgentBuilder::new()
-            .timeout(D::from_millis(800))
-            .redirects(0)
-            .build();
         Ok(Self {
             secret,
             probe_token,
             health,
             api,
             port,
-            agent,
+            agent: local_api(API_TIMEOUT),
         })
     }
-    fn stats(&self) -> Option<(u64, u64)> {
-        let r = self
-            .agent
-            .get(&format!("http://127.0.0.1:{}/connections", self.api))
-            .set("Authorization", &format!("Bearer {}", self.secret))
-            .call()
-            .ok()?;
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Totals {
-            download_total: u64,
-            upload_total: u64,
-        }
-        let reader = std::io::BufReader::new(r.into_reader().take(8 * 1024 * 1024));
-        let v: Totals = serde_json::from_reader(reader).ok()?;
-        Some((v.download_total, v.upload_total))
+    fn ready(&self) -> bool {
+        self.ready_with(&self.agent)
     }
+
+    fn ready_with(&self, agent: &ureq::Agent) -> bool {
+        let response = agent
+            .get(&format!("http://127.0.0.1:{}/version", self.api))
+            .set("Authorization", &format!("Bearer {}", self.secret.as_str()))
+            .call();
+        let Ok(response) = response else { return false };
+        serde_json::from_reader::<_, Value>(response.into_reader().take(4096)).is_ok_and(|v| {
+            v["version"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("sing-box "))
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
-        path: &std::path::Path,
+        path: &Path,
         plan: &Plan,
         settings: &Settings,
         tun: bool,
+        run_check: bool,
+        initial: usize,
         cancel: &AtomicBool,
     ) -> Result<Process> {
-        let cfg = self.config(plan, settings, tun);
-        let mut check = Process::spawn(path, "check", &cfg)?;
-        let deadline = Instant::now() + D::from_secs(8);
-        while check.running() {
+        let cfg = self.config(plan, settings, tun, initial);
+        if run_check {
+            let mut check = Process::spawn(path, "check", &cfg)?;
+            let deadline = Instant::now() + D::from_secs(8);
+            while check.running() {
+                ensure!(!cancel.load(Ordering::Acquire), "Проверка отменена.");
+                ensure!(
+                    Instant::now() < deadline,
+                    "Ядро не завершило проверку за 8 секунд."
+                );
+                thread::sleep(D::from_millis(25));
+            }
+            if !check.wait()? {
+                let detail = check.take_stderr();
+                if detail.is_empty() {
+                    bail!("Ядро отклонило конфигурацию. Проверьте параметры ключа и протокол.");
+                }
+                bail!("Ядро отклонило конфигурацию: {detail}");
+            }
             ensure!(!cancel.load(Ordering::Acquire), "Проверка отменена.");
-            ensure!(
-                Instant::now() < deadline,
-                "Ядро не завершило проверку за 8 секунд."
-            );
-            thread::sleep(D::from_millis(25));
         }
-        ensure!(
-            check.child.wait()?.success(),
-            "Ядро отклонило конфигурацию. Проверьте параметры ключа и протокол."
-        );
-        ensure!(!cancel.load(Ordering::Acquire), "Проверка отменена.");
         let mut p = Process::spawn(path, "run", &cfg)?;
         let deadline = Instant::now() + D::from_secs(10);
+        // Если порт ещё не слушает, Windows может ждать отказа дольше,
+        // чем запускается ядро. Короткий connect только при старте.
+        let startup = local_api(D::from_millis(35));
         loop {
             if cancel.load(Ordering::Acquire) {
                 bail!("Запуск отменён.");
             }
-            ensure!(
-                p.running(),
-                "{}",
-                if tun {
+            if !p.running() {
+                let detail = p.take_stderr();
+                let base = if tun {
                     "Не удалось поднять TUN. Проверьте права администратора и другие VPN."
                 } else {
                     "Ядро остановилось при запуске. Проверьте настройки сервера и порт."
+                };
+                if detail.is_empty() {
+                    bail!("{base}");
                 }
-            );
-            if self.stats().is_some() {
+                bail!("{base}\n{detail}");
+            }
+            if self.ready_with(&startup) {
                 return Ok(p);
             }
             ensure!(Instant::now() < deadline, "Ядро не ответило за 10 секунд.");
@@ -316,34 +770,75 @@ impl Control {
     }
 }
 
-fn probe(proxy_url: &str, address: &str, cancel: &AtomicBool, timeout: D) -> Result<u64> {
-    let url = address.to_owned();
-    let proxy_url = proxy_url.to_owned();
-    let (send, recv) = mpsc::channel();
-    thread::spawn(move || {
-        let start = Instant::now();
-        let ok = ureq::Proxy::new(&proxy_url).ok().is_some_and(|proxy| {
-            let agent = ureq::AgentBuilder::new()
-                .proxy(proxy)
-                .timeout(timeout)
-                .redirects(0)
-                .build();
-            agent
-                .get(&url)
-                .call()
-                .is_ok_and(|r| (200..300).contains(&r.status()))
+struct PendingProbe {
+    recv: Receiver<(bool, u64)>,
+    started: Instant,
+    timeout: D,
+}
+
+impl PendingProbe {
+    fn start(proxy_url: &str, address: &str, timeout: D) -> Self {
+        let url = address.to_owned();
+        let proxy_url = Zeroizing::new(proxy_url.to_owned());
+        let (send, recv) = mpsc::channel();
+        let started = Instant::now();
+        thread::spawn(move || {
+            let start = Instant::now();
+            let ok = ureq::Proxy::new(&proxy_url).ok().is_some_and(|proxy| {
+                let agent = ureq::AgentBuilder::new()
+                    .proxy(proxy)
+                    .https_only(true)
+                    .timeout_connect(API_TIMEOUT)
+                    .timeout(timeout)
+                    .redirects(0)
+                    .build();
+                agent
+                    .get(&url)
+                    .call()
+                    .is_ok_and(|r| (200..300).contains(&r.status()))
+            });
+            let _ = send.send((ok, start.elapsed().as_millis() as u64));
         });
-        let _ = send.send((ok, start.elapsed().as_millis() as u64));
-    });
-    let deadline = Instant::now() + timeout + D::from_millis(250);
-    while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
-        match recv.recv_timeout(D::from_millis(80)) {
-            Ok((true, n)) => return Ok(n),
-            Ok((false, _)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Self {
+            recv,
+            started,
+            timeout,
         }
     }
-    bail!("Через сервер не прошёл запрос HTTPS. Проверьте ключ, доступность сервера и адрес проверки.")
+
+    fn wait(&self, cancel: &AtomicBool) -> Result<u64> {
+        self.wait_with(cancel, self.timeout + D::from_secs(1), || {})
+    }
+
+    fn wait_with(&self, cancel: &AtomicBool, delay: D, on_slow: impl FnOnce()) -> Result<u64> {
+        let deadline = self.started + self.timeout + D::from_millis(250);
+        let mut trigger = Some(on_slow);
+        while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+            let period = D::from_millis(80);
+            let timeout = if trigger.is_some() {
+                period.min(delay.saturating_sub(self.started.elapsed()))
+            } else {
+                period
+            };
+            match self.recv.recv_timeout(timeout) {
+                Ok((true, n)) => return Ok(n),
+                Ok((false, _)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.started.elapsed() >= delay && !cancel.load(Ordering::Acquire) {
+                        if let Some(start) = trigger.take() {
+                            start();
+                        }
+                    }
+                }
+            }
+        }
+        bail!("Через сервер не прошёл запрос HTTPS. Проверьте ключ, доступность сервера и адрес проверки.")
+    }
+}
+
+#[cfg(test)]
+fn probe(proxy_url: &str, address: &str, cancel: &AtomicBool, timeout: D) -> Result<u64> {
+    PendingProbe::start(proxy_url, address, timeout).wait(cancel)
 }
 
 #[derive(Debug)]
@@ -351,6 +846,7 @@ pub enum Event {
     Stage(&'static str),
     Verified(u64),
     Latency(u64),
+    AppProxy(Option<Zeroizing<String>>),
     Online {
         ms: u64,
         reserve: bool,
@@ -380,13 +876,19 @@ impl Worker {
         let join = thread::spawn(move || {
             let mut lock = None;
             let result = run(profile, reserve, settings, test, &send, &flag, &mut lock);
-            if let (Some(_), Err(error)) = (&lock, &result) {
-                let _ = send.send(Event::Locked(error.to_string()));
+            if let (Some(guard), Err(error)) = (&mut lock, &result) {
+                let _ = send.send(Event::AppProxy(None));
+                let mut message = error.to_string();
+                if let Err(lock_err) = guard.lock_down() {
+                    message = format!("{message}\nНе удалось снять разрешения ядра: {lock_err}");
+                }
+                let _ = send.send(Event::Locked(message));
                 while !flag.load(Ordering::Acquire) {
                     thread::sleep(D::from_millis(100));
                 }
             }
             drop(lock);
+            let _ = send.send(Event::AppProxy(None));
             let error = result
                 .err()
                 .map(|e| e.to_string())
@@ -412,6 +914,39 @@ impl Drop for Worker {
     }
 }
 
+// None означает штатное завершение, Some — время до остановки ядра.
+// Ограничение относится к серии сбоев, а не ко всему времени работы ПК.
+fn with_recovery(
+    enabled: bool,
+    mut session: impl FnMut() -> Result<Option<D>>,
+    mut pause: impl FnMut(D) -> bool,
+) -> Result<()> {
+    let mut attempts = 0;
+    loop {
+        let reason = match session() {
+            Ok(None) => return Ok(()),
+            Ok(Some(uptime)) => {
+                if uptime >= D::from_secs(300) {
+                    attempts = 0;
+                }
+                anyhow!("Ядро неожиданно остановилось. Подключитесь снова.")
+            }
+            // Ошибка первого подключения сразу возвращается владельцу.
+            // После аварии кратковременный отказ при запуске не отменяет
+            // оставшиеся попытки восстановления.
+            Err(error) if attempts == 0 => return Err(error),
+            Err(error) => error,
+        };
+        if !enabled || attempts >= 3 {
+            return Err(reason);
+        }
+        attempts += 1;
+        if !pause(retry_delay(attempts)) {
+            return Ok(());
+        }
+    }
+}
+
 fn run(
     profile: Profile,
     reserve: Option<Profile>,
@@ -432,8 +967,13 @@ fn run(
         b.check_security(true)?;
     }
     let plan = Plan::new(&e, backup.as_ref(), &settings);
-    let online = |index: usize, ms| {
+    let online = |control: &Control, index: usize, ms| {
         let link = &plan.0[index];
+        let _ = tx.send(Event::AppProxy(Some(Zeroizing::new(format!(
+            "http://app:{}@127.0.0.1:{}",
+            control.probe_token.as_str(),
+            control.health
+        )))));
         let _ = tx.send(Event::Online {
             ms,
             reserve: link.reserve,
@@ -444,8 +984,6 @@ fn run(
         let _ = tx.send(Event::Stage(s));
     };
     let stopped = || cancel.load(Ordering::Acquire);
-    stage("Проверка ядра…");
-    let path = verify()?;
     let tun = !test && settings.mode == Mode::Tun;
     if tun {
         ensure!(
@@ -453,84 +991,100 @@ fn run(
             "Для TUN нужны права администратора."
         );
     }
-    let mut attempts = 0;
-    loop {
+    // Системный прокси сохраняется между попытками. Прежние настройки
+    // Windows возвращаем один раз при окончательном выходе из сеанса.
+    let mut proxy = None;
+    let session = || -> Result<Option<D>> {
         if stopped() {
-            return Ok(());
+            return Ok(None);
         }
+        stage("Проверка ядра…");
+        // Держим FILE_SHARE_READ дескриптор открытым через verify -> spawn -> NetworkLock::install.
+        let verified = verify()?;
         stage("Проверка сервера…");
         let control = Control::new(if test { 0 } else { settings.port })?;
-        let mut proc = control.start(&path, &plan, &settings, false, cancel)?;
+        let mut proc = control.start(&verified.path, &plan, &settings, false, true, 0, cancel)?;
         let (mut current, mut delay) = control.choose(&plan, &settings.probe, 0, false, cancel)?;
         if stopped() {
-            return Ok(());
+            return Ok(None);
         }
         if test {
             let _ = tx.send(Event::Verified(delay));
-            return Ok(());
+            return Ok(None);
         }
-        let mut proxy = None;
         if tun {
             proc.stop();
             stage("Запуск TUN…");
-            proc = control.start(&path, &plan, &settings, true, cancel)?;
+            // Повторный sing-box check при запуске TUN пропускаем: ядро само
+            // проверит конфиг при старте и вернёт очищенный stderr при ошибке.
+            proc = control.start(
+                &verified.path,
+                &plan,
+                &settings,
+                true,
+                false,
+                current,
+                cancel,
+            )?;
             if settings.network_lock {
                 // Сначала установить новый фильтр, затем снять прежний.
-                *guard = Some(lock::NetworkLock::install(&path)?);
+                *guard = Some(lock::NetworkLock::install(&verified.path)?);
                 stage("Фильтр включён");
             }
             (current, delay) = control.choose(&plan, &settings.probe, current, false, cancel)?;
-        } else if settings.mode == Mode::System {
+        } else if settings.mode == Mode::System && proxy.is_none() {
             stage("Настройка прокси…");
             proxy = Some(SystemProxy::start(control.port)?);
         }
         if !stopped() {
-            online(current, delay);
+            online(&control, current, delay);
         }
+        let started = Instant::now();
         let mut monitor = health::Monitor::new(&control, &plan, &settings, tun, tx, cancel);
         monitor.dns(current);
-        let mut next = Instant::now();
-        let mut api_failures = 0;
-        while !stopped() && proc.running() {
-            if Instant::now() >= next {
-                if let Some((down, up)) = control.stats() {
-                    let _ = tx.send(Event::Traffic(down, up));
-                    api_failures = 0;
-                } else {
-                    api_failures += 1;
-                    if api_failures >= 5 {
-                        break;
-                    }
+        thread::scope(|scope| {
+            let (done, stop) = mpsc::channel();
+            let ctl = &control;
+            let meter = thread::Builder::new()
+                .name("vip-traffic".into())
+                .spawn_scoped(scope, move || ctl.watch_traffic(tx, stop));
+            while !stopped() && proc.running() {
+                if let Some((index, ms)) = monitor.poll(current) {
+                    current = index;
+                    online(&control, current, ms);
+                    monitor.dns(current);
                 }
-                next = Instant::now() + D::from_secs(1);
+                if monitor.unresponsive() {
+                    break;
+                }
+                thread::sleep(D::from_millis(100));
             }
-            if let Some((index, ms)) = monitor.poll(current) {
-                current = index;
-                online(current, ms);
-                monitor.dns(current);
+            drop(done);
+            proc.stop();
+            // Сбой необязательного счётчика не останавливает VPN. Перед
+            // повторным запуском прежний поток уже не шлёт события в окно.
+            if let Ok(worker) = meter {
+                let _ = worker.join();
             }
-            thread::sleep(D::from_millis(100));
-        }
-        if let Some(mut guard) = proxy {
-            guard
-                .stop()
-                .context("Не удалось восстановить прокси Windows. Перезапустите клиент.")?;
-        }
-        proc.stop();
-        if stopped() {
-            return Ok(());
-        }
-        attempts += 1;
-        ensure!(
-            settings.retry && attempts <= 3,
-            "Ядро неожиданно остановилось. Подключитесь снова."
-        );
+        });
+        Ok((!stopped()).then(|| started.elapsed()))
+    };
+    let result = with_recovery(settings.retry, session, |delay| {
+        let _ = tx.send(Event::AppProxy(None));
         stage("Переподключение…");
-        for _ in 0..20 {
+        let deadline = Instant::now() + delay;
+        while Instant::now() < deadline {
             if stopped() {
-                return Ok(());
+                return false;
             }
             thread::sleep(D::from_millis(100));
         }
+        !stopped()
+    });
+    if let Some(mut guard) = proxy {
+        guard
+            .stop()
+            .context("Не удалось восстановить прокси Windows. Перезапустите клиент.")?;
     }
+    result
 }

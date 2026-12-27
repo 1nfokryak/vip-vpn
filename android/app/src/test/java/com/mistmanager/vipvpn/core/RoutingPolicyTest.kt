@@ -60,6 +60,11 @@ class RoutingPolicyTest {
             "*",
             "https://a:b@s.example",
             "127.0.0.1/24",
+            "127.0.0.1/32",
+            "::1/128",
+            "0.0.0.0/8",
+            "224.0.0.0/4",
+            "ff00::/8",
             "2001:db8::/129",
             "0.0.0.0/0",
             "*.org",
@@ -90,16 +95,22 @@ class RoutingPolicyTest {
 
         val rules = policy.compile(tun = true, interactiveTag = null)
         val order = rules.mapNotNull { it["outbound"]?.jsonPrimitive?.contentOrNull }
-        // Exact(vip), sub.example.org(vip), example.org(direct),
-        // 10.0.1.0/24(vip), 10.0.0.0/8(direct),
-        // ip_is_private(direct), app:com.example.app(direct)
+        // port 853(vip), ip_is_private(direct), Exact(vip), sub.example.org(vip),
+        // example.org(direct), 10.0.1.0/24(vip), 10.0.0.0/8(direct), app:com.example.app(direct)
         assertEquals(
-            listOf("vip", "vip", "direct", "vip", "direct", "direct", "direct"),
+            listOf("vip", "direct", "vip", "vip", "direct", "vip", "direct", "direct"),
             order,
         )
         assertEquals("hijack-dns", rules[0]["action"]!!.jsonPrimitive.content)
-        assertEquals("reject", rules[1]["action"]!!.jsonPrimitive.content)
-        assertEquals("sniff", rules[2]["action"]!!.jsonPrimitive.content)
+        assertEquals(853, rules[1]["port"]!!.jsonPrimitive.content.toInt())
+        assertEquals("vip", rules[1]["outbound"]!!.jsonPrimitive.content)
+        assertEquals("reject", rules[2]["action"]!!.jsonPrimitive.content)
+        assertTrue(rules[3]["ip_is_private"]!!.jsonPrimitive.boolean)
+        assertEquals("direct", rules[3]["outbound"]!!.jsonPrimitive.content)
+        assertEquals("sniff", rules[4]["action"]!!.jsonPrimitive.content)
+        assertEquals("150ms", rules[4]["timeout"]!!.jsonPrimitive.content)
+        assertEquals("sniff", rules[5]["action"]!!.jsonPrimitive.content)
+        assertEquals("150ms", rules[5]["timeout"]!!.jsonPrimitive.content)
 
         // Windows Program/File rules are preserved in policy but skipped on Android compile
         val rendered = rules.toString()
@@ -142,8 +153,12 @@ class RoutingPolicyTest {
 
         // Default empty policy
         val defaultRules = RoutingPolicy().compile(tun = true, interactiveTag = null)
-        assertEquals(3, defaultRules.size)
-        assertTrue(defaultRules[2]["ip_is_private"]!!.jsonPrimitive.boolean)
-        assertEquals("direct", defaultRules[2]["outbound"]!!.jsonPrimitive.content)
+        assertEquals(4, defaultRules.size)
+        assertEquals("hijack-dns", defaultRules[0]["action"]!!.jsonPrimitive.content)
+        assertEquals(853, defaultRules[1]["port"]!!.jsonPrimitive.content.toInt())
+        assertEquals("vip", defaultRules[1]["outbound"]!!.jsonPrimitive.content)
+        assertEquals("reject", defaultRules[2]["action"]!!.jsonPrimitive.content)
+        assertTrue(defaultRules[3]["ip_is_private"]!!.jsonPrimitive.boolean)
+        assertEquals("direct", defaultRules[3]["outbound"]!!.jsonPrimitive.content)
     }
 }

@@ -1,5 +1,10 @@
 package com.mistmanager.vipvpn.core
 
+import android.content.Context
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
+import com.mistmanager.vipvpn.BuildConfig
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -8,12 +13,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
-import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 
 /**
@@ -21,7 +24,7 @@ import javax.net.ssl.HttpsURLConnection
  * Модель безопасности совпадает с Windows-модулем `src/update.rs`:
  * - только HTTPS и только доверенные хосты GitHub;
  * - ручная проверка всех перенаправлений;
- * - обязательная сверка SHA-256 перед сохранением APK.
+ * - обязательная сверка SHA-256 и подписи/пакета/версии перед сохранением и установкой APK.
  */
 object UpdateManager {
     const val REPO = "1nfokryak/vip-vpn"
@@ -56,6 +59,8 @@ object UpdateManager {
         val apkUrl: String,
         val shaUrl: String,
         val sizeBytes: Long = 0L,
+        val apiSha256: String? = null,
+        val tag: String = "v$version",
     )
 
     sealed interface UpdateCheckResult {
@@ -74,6 +79,7 @@ object UpdateManager {
         val name: String,
         @SerialName("browser_download_url") val browserDownloadUrl: String,
         val size: Long = 0L,
+        val digest: String? = null,
     )
 
     private fun stripLeadingV(tag: String): String =
@@ -140,26 +146,19 @@ object UpdateManager {
             return UpdateCheckResult.UpToDate(version)
         }
 
-        val candidates = payload.assets.filter { a ->
-            val lower = a.name.lowercase()
-            lower.endsWith(".apk") && (lower.contains("android") || lower.contains("vip"))
-        }
-        val exactName = "vip-vpn-android-$version.apk"
-        val apkAsset = candidates.firstOrNull { it.name.equals(exactName, ignoreCase = true) }
-            ?: candidates.firstOrNull { it.name.equals("vip-vpn-android.apk", ignoreCase = true) }
-            ?: candidates.firstOrNull { it.name.lowercase().contains("android") }
-            ?: candidates.firstOrNull()
+        val exactName = "VIP-VPN-Android-$version.apk"
+        val apkAsset = payload.assets.singleOrNull { it.name == exactName }
             ?: throw IllegalStateException("В релизе $version пока нет Android APK.")
 
         val shaName = "${apkAsset.name}.sha256"
-        val shaAsset = payload.assets.firstOrNull { it.name.equals(shaName, ignoreCase = true) }
+        val shaAsset = payload.assets.singleOrNull { it.name == shaName }
             ?: throw IllegalStateException("В релизе $version отсутствует файл контрольной суммы $shaName.")
 
-        require(isTrustedUrl(apkAsset.browserDownloadUrl)) {
-            "Ссылка на файл обновления ведёт на недоверенный адрес."
-        }
-        require(isTrustedUrl(shaAsset.browserDownloadUrl)) {
-            "Ссылка на файл SHA-256 ведёт на недоверенный адрес."
+        val apiSha = apkAsset.digest?.let { digest ->
+            require(Regex("sha256:[a-fA-F0-9]{64}").matches(digest)) {
+                "GitHub передал некорректный SHA-256 для APK."
+            }
+            digest.substringAfter(':').lowercase()
         }
 
         return UpdateCheckResult.Available(
@@ -169,8 +168,144 @@ object UpdateManager {
                 apkUrl = apkAsset.browserDownloadUrl,
                 shaUrl = shaAsset.browserDownloadUrl,
                 sizeBytes = apkAsset.size,
-            ),
+                apiSha256 = apiSha,
+                tag = payload.tagName,
+            ).also(::validateRelease),
         )
+    }
+
+    private fun validateRelease(release: UpdateRelease) {
+        require(parseVersion(release.tag) != null && stripLeadingV(release.tag) == release.version)
+        val expected = "VIP-VPN-Android-${release.version}.apk"
+        val url = "https://github.com/$REPO/releases/download/${release.tag}/$expected"
+        require(release.apkName == expected && release.apkUrl == url && release.shaUrl == "$url.sha256") {
+            "Ссылки на APK и SHA-256 не совпадают с адресами этого релиза VIP VPN."
+        }
+        require(release.sizeBytes in 0..MAX_APK_BYTES) { "Недопустимый размер обновления." }
+    }
+
+    internal fun expectedChecksum(release: UpdateRelease, shaText: String): String {
+        val expected = parseSha256(shaText)
+        if (release.apiSha256 != null && expected != release.apiSha256) {
+            throw SecurityException("Контрольная сумма из GitHub API не совпадает с файлом SHA-256.")
+        }
+        return expected
+    }
+
+    internal fun verifyApkCanonicalPath(apkFile: File, cacheDir: File): File {
+        val updatesCanonical = File(cacheDir, UPDATE_DIR_NAME).canonicalPath
+        val apkCanonical = apkFile.canonicalPath
+        val prefix = if (updatesCanonical.endsWith(File.separator)) updatesCanonical else "$updatesCanonical${File.separator}"
+        if (!apkCanonical.startsWith(prefix)) {
+            throw SecurityException("Файл обновления находится вне разрешённой папки кэша.")
+        }
+        return File(apkCanonical)
+    }
+
+    internal fun verifyApkMetadata(
+        expectedPackage: String,
+        archivePackage: String?,
+        installedVersionCode: Long,
+        archiveVersionCode: Long,
+        installedCertDigests: Set<String>,
+        archiveCertDigests: Set<String>,
+    ) {
+        if (archivePackage != expectedPackage) {
+            throw SecurityException("Имя пакета APK не совпадает с VIP VPN.")
+        }
+        if (archiveVersionCode <= installedVersionCode) {
+            throw SecurityException("Версия загруженного APK не новее установленной.")
+        }
+        if (installedCertDigests.isEmpty() || archiveCertDigests.isEmpty() || installedCertDigests != archiveCertDigests) {
+            throw SecurityException("Подпись загруженного APK не совпадает с подписью установленного VIP VPN.")
+        }
+    }
+
+    fun verifyApkSignatureAndMeta(context: Context, apkFile: File): File {
+        val canonical = verifyApkCanonicalPath(apkFile, context.cacheDir)
+        if (!canonical.isFile) {
+            throw IOException("Файл обновления не найден.")
+        }
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
+        val archiveInfo = getPackageArchiveInfoCompat(pm, canonical.absolutePath, flags)
+            ?: throw SecurityException("Не удалось проверить пакет и подпись APK.")
+        val installedInfo = getInstalledPackageInfoCompat(pm, context.packageName, flags)
+            ?: throw SecurityException("Не удалось прочитать подпись установленного приложения.")
+
+        val archiveVersionCode = versionCodeCompat(archiveInfo)
+        val installedVersionCode = maxOf(
+            BuildConfig.VERSION_CODE.toLong(),
+            versionCodeCompat(installedInfo),
+        )
+        val archiveDigests = signerSha256Set(archiveInfo)
+        val installedDigests = signerSha256Set(installedInfo)
+
+        verifyApkMetadata(
+            expectedPackage = context.packageName,
+            archivePackage = archiveInfo.packageName,
+            installedVersionCode = installedVersionCode,
+            archiveVersionCode = archiveVersionCode,
+            installedCertDigests = installedDigests,
+            archiveCertDigests = archiveDigests,
+        )
+        return canonical
+    }
+
+    private fun getPackageArchiveInfoCompat(
+        pm: PackageManager,
+        path: String,
+        flags: Int,
+    ): PackageInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(flags.toLong()))
+    } else {
+        @Suppress("DEPRECATION")
+        pm.getPackageArchiveInfo(path, flags)
+    }
+
+    private fun getInstalledPackageInfoCompat(
+        pm: PackageManager,
+        packageName: String,
+        flags: Int,
+    ): PackageInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+    } else {
+        @Suppress("DEPRECATION")
+        pm.getPackageInfo(packageName, flags)
+    }
+
+    private fun versionCodeCompat(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            info.versionCode.toLong()
+        }
+
+    private fun signerSha256Set(info: PackageInfo): Set<String> {
+        val rawCerts = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        } ?: return emptySet()
+
+        val md = MessageDigest.getInstance("SHA-256")
+        return rawCerts.mapNotNull { sig ->
+            val bytes = sig?.toByteArray() ?: return@mapNotNull null
+            md.reset()
+            md.digest(bytes).joinToString("") { "%02x".format(it) }
+        }.toSet()
     }
 
     fun cleanupOldUpdates(cacheDir: File) {
@@ -179,7 +314,12 @@ object UpdateManager {
         dir.listFiles()?.forEach { runCatching { it.delete() } }
     }
 
-    fun check(currentVersion: String, proxyPort: Int? = null): UpdateCheckResult {
+    fun check(
+        currentVersion: String,
+        proxyPort: Int? = null,
+        activeConnection: AtomicReference<HttpsURLConnection?>? = null,
+        isCancelled: () -> Boolean = { false },
+    ): UpdateCheckResult {
         val apiUrl = "https://api.github.com/repos/$REPO/releases/latest"
         val out = ByteArrayOutputStream()
         getChecked(
@@ -190,6 +330,8 @@ object UpdateManager {
             connectTimeoutMs = API_TIMEOUT_MS,
             readTimeoutMs = API_TIMEOUT_MS,
             out = out,
+            activeConnection = activeConnection,
+            isCancelled = isCancelled,
         )
         val payload = try {
             json.decodeFromString<ReleasePayload>(out.toString(Charsets.UTF_8.name()))
@@ -205,15 +347,13 @@ object UpdateManager {
         currentVersion: String,
         proxyPort: Int? = null,
         minApkBytes: Long = MIN_APK_BYTES,
+        activeConnection: AtomicReference<HttpsURLConnection?>? = null,
+        apkVerifier: ((File) -> Unit)? = null,
         onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
         isCancelled: () -> Boolean = { false },
     ): File {
-        require(isTrustedUrl(release.apkUrl)) {
-            "Ссылка на APK ведёт на недоверенный адрес."
-        }
-        require(isTrustedUrl(release.shaUrl)) {
-            "Ссылка на SHA-256 ведёт на недоверенный адрес."
-        }
+        validateRelease(release)
+        require(isNewer(release.version, currentVersion)) { "Нужна более новая версия VIP VPN." }
 
         val shaBuf = ByteArrayOutputStream()
         getChecked(
@@ -224,16 +364,17 @@ object UpdateManager {
             connectTimeoutMs = SHA_TIMEOUT_MS,
             readTimeoutMs = SHA_TIMEOUT_MS,
             out = shaBuf,
+            activeConnection = activeConnection,
             isCancelled = isCancelled,
         )
-        val expectedSha = parseSha256(shaBuf.toString(Charsets.UTF_8.name()))
+        val expectedSha = expectedChecksum(release, shaBuf.toString(Charsets.UTF_8.name()))
 
         val updatesDir = File(cacheDir, UPDATE_DIR_NAME)
         if (!updatesDir.exists() && !updatesDir.mkdirs()) {
             throw IOException("Не удалось создать временную папку обновлений.")
         }
-        val tmpFile = File(updatesDir, UPDATE_TMP_NAME)
-        val finalFile = File(updatesDir, UPDATE_APK_NAME)
+        val tmpFile = verifyApkCanonicalPath(File(updatesDir, UPDATE_TMP_NAME), cacheDir)
+        val finalFile = verifyApkCanonicalPath(File(updatesDir, UPDATE_APK_NAME), cacheDir)
         tmpFile.delete()
         finalFile.delete()
 
@@ -250,6 +391,7 @@ object UpdateManager {
                     out = fos,
                     digest = digest,
                     expectedTotal = release.sizeBytes,
+                    activeConnection = activeConnection,
                     onProgress = onProgress,
                     isCancelled = isCancelled,
                 )
@@ -260,6 +402,9 @@ object UpdateManager {
             if (written < minApkBytes) {
                 throw IllegalStateException("Загруженный APK слишком мал ($written байт).")
             }
+            if (release.sizeBytes > 0 && written != release.sizeBytes) {
+                throw IllegalStateException("Размер APK не совпадает с данными релиза.")
+            }
             val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
             if (actualSha != expectedSha) {
                 throw SecurityException("Контрольная сумма SHA-256 загруженного APK не совпадает.")
@@ -267,7 +412,9 @@ object UpdateManager {
             if (!tmpFile.renameTo(finalFile)) {
                 throw IOException("Не удалось подготовить файл обновления к установке.")
             }
-            return finalFile
+            val verified = verifyApkCanonicalPath(finalFile, cacheDir)
+            apkVerifier?.invoke(verified)
+            return verified
         } catch (e: Exception) {
             tmpFile.delete()
             finalFile.delete()
@@ -296,23 +443,25 @@ object UpdateManager {
         out: OutputStream,
         digest: MessageDigest? = null,
         expectedTotal: Long = 0L,
+        activeConnection: AtomicReference<HttpsURLConnection?>? = null,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
         isCancelled: () -> Boolean = { false },
     ): Long {
         require(isTrustedUrl(url)) { "Недоверенный адрес сервера обновлений." }
-        val proxy = proxyPort?.takeIf { it in 1..65535 }?.let {
-            Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", it))
-        } ?: Proxy.NO_PROXY
+        val proxy = requestProxy(proxyPort)
 
         var currentUrl = url
         for (hop in 0..MAX_REDIRECTS) {
             if (isCancelled()) throw IllegalStateException("Загрузка отменена.")
             val parsed = URI(currentUrl)
-            val conn = (URL(currentUrl).openConnection(proxy) as HttpURLConnection).apply {
+            val conn = (URL(currentUrl).openConnection(proxy) as? HttpsURLConnection)
+                ?: throw SecurityException("Обновление требует HTTPS.")
+            conn.apply {
                 instanceFollowRedirects = false
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
                 requestMethod = "GET"
+                sslSocketFactory = SubscriptionClient.tlsFactory
                 setRequestProperty("User-Agent", userAgent)
                 val accept = if (parsed.host?.equals("api.github.com", ignoreCase = true) == true) {
                     "application/vnd.github+json"
@@ -320,12 +469,16 @@ object UpdateManager {
                     "*/*"
                 }
                 setRequestProperty("Accept", accept)
-                if (this is HttpsURLConnection) {
-                    sslSocketFactory = SubscriptionClient.tlsFactory
-                }
             }
+            activeConnection?.set(conn)
             try {
-                val status = conn.responseCode
+                if (isCancelled()) throw IllegalStateException("Загрузка отменена.")
+                val status = try {
+                    conn.responseCode
+                } catch (e: IOException) {
+                    if (isCancelled()) throw IllegalStateException("Загрузка отменена.")
+                    throw e
+                }
                 if (status in listOf(301, 302, 303, 307, 308)) {
                     if (hop == MAX_REDIRECTS) {
                         throw IOException("Слишком много перенаправлений при загрузке обновления.")
@@ -345,22 +498,28 @@ object UpdateManager {
                 val totalHint = conn.contentLengthLong.takeIf { it > 0L } ?: expectedTotal
                 var total = 0L
                 val buf = ByteArray(COPY_BUF_SIZE)
-                conn.inputStream.use { input ->
-                    while (true) {
-                        if (isCancelled()) throw IllegalStateException("Загрузка отменена.")
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > maxBytes) {
-                            throw IOException("Ответ сервера обновлений превышает допустимый размер.")
+                try {
+                    conn.inputStream.use { input ->
+                        while (true) {
+                            if (isCancelled()) throw IllegalStateException("Загрузка отменена.")
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                throw IOException("Ответ сервера обновлений превышает допустимый размер.")
+                            }
+                            out.write(buf, 0, n)
+                            digest?.update(buf, 0, n)
+                            onProgress(total, totalHint)
                         }
-                        out.write(buf, 0, n)
-                        digest?.update(buf, 0, n)
-                        onProgress(total, totalHint)
                     }
+                } catch (e: IOException) {
+                    if (isCancelled()) throw IllegalStateException("Загрузка отменена.")
+                    throw e
                 }
                 return total
             } finally {
+                activeConnection?.compareAndSet(conn, null)
                 conn.disconnect()
             }
         }

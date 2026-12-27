@@ -50,7 +50,13 @@ class ProfileParserTest {
         assertEquals("ws.example.org", wsTr["headers"]!!.jsonObject["Host"]!!.jsonPrimitive.content)
 
         val grpc = ProfileParser.parse("vless://$sampleUuid@example.org:443?security=tls&sni=example.org&type=grpc&serviceName=/my.svc")
-        assertEquals("my.svc", grpc.outbound["transport"]!!.jsonObject["service_name"]!!.jsonPrimitive.content)
+        val grpcTr = grpc.outbound["transport"]!!.jsonObject
+        assertEquals("my.svc", grpcTr["service_name"]!!.jsonPrimitive.content)
+        assertEquals("15s", grpcTr["idle_timeout"]!!.jsonPrimitive.content)
+        assertEquals("10s", grpcTr["ping_timeout"]!!.jsonPrimitive.content)
+        assertFalse(grpcTr["permit_without_stream"]!!.jsonPrimitive.boolean)
+        // Default uTLS chrome on TCP TLS when fp omitted
+        assertEquals("chrome", grpc.outbound["tls"]!!.jsonObject["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content)
 
         val h2 = ProfileParser.parse("vless://$sampleUuid@example.org:443?security=tls&sni=example.org&type=h2&host=a.org,b.org&path=/h2")
         val h2Tr = h2.outbound["transport"]!!.jsonObject
@@ -213,5 +219,33 @@ class ProfileParserTest {
         assertEquals("xn--e1afmkfd.xn--p1ai", parsed.server)
         assertEquals("xtls-rprx-vision", parsed.outbound["flow"]!!.jsonPrimitive.content)
         assertNull(parsed.warning)
+    }
+
+    @Test
+    fun rejectsPortZeroControlCharsInvalidFormIndicesAndStrictVmessAlterId() {
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileParser.parse("vless://$sampleUuid@example.org:0?security=tls&sni=example.org")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileParser.parse("vless://$sampleUuid@example.org:443?security=tls&sni=example.org%0d%0a")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeFormComponent("abc%00def")
+        }
+        assertNull(parseUrl("https://example.org/path\u0007"))
+        assertNull(parseUrl("https://example.org/path?a=1\n2"))
+
+        assertThrows(IllegalArgumentException::class.java) {
+            ManualProfileForm(kind = 0, host = "example.org", port = "443", user = sampleUuid, security = 9).toKeyUri()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ManualProfileForm(kind = 0, host = "example.org", port = "443", user = sampleUuid, transport = 9).toKeyUri()
+        }
+
+        val vmessOld = ProfileParser.parse("vmess://$sampleUuid@example.org:443?aid=1&security=tls&sni=example.org")
+        vmessOld.checkSecurity(strict = false)
+        assertThrows(IllegalArgumentException::class.java) {
+            vmessOld.checkSecurity(strict = true)
+        }
     }
 }

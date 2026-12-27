@@ -26,6 +26,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -33,14 +38,33 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mistmanager.vipvpn.R
+import com.mistmanager.vipvpn.core.BundleCodec
 import com.mistmanager.vipvpn.core.Profile
 import com.mistmanager.vipvpn.core.VpnMode
+
+internal fun isPrefillableVpnText(raw: String): Boolean {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return false
+    if (BundleCodec.isBundleText(trimmed)) return true
+    if (trimmed.startsWith("[interface]", ignoreCase = true)) return true
+    val uriPrefixes = listOf(
+        "vless://", "vmess://", "trojan://", "hy2://", "hysteria2://",
+        "hysteria://", "tuic://", "ss://", "shadowsocks://", "socks5://",
+        "socks4://", "socks4a://", "socks://", "wg://", "wireguard://",
+        "anytls://",
+    )
+    return trimmed.lineSequence().any { line ->
+        val l = line.trim().lowercase()
+        uriPrefixes.any { l.startsWith(it) }
+    }
+}
 
 /**
  * Top-level composable hosting the QIP/ICQ main window and all retro modal windows.
@@ -51,6 +75,14 @@ fun VipVpnApp(
     actions: UiActions,
 ) {
     RetroTheme {
+        var settingsDraft by remember { mutableStateOf<SettingsDraftHolder?>(null) }
+        LaunchedEffect(state.activeDialog) {
+            when (state.activeDialog) {
+                ActiveDialog.Settings, ActiveDialog.Routes, ActiveDialog.AutoPauseApps -> Unit
+                else -> settingsDraft = null
+            }
+        }
+
         MainScreen(state = state, actions = actions)
 
         when (val dialog = state.activeDialog) {
@@ -73,7 +105,12 @@ fun VipVpnApp(
                 actions = actions,
                 onDismiss = actions::onDismissDialog,
             )
-            ActiveDialog.Settings -> SettingsScreen(state = state, actions = actions)
+            ActiveDialog.Settings -> SettingsScreen(
+                state = state,
+                actions = actions,
+                savedDraft = settingsDraft,
+                onDraftChange = { settingsDraft = it },
+            )
             ActiveDialog.AutoPauseApps -> AutoPauseAppsDialog(state = state, actions = actions)
             ActiveDialog.Routes -> RoutesScreen(state = state, actions = actions)
             ActiveDialog.Log -> LogScreen(state = state, actions = actions)
@@ -95,18 +132,28 @@ fun VipVpnApp(
             is ActiveDialog.ImportBundlePreview -> ImportBundlePreviewDialog(
                 summary = dialog.summary,
                 profilesCount = state.pendingImportProfilesCount,
+                onConfirm = dialog.requestId?.let { id -> { actions.onConfirmImport(id) } },
                 onDismiss = actions::onDismissDialog,
             )
         }
 
         val err = state.errorDialog
         if (err != null) {
-            RetroMessageDialog(
-                title = "Ошибка",
-                message = err,
-                isError = true,
-                onDismiss = actions::onDismissError,
-            )
+            if (state.storageLoadFailed) {
+                RetroStorageErrorDialog(
+                    message = err,
+                    onRetry = actions::onRetryLoadStorage,
+                    onReset = actions::onResetStorage,
+                    onDismiss = actions::onDismissError,
+                )
+            } else {
+                RetroMessageDialog(
+                    title = "Ошибка",
+                    message = err,
+                    isError = true,
+                    onDismiss = actions::onDismissError,
+                )
+            }
         }
     }
 }
@@ -200,7 +247,8 @@ fun MainScreen(
                 enabled = !isBusy,
                 onClick = {
                     val clip = actions.onPasteFromClipboard().orEmpty()
-                    actions.onOpenDialog(ActiveDialog.AddProfile(AddTab.Paste, clip))
+                    val prefill = if (isPrefillableVpnText(clip)) clip else ""
+                    actions.onOpenDialog(ActiveDialog.AddProfile(AddTab.Paste, prefill))
                 },
                 modifier = Modifier.weight(1f),
             )
@@ -272,6 +320,45 @@ fun MainScreen(
         }
 
         RetroHorizontalDivider(modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
+
+        // Optional inline storage recovery strip when loadState() failed
+        if (state.storageLoadFailed) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                    .background(Color(0xFFFFECEA))
+                    .retroSunken(singleLine = true)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RetroSprite(RetroArt.OFF, 14.dp, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                BasicText(
+                    text = "Ошибка чтения хранилища.",
+                    style = qipTextStyle(size = 11.sp, weight = FontWeight.Bold, color = QipColors.Red),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(4.dp))
+                RetroButton(
+                    text = "Повторить",
+                    onClick = actions::onRetryLoadStorage,
+                    minHeight = 22.dp,
+                    fontSize = 11.sp,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                RetroButton(
+                    text = "Сброс",
+                    onClick = actions::onResetStorage,
+                    minHeight = 22.dp,
+                    fontSize = 11.sp,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                )
+            }
+        }
 
         // Optional update-available strip
         val updBanner = state.updateState
@@ -455,21 +542,23 @@ fun MainScreen(
                             val isSelected = index == state.selectedIndex
                             val meta = state.profileMeta[index]
                             // CRITICAL RULE: burn.gif + torch.gif ONLY when status is VpnStatus.Connected (verified HTTPS 2xx)!
-                            val isBurning = isConnected && isSelected
+                            val isBurning = (state.status as? VpnStatus.Connected)?.profileIndex == index
                             ServerRow(
                                 profile = profile,
                                 meta = meta,
                                 selected = isSelected,
                                 burning = isBurning,
-                                connecting = isConnecting && isSelected,
+                                connecting = isConnecting && state.activeProfileIndex == index,
                                 testing = state.testingIndex == index,
                                 connectedPingMs = if (isBurning) (state.status as VpnStatus.Connected).pingMs else null,
                                 activeIsReserve = if (isBurning) (state.status as VpnStatus.Connected).activeIsReserve else false,
                                 gifClockMs = gifClockMs,
                                 onClick = { actions.onSelectProfile(index) },
                                 onDoubleClick = {
-                                    actions.onSelectProfile(index)
-                                    actions.onToggleConnect()
+                                    if (!isBusy) {
+                                        actions.onSelectProfile(index)
+                                        actions.onToggleConnect()
+                                    }
                                 },
                             )
                         }
@@ -548,7 +637,8 @@ fun MainScreen(
                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 onClick = {
                     val clip = actions.onPasteFromClipboard().orEmpty()
-                    actions.onOpenDialog(ActiveDialog.AddProfile(AddTab.Paste, clip))
+                    val prefill = if (isPrefillableVpnText(clip)) clip else ""
+                    actions.onOpenDialog(ActiveDialog.AddProfile(AddTab.Paste, prefill))
                 },
                 modifier = Modifier.weight(1.25f),
             )
@@ -588,6 +678,9 @@ fun MainScreen(
                     .weight(1f)
                     .height(26.dp)
                     .retroSunken(singleLine = true)
+                    .clickable(enabled = state.status is VpnStatus.Error) {
+                        actions.onClearErrorStatus()
+                    }
                     .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -652,7 +745,7 @@ private fun ServerRow(
     testing: Boolean,
     connectedPingMs: Long?,
     activeIsReserve: Boolean,
-    gifClockMs: Long,
+    gifClockMs: () -> Long,
     onClick: () -> Unit,
     onDoubleClick: () -> Unit,
 ) {
@@ -781,7 +874,9 @@ private fun ShadowedText(
                     style = qipTextStyle(size = fontSize, weight = fontWeight, color = QipColors.Black),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.offset(dx.dp, dy.dp),
+                    modifier = Modifier
+                        .offset(dx.dp, dy.dp)
+                        .clearAndSetSemantics {},
                 )
             }
         }
@@ -835,6 +930,7 @@ private fun ConfirmDeleteDialog(
 private fun ImportBundlePreviewDialog(
     summary: String,
     profilesCount: Int,
+    onConfirm: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
     RetroWindowDialog(
@@ -859,8 +955,16 @@ private fun ImportBundlePreviewDialog(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
         ) {
+            if (onConfirm != null) {
+                RetroButton(
+                    text = "Импорт",
+                    onClick = onConfirm,
+                    modifier = Modifier.width(102.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+            }
             RetroButton(
-                text = "Закрыть",
+                text = if (onConfirm == null) "Закрыть" else "Отмена",
                 isDefault = true,
                 onClick = onDismiss,
                 modifier = Modifier.width(110.dp),
@@ -911,6 +1015,65 @@ fun RetroMessageDialog(
                 isDefault = true,
                 onClick = onDismiss,
                 modifier = Modifier.width(96.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RetroStorageErrorDialog(
+    message: String,
+    onRetry: () -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    RetroWindowDialog(
+        title = "Ошибка хранилища",
+        icon = RetroArt.OFF,
+        onDismiss = onDismiss,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            RetroSprite(
+                bitmap = RetroArt.OFF,
+                size = 22.dp,
+                contentDescription = null,
+            )
+            Spacer(Modifier.width(10.dp))
+            BasicText(
+                text = message,
+                style = qipTextStyle(
+                    size = 13.sp,
+                    color = QipColors.Red,
+                    textAlign = TextAlign.Start,
+                ),
+                modifier = Modifier.weight(1f),
+            )
+        }
+        RetroHorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
+        ) {
+            RetroButton(
+                text = "Повторить",
+                icon = RetroArt.ON,
+                isDefault = true,
+                onClick = onRetry,
+                modifier = Modifier.weight(1f),
+            )
+            RetroButton(
+                text = "Сбросить",
+                icon = RetroArt.REMOVE,
+                onClick = onReset,
+                modifier = Modifier.weight(1f),
+            )
+            RetroButton(
+                text = "Закрыть",
+                onClick = onDismiss,
+                modifier = Modifier.width(80.dp),
             )
         }
     }

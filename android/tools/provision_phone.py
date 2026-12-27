@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provision an Android phone for VIP VPN (Fornex VLESS + REALITY + gRPC).
+"""Provision an Android phone for VIP VPN (VLESS + REALITY + gRPC).
 
 Safety design:
 - Default mode is --dry-run (strictly read-only against VPS, phone, and local files).
@@ -12,6 +12,7 @@ Safety design:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -23,12 +24,53 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-DEFAULT_SSH_HOST = "fornex-419583"
-DEFAULT_APK_PATH = Path(r"d:\VIP VPN\dist\VIP-VPN-Android-1.3.0.apk")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _default_apk_path() -> Path:
+    gradle_file = REPO_ROOT / "android" / "app" / "build.gradle.kts"
+    if gradle_file.is_file():
+        text = gradle_file.read_text(encoding="utf-8")
+        match = re.search(r'versionName\s*=\s*"([^"]+)"', text)
+        if match:
+            ver = match.group(1)
+            return REPO_ROOT / "dist" / f"release-{ver}" / f"VIP-VPN-Android-{ver}.apk"
+    return REPO_ROOT / "dist" / "VIP-VPN-Android.apk"
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_apk_sha256(apk_path: Path) -> str:
+    checksum_path = Path(f"{apk_path}.sha256")
+    if not checksum_path.is_file():
+        raise RuntimeError(f"APK checksum file not found: {checksum_path}")
+    first_line = checksum_path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+    parts = first_line.split(None, 1)
+    if not parts or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+        raise RuntimeError(f"Invalid SHA-256 format in {checksum_path}")
+    expected = parts[0].lower()
+    if len(parts) == 2 and parts[1].strip() != apk_path.name:
+        raise RuntimeError(
+            f"Checksum filename mismatch in {checksum_path}: expected {apk_path.name}, got {parts[1].strip()}"
+        )
+    actual = sha256_file(apk_path)
+    if actual != expected:
+        raise RuntimeError(f"APK SHA-256 mismatch for {apk_path.name}: expected {expected}, got {actual}")
+    return actual
+
+
+DEFAULT_SSH_HOST = os.environ.get("VIP_VPN_SSH_HOST") or None
+DEFAULT_APK_PATH = _default_apk_path()
 DEFAULT_PACKAGE = "com.mistmanager.vipvpn"
 DEFAULT_ACTIVITY = "com.mistmanager.vipvpn/.MainActivity"
 DEFAULT_CLIENT_EMAIL = "android-phone"
-DEFAULT_PROFILE_NAME = "VIP VPN • Fornex (Phone)"
+DEFAULT_PROFILE_NAME = "VIP VPN • Phone"
 REMOTE_CONFIG_PATH = "/etc/xray-reality/config.json"
 REMOTE_BACKUP_DIR = "/root/vpn-backups"
 REMOTE_XRAY_BIN = "/usr/local/bin/xray"
@@ -520,7 +562,15 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
     # 1. APK check
     apk_exists = args.apk.is_file()
     apk_size = args.apk.stat().st_size if apk_exists else 0
+    apk_sha_ok = False
     print(f"APK: {args.apk} -> {'FOUND' if apk_exists else 'MISSING'}" + (f" ({apk_size} bytes)" if apk_exists else ""))
+    if apk_exists:
+        try:
+            verify_apk_sha256(args.apk)
+            apk_sha_ok = True
+            print("APK SHA-256: OK")
+        except Exception as exc:
+            print(f"APK SHA-256: FAILED ({exc})")
 
     # 2. ADB check
     adb_path = find_adb()
@@ -535,6 +585,10 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
             print(f"ADB devices error: {exc}")
     else:
         print("ADB: NOT_FOUND (install Android Platform Tools before --provision)")
+
+    if not args.host:
+        print("ERROR: SSH host not provided. Pass --host <alias> or set VIP_VPN_SSH_HOST.")
+        return 1
 
     # 3. SSH & non-secret VPS schema check
     try:
@@ -561,6 +615,7 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
 
     ready_for_provision = (
         apk_exists
+        and apk_sha_ok
         and bool(adb_path)
         and len(authorized_devices) == 1
         and bool(remote.get("ok"))
@@ -574,8 +629,18 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
 def cmd_provision(args: argparse.Namespace) -> int:
     print("=== VIP VPN Android Provisioning ===")
 
+    if not args.host:
+        print("ERROR: SSH host not provided. Pass --host <alias> or set VIP_VPN_SSH_HOST.")
+        return 1
+
     if not args.apk.is_file():
         print(f"ERROR: APK not found: {args.apk}")
+        return 1
+
+    try:
+        verify_apk_sha256(args.apk)
+    except Exception as exc:
+        print(f"ERROR: APK verification failed: {exc}")
         return 1
 
     adb_path = find_adb()
@@ -725,7 +790,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compile-check embedded remote Python scripts and verify bundle schema.",
     )
     p.add_argument("--replace-existing", action="store_true", help="Allow replacing UUID if email already exists.")
-    p.add_argument("--host", default=DEFAULT_SSH_HOST, help=f"SSH host alias (default: {DEFAULT_SSH_HOST}).")
+    p.add_argument("--host", default=DEFAULT_SSH_HOST, help="SSH host alias (or set VIP_VPN_SSH_HOST env var).")
     p.add_argument("--server-host", default=None, help="Override public server IP/host in vless:// URI.")
     p.add_argument("--email", default=DEFAULT_CLIENT_EMAIL, help=f"Client email on VPS (default: {DEFAULT_CLIENT_EMAIL}).")
     p.add_argument("--profile-name", default=DEFAULT_PROFILE_NAME, help="Profile label inside Android app.")

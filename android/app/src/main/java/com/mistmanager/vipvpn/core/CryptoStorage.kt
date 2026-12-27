@@ -1,10 +1,15 @@
 package com.mistmanager.vipvpn.core
 
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.annotation.RequiresApi
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.KeyStore
 import java.util.Arrays
 import javax.crypto.Cipher
@@ -56,6 +61,7 @@ class EncryptedStore(
     private val targetFile: File get() = File(directory, fileName)
     private val tempFile: File get() = File(directory, "$fileName.tmp")
 
+    @Synchronized
     fun saveBytes(plaintext: ByteArray) {
         require(plaintext.size < MAX_FILE_BYTES) { "Слишком большой файл профилей." }
         if (!directory.exists() && !directory.mkdirs()) {
@@ -64,24 +70,25 @@ class EncryptedStore(
         val sealed = AesGcmCipher.encrypt(plaintext, keyProvider())
         require(sealed.size < MAX_FILE_BYTES) { "Слишком большой файл профилей." }
         val tmp = tempFile
-        FileOutputStream(tmp).use { out ->
-            out.write(sealed)
-            out.flush()
-            out.fd.sync()
-        }
-        val target = targetFile
-        if (!tmp.renameTo(target)) {
-            if (target.exists() && !target.delete()) {
-                tmp.delete()
-                throw IOException("Не удалось обновить файл профилей.")
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(sealed)
+                out.flush()
+                out.fd.sync()
             }
-            if (!tmp.renameTo(target)) {
-                tmp.delete()
+            // На Android 7 доступен POSIX rename, а на Windows JVM renameTo
+            // не заменяет существующий файл. Не удаляем предыдущий файл при сбое.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O || File.separatorChar == '\\') {
+                moveReplacing(tmp, targetFile)
+            } else if (!tmp.renameTo(targetFile)) {
                 throw IOException("Не удалось сохранить файл профилей.")
             }
+        } finally {
+            tmp.delete()
         }
     }
 
+    @Synchronized
     fun loadBytes(): ByteArray? {
         val target = targetFile
         if (!target.exists()) return null
@@ -111,6 +118,7 @@ class EncryptedStore(
         }
     }
 
+    @Synchronized
     fun delete(): Boolean {
         tempFile.delete()
         return !targetFile.exists() || targetFile.delete()
@@ -122,6 +130,25 @@ class EncryptedStore(
         const val MAX_FILE_BYTES = 16 * 1024 * 1024
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
 
+        @RequiresApi(Build.VERSION_CODES.O)
+        private fun moveReplacing(source: File, target: File) {
+            try {
+                Files.move(
+                    source.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    source.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        }
+
+        @Synchronized
         fun getOrCreateKeystoreKey(alias: String = DEFAULT_KEY_ALIAS): SecretKey {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             val existing = ks.getKey(alias, null) as? SecretKey

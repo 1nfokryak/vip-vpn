@@ -1,11 +1,15 @@
 package com.mistmanager.vipvpn.engine
 
+import com.mistmanager.vipvpn.BuildConfig
+import com.mistmanager.vipvpn.core.Base64Codec
+import com.mistmanager.vipvpn.core.IpLiteral
 import com.mistmanager.vipvpn.core.Settings
 import com.mistmanager.vipvpn.core.parseUrl
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -17,10 +21,10 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
-import java.util.Base64
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
@@ -60,7 +64,7 @@ class ClashApiClient(
         }
 
         val authBytes = "${link.tag}:$probeToken".toByteArray(Charsets.UTF_8)
-        val basicAuth = Base64.getEncoder().encodeToString(authBytes)
+        val basicAuth = Base64Codec.encodeStandard(authBytes)
         authBytes.fill(0)
 
         val startNanos = System.nanoTime()
@@ -91,8 +95,9 @@ class ClashApiClient(
                 rawOut.write(connectReq.toByteArray(Charsets.US_ASCII))
                 rawOut.flush()
 
-                val rawIn = BufferedInputStream(rawSocket.getInputStream())
-                val connectHeaders = readHttpHeaderBlock(rawIn, MAX_HEADER_BYTES)
+                // Читаем заголовки напрямую из rawSocket без BufferedInputStream,
+                // чтобы не проглотить первые байты TLS ServerHello до апгрейда сокета.
+                val connectHeaders = readHttpHeaderBlock(rawSocket.getInputStream(), MAX_HEADER_BYTES)
                 val connectCode = parseStatusCode(connectHeaders)
                 if (connectCode != 200) {
                     throw IOException("Локальный прокси проверки отклонил соединение ($connectCode).")
@@ -117,7 +122,7 @@ class ClashApiClient(
                     val httpGet = buildString {
                         append("GET $requestPath HTTP/1.1\r\n")
                         append("Host: $hostHeader\r\n")
-                        append("User-Agent: VIP-VPN/1.3.0\r\n")
+                    append("User-Agent: VIP-VPN/${BuildConfig.VERSION_NAME}\r\n")
                         append("Accept: */*\r\n")
                         append("Connection: close\r\n\r\n")
                     }
@@ -153,7 +158,7 @@ class ClashApiClient(
     fun selectGroup(apiPort: Int, secret: String, group: String, tag: String) {
         val encodedGroup = URLEncoder.encode(group, "UTF-8").replace("+", "%20")
         val url = URL("http://127.0.0.1:$apiPort/proxies/$encodedGroup")
-        val conn = (url.openConnection() as HttpURLConnection)
+        val conn = (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection)
         try {
             conn.requestMethod = "PUT"
             conn.connectTimeout = API_TIMEOUT_MS
@@ -191,44 +196,94 @@ class ClashApiClient(
     fun checkDns(apiPort: Int, secret: String, settings: Settings): Boolean {
         val host = ConfigPlanner.probeHost(settings) ?: return false
         val encodedHost = URLEncoder.encode(host, "UTF-8")
-        val url = URL("http://127.0.0.1:$apiPort/dns/query?name=$encodedHost&type=A")
-        val conn = (url.openConnection() as HttpURLConnection)
-        return try {
+        val obj = queryApi(apiPort, secret, "/dns/query?name=$encodedHost&type=A", MAX_DNS_RESPONSE_BYTES, DNS_TIMEOUT_MS)
+            ?: return false
+        return hasIpv4Answer(obj)
+    }
+
+    fun ready(apiPort: Int, secret: String, connectTimeoutMs: Int = API_TIMEOUT_MS): Boolean {
+        val obj = queryApi(
+            apiPort = apiPort,
+            secret = secret,
+            path = "/version",
+            maxBytes = 4096,
+            timeoutMs = API_TIMEOUT_MS,
+            connectTimeoutMs = connectTimeoutMs,
+        ) ?: return false
+        return (obj["version"] as? JsonPrimitive)?.content?.startsWith("sing-box ") == true
+    }
+
+    fun stats(apiPort: Int, secret: String): Pair<Long, Long>? {
+        val obj = queryApi(apiPort, secret, "/connections", MAX_STATS_RESPONSE_BYTES) ?: return null
+        val down = (obj["downloadTotal"] as? JsonPrimitive)?.longOrNull ?: return null
+        val up = (obj["uploadTotal"] as? JsonPrimitive)?.longOrNull ?: return null
+        return down to up
+    }
+
+    /**
+     * Подписывается на поток NDJSON /traffic (одна строка в секунду), предварительно
+     * запрашивая базовые счётчики из /connections. Не управляет туннелем.
+     */
+    fun streamTraffic(
+        apiPort: Int,
+        secret: String,
+        isCancelled: () -> Boolean,
+        onSample: (Long, Long) -> Unit,
+    ) {
+        var down = 0L
+        var up = 0L
+        stats(apiPort, secret)?.let { (rx, tx) ->
+            down = rx
+            up = tx
+            if (!isCancelled()) onSample(down, up)
+        }
+        if (isCancelled()) return
+
+        val url = URL("http://127.0.0.1:$apiPort/traffic")
+        val conn = (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection)
+        try {
             conn.requestMethod = "GET"
-            conn.connectTimeout = DNS_TIMEOUT_MS
-            conn.readTimeout = DNS_TIMEOUT_MS
+            conn.connectTimeout = API_TIMEOUT_MS
+            conn.readTimeout = TRAFFIC_READ_TIMEOUT_MS
             conn.instanceFollowRedirects = false
             conn.useCaches = false
             conn.setRequestProperty("Authorization", "Bearer $secret")
-            if (conn.responseCode != HttpURLConnection.HTTP_OK) return false
-            val bytes = readBounded(conn.inputStream, MAX_DNS_RESPONSE_BYTES)
-            val obj = json.parseToJsonElement(String(bytes, Charsets.UTF_8)).jsonObject
-            val status = (obj["Status"] as? JsonPrimitive)?.intOrNull
-            val answer = obj["Answer"] as? JsonArray
-            status == 0 && !answer.isNullOrEmpty()
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return
+            BufferedInputStream(conn.inputStream).use { input ->
+                while (!isCancelled()) {
+                    val delta = nextTrafficDelta(input) ?: break
+                    down = saturateAdd(down, delta.first)
+                    up = saturateAdd(up, delta.second)
+                    if (!isCancelled()) onSample(down, up)
+                }
+            }
         } catch (_: Exception) {
-            false
+            // Обрыв потока статистики обрабатывается вызывающей стороной.
         } finally {
             conn.disconnect()
         }
     }
 
-    fun stats(apiPort: Int, secret: String): Pair<Long, Long>? {
-        val url = URL("http://127.0.0.1:$apiPort/connections")
-        val conn = (url.openConnection() as HttpURLConnection)
+    private fun queryApi(
+        apiPort: Int,
+        secret: String,
+        path: String,
+        maxBytes: Int,
+        timeoutMs: Int = API_TIMEOUT_MS,
+        connectTimeoutMs: Int = timeoutMs,
+    ): JsonObject? {
+        val url = URL("http://127.0.0.1:$apiPort$path")
+        val conn = (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection)
         return try {
             conn.requestMethod = "GET"
-            conn.connectTimeout = API_TIMEOUT_MS
-            conn.readTimeout = API_TIMEOUT_MS
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = timeoutMs
             conn.instanceFollowRedirects = false
             conn.useCaches = false
             conn.setRequestProperty("Authorization", "Bearer $secret")
             if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
-            val bytes = readBounded(conn.inputStream, MAX_STATS_RESPONSE_BYTES)
-            val obj = json.parseToJsonElement(String(bytes, Charsets.UTF_8)).jsonObject
-            val down = (obj["downloadTotal"] as? JsonPrimitive)?.longOrNull ?: return null
-            val up = (obj["uploadTotal"] as? JsonPrimitive)?.longOrNull ?: return null
-            down to up
+            val bytes = readBounded(conn.inputStream, maxBytes)
+            json.parseToJsonElement(String(bytes, Charsets.UTF_8)).jsonObject
         } catch (_: Exception) {
             null
         } finally {
@@ -302,10 +357,13 @@ class ClashApiClient(
         const val DEFAULT_PROBE_TIMEOUT_MS = 10_000
         const val FAST_GRPC_TIMEOUT_MS = 4_000
         const val API_TIMEOUT_MS = 800
+        const val TRAFFIC_READ_TIMEOUT_MS = 3_000
         const val DNS_TIMEOUT_MS = 4_000
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_DNS_RESPONSE_BYTES = 64 * 1024
         private const val MAX_STATS_RESPONSE_BYTES = 8 * 1024 * 1024
+        private const val MAX_TRAFFIC_LINE_BYTES = 256
+        private val trafficJson = Json { ignoreUnknownKeys = true }
 
         const val PROBE_FAILED_MESSAGE =
             "Через сервер не прошёл запрос HTTPS. Проверьте ключ, доступность сервера и адрес проверки."
@@ -315,21 +373,68 @@ class ClashApiClient(
         private fun defaultSslSocketFactory(): SSLSocketFactory =
             HttpsURLConnection.getDefaultSSLSocketFactory()
 
+        internal fun hasIpv4Answer(answer: JsonObject): Boolean {
+            val status = (answer["Status"] as? JsonPrimitive)?.intOrNull ?: return false
+            if (status != 0) return false
+            if ((answer["TC"] as? JsonPrimitive)?.booleanOrNull == true) return false
+            val records = answer["Answer"] as? JsonArray ?: return false
+            return records.any { entry ->
+                val rec = entry as? JsonObject ?: return@any false
+                val type = (rec["type"] as? JsonPrimitive)?.intOrNull ?: return@any false
+                if (type != 1) return@any false
+                val data = (rec["data"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                    ?: return@any false
+                val ip = IpLiteral.parseV4(data) ?: return@any false
+                val isBroadcast = ip.bytes.all { (it.toInt() and 0xFF) == 255 }
+                !ip.isUnspecified && !ip.isMulticast && !isBroadcast
+            }
+        }
+
+        internal fun nextTrafficDelta(input: InputStream): Pair<Long, Long>? {
+            val out = ByteArrayOutputStream(64)
+            var endedWithNewline = false
+            while (out.size() < MAX_TRAFFIC_LINE_BYTES) {
+                val b = input.read()
+                if (b == -1) break
+                out.write(b)
+                if (b == '\n'.code) {
+                    endedWithNewline = true
+                    break
+                }
+            }
+            if (!endedWithNewline) return null
+            val obj = try {
+                trafficJson.parseToJsonElement(String(out.toByteArray(), Charsets.UTF_8)).jsonObject
+            } catch (_: Exception) {
+                return null
+            }
+            val downPrim = obj["down"] as? JsonPrimitive ?: return null
+            val upPrim = obj["up"] as? JsonPrimitive ?: return null
+            if (downPrim.isString || upPrim.isString) return null
+            val down = downPrim.longOrNull?.takeIf { it >= 0L } ?: return null
+            val up = upPrim.longOrNull?.takeIf { it >= 0L } ?: return null
+            return down to up
+        }
+
+        private fun saturateAdd(a: Long, b: Long): Long =
+            if (Long.MAX_VALUE - a < b) Long.MAX_VALUE else a + b
+
         internal fun readHttpHeaderBlock(input: InputStream, maxBytes: Int): String {
             val out = ByteArrayOutputStream(256)
-            var state = 0
+            var lineLength = 0
             while (out.size() < maxBytes) {
                 val b = input.read()
                 if (b == -1) break
                 out.write(b)
-                state = when {
-                    b == '\r'.code && (state == 0 || state == 2) -> state + 1
-                    b == '\n'.code && (state == 1 || state == 3) -> state + 1
-                    b == '\n'.code && state == 0 -> 4 // tolerate bare \n\n edge case after checking prev
-                    else -> 0
-                }
-                if (state == 4) {
-                    return String(out.toByteArray(), Charsets.ISO_8859_1)
+                when (b) {
+                    '\r'.code -> Unit
+                    '\n'.code -> {
+                        if (lineLength == 0) {
+                            return String(out.toByteArray(), Charsets.ISO_8859_1)
+                        }
+                        lineLength = 0
+                    }
+                    else -> lineLength++
                 }
             }
             if (out.size() >= maxBytes) {

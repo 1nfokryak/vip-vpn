@@ -80,6 +80,13 @@ fun UpdateDialog(
                         text = "Перед установкой будет автоматически проверена контрольная сумма SHA-256. Профили и правила маршрутизации сохранятся.",
                         style = qipTextStyle(size = 12.sp, color = QipColors.Ink),
                     )
+                    if (state.isBusy) {
+                        Spacer(Modifier.height(4.dp))
+                        BasicText(
+                            text = "Во время установки активный VPN будет остановлен.",
+                            style = qipTextStyle(size = 11.sp, weight = FontWeight.Bold, color = QipColors.Red),
+                        )
+                    }
                 }
                 is UpdateUiState.Downloading -> {
                     val ratio = if (upd.totalBytes > 0L) {
@@ -137,6 +144,13 @@ fun UpdateDialog(
                         text = "Нажмите «Установить», чтобы обновить приложение без потери настроек.",
                         style = qipTextStyle(size = 12.sp, color = QipColors.Ink),
                     )
+                    if (state.isBusy) {
+                        Spacer(Modifier.height(4.dp))
+                        BasicText(
+                            text = "Внимание: VPN будет автоматически остановлен перед запуском установщика.",
+                            style = qipTextStyle(size = 11.sp, weight = FontWeight.Bold, color = QipColors.Red),
+                        )
+                    }
                 }
                 is UpdateUiState.Error -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {

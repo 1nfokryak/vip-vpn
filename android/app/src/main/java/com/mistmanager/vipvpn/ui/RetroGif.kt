@@ -5,10 +5,8 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.FilterQuality
@@ -16,6 +14,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntSize
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 
@@ -349,20 +350,26 @@ object RetroGifCache {
 }
 
 /**
- * Shared frame clock for GIF animations. Only ticks while composed in the UI tree.
+ * Shared frame clock for GIF animations. Returns a lambda that MUST only be read
+ * inside the Canvas draw phase to avoid full-screen recomposition at 60–120 FPS.
+ * Automatically pauses when lifecycle drops below STARTED.
  */
 @Composable
-fun rememberGifClockMs(): Long {
-    var elapsedMs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(Unit) {
-        val startMs = withFrameMillis { it }
-        while (true) {
-            withFrameMillis { now ->
-                elapsedMs = now - startMs
+fun rememberGifClockMs(): () -> Long {
+    val elapsedMs = remember { mutableLongStateOf(0L) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val baseMs = elapsedMs.longValue
+            val startMs = withFrameMillis { it }
+            while (true) {
+                withFrameMillis { now ->
+                    elapsedMs.longValue = baseMs + (now - startMs)
+                }
             }
         }
     }
-    return elapsedMs
+    return remember(elapsedMs) { { elapsedMs.longValue } }
 }
 
 /**
@@ -372,14 +379,15 @@ fun rememberGifClockMs(): Long {
 fun RetroGifImage(
     assetName: String,
     modifier: Modifier = Modifier,
-    timeMs: Long? = null,
+    timeMs: (() -> Long)? = null,
 ) {
     val context = LocalContext.current
     val gif = remember(assetName) { RetroGifCache.getOrLoad(context, assetName) } ?: return
-    val ownedTime = if (timeMs == null && gif.frames.size > 1) rememberGifClockMs() else 0L
-    val t = timeMs ?: ownedTime
+    val ownedTime = if (timeMs == null && gif.frames.size > 1) rememberGifClockMs() else null
+    val clock = timeMs ?: ownedTime
 
     Canvas(modifier = modifier) {
+        val t = clock?.invoke() ?: 0L
         val frame = gif.frameAt(t)
         drawImage(
             image = frame,

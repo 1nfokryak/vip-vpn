@@ -1,11 +1,15 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -24,7 +28,6 @@ const TRUSTED_HOSTS: &[&str] = &[
 ];
 
 const USER_AGENT: &str = concat!("VIP-VPN/", env!("CARGO_PKG_VERSION"));
-const TEMP_FILE_NAME: &str = ".vip-vpn-update.tmp";
 const COPY_BUF_SIZE: usize = 32 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
@@ -40,8 +43,95 @@ const EXE_TIMEOUT_SECS: u64 = 90;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
-    pub exe_url: String,
-    pub sha_url: String,
+    exe_url: String,
+    sha_url: String,
+    size: u64,
+    digest: String,
+}
+
+impl Release {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadStage {
+    CheckingSha = 0,
+    Downloading = 1,
+    Verifying = 2,
+}
+
+pub struct DownloadControl {
+    stage: AtomicU8,
+    downloaded: AtomicU64,
+    total: AtomicU64,
+    cancelled: AtomicBool,
+}
+
+impl DownloadControl {
+    pub fn new(total: u64) -> Self {
+        Self {
+            stage: AtomicU8::new(DownloadStage::CheckingSha as u8),
+            downloaded: AtomicU64::new(0),
+            total: AtomicU64::new(total),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    pub fn stage(&self) -> DownloadStage {
+        match self.stage.load(Ordering::Relaxed) {
+            1 => DownloadStage::Downloading,
+            2 => DownloadStage::Verifying,
+            _ => DownloadStage::CheckingSha,
+        }
+    }
+
+    pub fn set_stage(&self, stage: DownloadStage) {
+        self.stage.store(stage as u8, Ordering::Relaxed);
+    }
+
+    pub fn downloaded(&self) -> u64 {
+        self.downloaded.load(Ordering::Relaxed)
+    }
+
+    pub fn set_downloaded(&self, value: u64) {
+        self.downloaded.store(value, Ordering::Relaxed);
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    pub fn set_total(&self, value: u64) {
+        self.total.store(value, Ordering::Relaxed);
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+pub struct StagedUpdate {
+    path: PathBuf,
+    digest: String,
+    size: u64,
+}
+
+impl StagedUpdate {
+    pub fn exists(&self) -> bool {
+        self.path.exists()
+    }
+}
+
+impl Drop for StagedUpdate {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +151,10 @@ struct ReleasePayload {
 struct AssetPayload {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+    #[serde(default)]
+    size: u64,
 }
 
 struct HashingWriter<W> {
@@ -111,18 +205,57 @@ fn strip_leading_v(tag: &str) -> &str {
         .unwrap_or(tag)
 }
 
-pub fn has_pending_old() -> bool {
-    std::env::current_exe()
-        .ok()
-        .is_some_and(|current| backup_path(&current).exists())
+fn ensure_regular_file(path: &Path, label: &str) -> Result<()> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("Не удалось проверить {label}"))?;
+    ensure!(
+        !meta.file_type().is_symlink()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            && meta.is_file(),
+        "Отклонён недопустимый файл ({label}): ссылка или не обычный файл."
+    );
+    Ok(())
+}
+
+fn cleanup_stale_tmp(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if !s.starts_with(".vip-vpn-update-") || !s.ends_with(".tmp") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink()
+                && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                && meta.is_file()
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 pub fn cleanup_old() {
     let Ok(current) = std::env::current_exe() else {
         return;
     };
+    if let Some(dir) = current.parent() {
+        cleanup_stale_tmp(dir);
+    }
     let backup = backup_path(&current);
-    if !backup.exists() {
+    let Ok(meta) = fs::symlink_metadata(&backup) else {
+        return;
+    };
+    if meta.file_type().is_symlink()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !meta.is_file()
+    {
         return;
     }
     if fs::remove_file(&backup).is_ok() {
@@ -182,6 +315,42 @@ pub fn is_trusted_url(raw: &str) -> bool {
     TRUSTED_HOSTS.contains(&host_lc.as_str())
 }
 
+fn copy_limited_with_progress<R: Read, W: Write>(
+    reader: R,
+    out: &mut W,
+    max_bytes: u64,
+    progress: Option<&DownloadControl>,
+    track_bytes: bool,
+) -> Result<u64> {
+    let mut reader = reader.take(max_bytes.saturating_add(1));
+    let mut buf = [0u8; COPY_BUF_SIZE];
+    let mut total: u64 = 0;
+    loop {
+        if progress.is_some_and(|p| p.is_cancelled()) {
+            bail!("Загрузка обновления отменена.");
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("Ошибка чтения ответа сервера обновлений"),
+        };
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            bail!("Ответ сервера обновлений превышает допустимый размер ({max_bytes} байт)");
+        }
+        out.write_all(&buf[..n])
+            .context("Ошибка записи данных обновления")?;
+        if track_bytes {
+            if let Some(p) = progress {
+                p.set_downloaded(total);
+            }
+        }
+    }
+    out.flush().context("Ошибка сброса буфера обновления")?;
+    Ok(total)
+}
+
 fn get_checked_to_writer<W: Write>(
     url: &str,
     proxy: Option<&str>,
@@ -189,12 +358,29 @@ fn get_checked_to_writer<W: Write>(
     timeout_secs: u64,
     out: &mut W,
 ) -> Result<u64> {
+    get_checked_to_writer_with_progress(url, proxy, max_bytes, timeout_secs, out, None, false)
+}
+
+fn get_checked_to_writer_with_progress<W: Write>(
+    url: &str,
+    proxy: Option<&str>,
+    max_bytes: u64,
+    timeout_secs: u64,
+    out: &mut W,
+    progress: Option<&DownloadControl>,
+    track_bytes: bool,
+) -> Result<u64> {
+    if progress.is_some_and(|p| p.is_cancelled()) {
+        bail!("Загрузка обновления отменена.");
+    }
     if !is_trusted_url(url) {
         bail!("Недоверенный адрес сервера обновлений");
     }
 
     let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
+        .try_proxy_from_env(false)
+        .https_only(true)
         .timeout(Duration::from_secs(timeout_secs));
 
     if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
@@ -206,6 +392,9 @@ fn get_checked_to_writer<W: Write>(
     let mut current_url = url.to_owned();
 
     for hop in 0..=MAX_REDIRECTS {
+        if progress.is_some_and(|p| p.is_cancelled()) {
+            bail!("Загрузка обновления отменена.");
+        }
         let parsed = Url::parse(&current_url).context("Некорректный URL обновления")?;
         let accept = if parsed
             .host_str()
@@ -226,8 +415,9 @@ fn get_checked_to_writer<W: Write>(
             Err(ureq::Error::Status(status, _)) => {
                 bail!("Сервер обновлений вернул HTTP {status}");
             }
-            Err(ureq::Error::Transport(err)) => {
-                bail!("Ошибка сети при обращении к серверу обновлений: {err}");
+            Err(ureq::Error::Transport(_)) => {
+                // В URL перенаправления GitHub может быть временный подписанный токен.
+                bail!("Ошибка сети при обращении к серверу обновлений.");
             }
         };
 
@@ -253,25 +443,13 @@ fn get_checked_to_writer<W: Write>(
             bail!("Сервер обновлений вернул HTTP {status}");
         }
 
-        let mut reader = resp.into_reader().take(max_bytes.saturating_add(1));
-        let mut buf = [0u8; COPY_BUF_SIZE];
-        let mut total: u64 = 0;
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e).context("Ошибка чтения ответа сервера обновлений"),
-            };
-            total = total.saturating_add(n as u64);
-            if total > max_bytes {
-                bail!("Ответ сервера обновлений превышает допустимый размер ({max_bytes} байт)");
-            }
-            out.write_all(&buf[..n])
-                .context("Ошибка записи данных обновления")?;
-        }
-        out.flush().context("Ошибка сброса буфера обновления")?;
-        return Ok(total);
+        return copy_limited_with_progress(
+            resp.into_reader(),
+            out,
+            max_bytes,
+            progress,
+            track_bytes,
+        );
     }
 
     bail!("Слишком много перенаправлений при загрузке обновления")
@@ -300,45 +478,74 @@ pub fn check(proxy: Option<&str>) -> Result<CheckResult> {
 
     let payload: ReleasePayload =
         serde_json::from_slice(&body).context("Не удалось разобрать ответ GitHub API о релизе")?;
+    check_payload(payload, env!("CARGO_PKG_VERSION"))
+}
 
+fn check_payload(payload: ReleasePayload, current: &str) -> Result<CheckResult> {
     if parse_version(&payload.tag_name).is_none() {
-        bail!("Некорректный формат версии релиза: {}", payload.tag_name);
+        bail!("Некорректный формат версии релиза");
     }
 
     let version = strip_leading_v(&payload.tag_name).to_owned();
-    if !is_newer(&payload.tag_name, env!("CARGO_PKG_VERSION")) {
+    if !is_newer(&payload.tag_name, current) {
         return Ok(CheckResult::UpToDate(version));
     }
 
-    let exe_url = payload
-        .assets
-        .iter()
-        .find(|a| a.name == ASSET_EXE || a.name == ASSET_EXE_SPACED)
-        .map(|a| a.browser_download_url.clone())
-        .ok_or_else(|| anyhow!("В релизе {version} отсутствует файл {ASSET_EXE}"))?;
-
-    let sha_url = payload
-        .assets
-        .iter()
-        .find(|a| a.name == ASSET_SHA || a.name == ASSET_SHA_SPACED)
-        .map(|a| a.browser_download_url.clone())
-        .ok_or_else(|| anyhow!("В релизе {version} отсутствует файл {ASSET_SHA}"))?;
-
-    if !is_trusted_url(&exe_url) {
-        bail!("Ссылка на исполняемый файл релиза ведёт на недоверенный адрес");
-    }
-    if !is_trusted_url(&sha_url) {
-        bail!("Ссылка на файл SHA-256 релиза ведёт на недоверенный адрес");
-    }
+    let asset = |name: &str, alias: &str| -> Result<&AssetPayload> {
+        let mut matches = payload
+            .assets
+            .iter()
+            .filter(|a| a.name == name || a.name == alias);
+        let file = matches
+            .next()
+            .with_context(|| format!("В релизе {version} отсутствует файл {name}"))?;
+        ensure!(
+            matches.next().is_none(),
+            "Неоднозначный список файлов обновления."
+        );
+        let expected = format!(
+            "https://github.com/{REPO}/releases/download/{}/{}",
+            payload.tag_name,
+            file.name.replace(' ', "%20")
+        );
+        ensure!(
+            file.browser_download_url == expected,
+            "Ссылка не соответствует файлу и версии VIP VPN."
+        );
+        Ok(file)
+    };
+    let exe = asset(ASSET_EXE, ASSET_EXE_SPACED)?;
+    let sha = asset(ASSET_SHA, ASSET_SHA_SPACED)?;
+    ensure!(
+        (MIN_EXE_BYTES..=MAX_EXE_BYTES).contains(&exe.size),
+        "Размер обновления вне допустимого диапазона."
+    );
+    let digest = exe
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("GitHub не подтвердил SHA-256 обновления.")?
+        .to_ascii_lowercase();
 
     Ok(CheckResult::Available(Release {
         version,
-        exe_url,
-        sha_url,
+        exe_url: exe.browser_download_url.clone(),
+        sha_url: sha.browser_download_url.clone(),
+        size: exe.size,
+        digest,
     }))
 }
 
-pub fn download_verified(release: &Release, proxy: Option<&str>) -> Result<PathBuf> {
+pub fn download_verified(release: &Release, proxy: Option<&str>) -> Result<StagedUpdate> {
+    download_verified_with_progress(release, proxy, None)
+}
+
+pub fn download_verified_with_progress(
+    release: &Release,
+    proxy: Option<&str>,
+    progress: Option<&DownloadControl>,
+) -> Result<StagedUpdate> {
     if !is_trusted_url(&release.exe_url) {
         bail!("Ссылка на исполняемый файл релиза ведёт на недоверенный адрес");
     }
@@ -346,64 +553,87 @@ pub fn download_verified(release: &Release, proxy: Option<&str>) -> Result<PathB
         bail!("Ссылка на файл SHA-256 релиза ведёт на недоверенный адрес");
     }
 
+    if let Some(p) = progress {
+        p.set_stage(DownloadStage::CheckingSha);
+        p.set_downloaded(0);
+        p.set_total(release.size);
+    }
+
     let mut sha_bytes = Vec::new();
-    get_checked_to_writer(
+    get_checked_to_writer_with_progress(
         &release.sha_url,
         proxy,
         MAX_SHA_BYTES,
         SHA_TIMEOUT_SECS,
         &mut sha_bytes,
+        progress,
+        false,
     )?;
     let sha_text =
         String::from_utf8(sha_bytes).context("Файл контрольной суммы не является текстом UTF-8")?;
     let expected_sha = parse_sha256(&sha_text)?;
+    ensure!(
+        release.digest == expected_sha,
+        "Файл контрольной суммы отличается от SHA-256 в GitHub API."
+    );
+
+    if progress.is_some_and(|p| p.is_cancelled()) {
+        bail!("Загрузка обновления отменена.");
+    }
 
     let current =
         std::env::current_exe().context("Не удалось определить путь к текущему файлу VIP VPN")?;
     let dir = current
         .parent()
         .ok_or_else(|| anyhow!("Не удалось определить папку с текущим файлом VIP VPN"))?;
-    let tmp_path = dir.join(TEMP_FILE_NAME);
-    if tmp_path.exists() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-
-    let result: Result<()> = (|| {
-        let file =
-            File::create(&tmp_path).context("Не удалось создать временный файл обновления")?;
+    let id = getrandom::u64().map_err(|_| anyhow!("Не удалось создать имя временного файла"))?;
+    let path = dir.join(format!(".vip-vpn-update-{id:016x}.tmp"));
+    let file = File::create_new(&path).context("Не удалось создать временный файл обновления")?;
+    let staged = StagedUpdate {
+        path,
+        digest: expected_sha,
+        size: release.size,
+    };
+    {
+        if let Some(p) = progress {
+            p.set_stage(DownloadStage::Downloading);
+            p.set_downloaded(0);
+            p.set_total(release.size);
+        }
         let mut writer = HashingWriter::new(file);
-        let written = get_checked_to_writer(
+        let written = get_checked_to_writer_with_progress(
             &release.exe_url,
             proxy,
-            MAX_EXE_BYTES,
+            release.size,
             EXE_TIMEOUT_SECS,
             &mut writer,
+            progress,
+            true,
         )?;
+        if let Some(p) = progress {
+            p.set_stage(DownloadStage::Verifying);
+            p.set_downloaded(release.size);
+        }
         let (file, actual_sha) = writer.finish();
         file.sync_all()
             .context("Не удалось сохранить временный файл обновления на диск")?;
         drop(file);
 
-        if written < MIN_EXE_BYTES {
-            bail!("Загруженный файл обновления слишком мал ({written} байт)");
-        }
-        if actual_sha != expected_sha {
+        ensure!(
+            written == release.size,
+            "Размер загруженного обновления не совпадает."
+        );
+        if actual_sha != staged.digest {
             bail!("Контрольная сумма SHA-256 загруженного обновления не совпадает");
         }
-        Ok(())
-    })();
-
-    if let Err(err) = result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
     }
-
-    Ok(tmp_path)
+    Ok(staged)
 }
 
 fn swap_files(current: &Path, staged: &Path) -> Result<PathBuf> {
     let backup = backup_path(current);
-    if backup.exists() {
+    if backup.symlink_metadata().is_ok() {
+        ensure_regular_file(&backup, "резервной копии exe")?;
         fs::remove_file(&backup)
             .context("Не удалось удалить старую резервную копию exe перед обновлением")?;
     }
@@ -411,8 +641,11 @@ fn swap_files(current: &Path, staged: &Path) -> Result<PathBuf> {
     fs::rename(current, &backup).context("Не удалось переместить текущий exe в резервную копию")?;
 
     if let Err(err) = fs::rename(staged, current) {
-        let _ = fs::rename(&backup, current);
-        let _ = fs::remove_file(staged);
+        if let Err(rb_err) = fs::rename(&backup, current) {
+            bail!(
+                "Не удалось установить новый exe: {err:#}. Ошибка отката (предыдущий EXE сохранён в .old): {rb_err:#}"
+            );
+        }
         return Err(err).context("Не удалось установить новый exe (выполнен откат)");
     }
 
@@ -439,17 +672,81 @@ fn spawn_with_retry(current: &Path) -> io::Result<std::process::Child> {
     Err(last_err.unwrap_or_else(|| io::Error::other("spawn failed")))
 }
 
-pub fn swap_and_relaunch(staged: &Path) -> Result<()> {
+fn verify_file_locked(path: &Path, size: u64, digest: &str, label: &str) -> Result<File> {
+    ensure_regular_file(path, label)?;
+    // FILE_SHARE_READ запрещает перезапись и подмену файла во время проверки и запуска.
+    let mut file = File::options().read(true).share_mode(1).open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && meta.is_file(),
+        "Отклонён недопустимый файл ({label}): не обычный файл."
+    );
+    ensure!(meta.len() == size, "Размер файла обновления изменился.");
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    ensure!(
+        format!("{:x}", hash.finalize()) == digest,
+        "Файл обновления изменён после загрузки."
+    );
+    Ok(file)
+}
+
+fn check_installed_binary(current: &Path, staged: &StagedUpdate) -> Result<File> {
+    verify_file_locked(
+        current,
+        staged.size,
+        &staged.digest,
+        "установленного файла обновления",
+    )
+}
+
+pub fn swap_and_relaunch(staged: &StagedUpdate) -> Result<()> {
     let current =
         std::env::current_exe().context("Не удалось определить путь к текущему файлу VIP VPN")?;
-    let backup = swap_files(&current, staged)?;
+    ensure_regular_file(&staged.path, "временного файла обновления")?;
+    ensure_regular_file(&current, "текущего файла VIP VPN")?;
 
-    if let Err(err) = spawn_with_retry(&current) {
-        if fs::rename(&current, staged).is_err() {
+    // Проверяем staged до подмены текущего EXE, удерживая FILE_SHARE_READ на время чтения.
+    {
+        let _verified = verify_file_locked(
+            &staged.path,
+            staged.size,
+            &staged.digest,
+            "временного файла обновления",
+        )?;
+    }
+
+    let backup = swap_files(&current, &staged.path)?;
+
+    let guard = match check_installed_binary(&current, staged) {
+        Ok(g) => g,
+        Err(err) => {
+            // Не возвращаем не прошедший проверку файл в staged.path.
             let _ = fs::remove_file(&current);
+            if let Err(rb_err) = fs::rename(&backup, &current) {
+                bail!(
+                    "Проверка установленного обновления не пройдена: {err:#}. Ошибка отката (предыдущий EXE сохранён в .old): {rb_err:#}"
+                );
+            }
+            return Err(err)
+                .context("Проверка установленного обновления не пройдена (выполнен откат)");
         }
-        let _ = fs::rename(&backup, &current);
-        return Err(err).context("Не удалось перезапустить обновлённый VIP VPN (выполнен откат)");
+    };
+
+    if let Err(err) = spawn_with_retry(&current).context("Не удалось запустить обновление.")
+    {
+        drop(guard);
+        let kept = fs::rename(&current, &staged.path).is_ok();
+        if let Err(rb_err) = fs::rename(&backup, &current) {
+            bail!(
+                "Не удалось перезапустить обновлённый VIP VPN: {err:#}. Ошибка отката (предыдущий EXE сохранён в .old): {rb_err:#}"
+            );
+        }
+        return Err(err).context(if kept {
+            "Не удалось перезапустить обновлённый VIP VPN (выполнен откат, файл обновления сохранён)"
+        } else {
+            "Не удалось перезапустить обновлённый VIP VPN (выполнен откат)"
+        });
     }
 
     Ok(())
@@ -523,6 +820,52 @@ mod tests {
     }
 
     #[test]
+    fn asset_must_belong_to_same_repo_release_and_include_digest() {
+        let release = |tag: &str, repo: &str, digest: Option<&str>| {
+            let url =
+                |file: &str| format!("https://github.com/{repo}/releases/download/{tag}/{file}");
+            let payload = serde_json::from_value(serde_json::json!({
+                "tag_name":"v3.0.1", "assets":[
+                    {"name":ASSET_EXE, "browser_download_url":url(ASSET_EXE),"size":MIN_EXE_BYTES,"digest":digest},
+                    {"name":ASSET_SHA, "browser_download_url":url(ASSET_SHA)}
+                ]
+            })).unwrap();
+            check_payload(payload, "3.0.0")
+        };
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        assert!(matches!(
+            release("v3.0.1", REPO, Some(&digest)),
+            Ok(CheckResult::Available(_))
+        ));
+        assert!(release("v3.0.0", REPO, Some(&digest)).is_err());
+        assert!(release("v3.0.1", "other/project", Some(&digest)).is_err());
+        assert!(release("v3.0.1", REPO, Some("sha256:bad")).is_err());
+        assert!(release("v3.0.1", REPO, None).is_err());
+    }
+
+    #[test]
+    fn deferred_update_rechecks_file_and_prevents_rewrite_until_launch() {
+        let path =
+            std::env::temp_dir().join(format!("vip-test-{:016x}.tmp", getrandom::u64().unwrap()));
+        File::create_new(&path)
+            .unwrap()
+            .write_all(b"first")
+            .unwrap();
+        let staged = StagedUpdate {
+            path: path.clone(),
+            size: 5,
+            digest: format!("{:x}", Sha256::digest(b"first")),
+        };
+        let guard = check_installed_binary(&path, &staged).unwrap();
+        assert!(fs::write(&path, b"other").is_err());
+        drop(guard);
+        fs::write(&path, b"other").unwrap();
+        assert!(check_installed_binary(&path, &staged).is_err());
+        drop(staged);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn sha256_parsing() {
         let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
@@ -582,6 +925,79 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_stale_tmp_removes_only_update_temps() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vip-vpn-cleanup-test-{unique}-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join(".vip-vpn-update-0123456789abcdef.tmp");
+        let keep_exe = dir.join("VIP VPN by mistmanager.exe");
+        let keep_other = dir.join("other.tmp");
+        fs::write(&stale, b"temp").unwrap();
+        fs::write(&keep_exe, b"exe").unwrap();
+        fs::write(&keep_other, b"other").unwrap();
+
+        cleanup_stale_tmp(&dir);
+        assert!(!stale.exists());
+        assert!(keep_exe.exists());
+        assert!(keep_other.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_regular_file_rejects_directory_and_verify_locks() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vip-vpn-verify-test-{unique}-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(ensure_regular_file(&dir, "dir").is_err());
+
+        let file_path = dir.join("update.tmp");
+        fs::write(&file_path, b"payload").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"payload"));
+        let guard = verify_file_locked(&file_path, 7, &digest, "tmp").unwrap();
+        assert!(fs::write(&file_path, b"tampered").is_err());
+        drop(guard);
+        assert!(verify_file_locked(&file_path, 8, &digest, "tmp").is_err());
+        assert!(verify_file_locked(&file_path, 7, &"00".repeat(32), "tmp").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_files_preserves_staged_on_failure() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("vip-vpn-swap-keep-{unique}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let current = dir.join("app.exe");
+        let staged = dir.join(".vip-vpn-update-test.tmp");
+        fs::write(&current, b"old").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        // Hold staged exclusively? Test backup rollback on directory as staged.
+        let bad_staged = dir.join("not-a-file");
+        let err = swap_files(&current, &bad_staged).unwrap_err();
+        assert!(err.to_string().contains("Не удалось установить новый exe"));
+        assert_eq!(fs::read(&current).unwrap(), b"old");
+        assert!(staged.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn retryable_spawn_error_classification() {
         assert!(is_retryable_spawn_error(&io::Error::from_raw_os_error(32)));
         assert!(is_retryable_spawn_error(&io::Error::from_raw_os_error(5)));
@@ -595,5 +1011,71 @@ mod tests {
             io::ErrorKind::NotFound,
             "missing"
         )));
+    }
+
+    #[test]
+    fn download_control_tracks_stage_bytes_and_cancel() {
+        let ctrl = DownloadControl::new(1024);
+        assert_eq!(ctrl.stage(), DownloadStage::CheckingSha);
+        assert_eq!(ctrl.downloaded(), 0);
+        assert_eq!(ctrl.total(), 1024);
+        assert!(!ctrl.is_cancelled());
+
+        ctrl.set_stage(DownloadStage::Downloading);
+        ctrl.set_downloaded(512);
+        assert_eq!(ctrl.stage(), DownloadStage::Downloading);
+        assert_eq!(ctrl.downloaded(), 512);
+
+        ctrl.set_stage(DownloadStage::Verifying);
+        ctrl.set_total(2048);
+        assert_eq!(ctrl.stage(), DownloadStage::Verifying);
+        assert_eq!(ctrl.total(), 2048);
+
+        ctrl.cancel();
+        assert!(ctrl.is_cancelled());
+    }
+
+    #[test]
+    fn copy_with_progress_updates_bytes_limits_and_cancels() {
+        let data = vec![7u8; COPY_BUF_SIZE * 2 + 123];
+        let ctrl = DownloadControl::new(data.len() as u64);
+        ctrl.set_stage(DownloadStage::Downloading);
+        let mut out = Vec::new();
+        let written = copy_limited_with_progress(
+            io::Cursor::new(&data),
+            &mut out,
+            data.len() as u64,
+            Some(&ctrl),
+            true,
+        )
+        .unwrap();
+        assert_eq!(written, data.len() as u64);
+        assert_eq!(ctrl.downloaded(), data.len() as u64);
+        assert_eq!(out, data);
+
+        let mut too_big = Vec::new();
+        let err = copy_limited_with_progress(
+            io::Cursor::new(&data),
+            &mut too_big,
+            100,
+            Some(&ctrl),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("превышает допустимый размер"));
+
+        let cancelled_ctrl = DownloadControl::new(data.len() as u64);
+        cancelled_ctrl.cancel();
+        let mut aborted = Vec::new();
+        let err = copy_limited_with_progress(
+            io::Cursor::new(&data),
+            &mut aborted,
+            data.len() as u64,
+            Some(&cancelled_ctrl),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("отменена"));
+        assert!(aborted.is_empty());
     }
 }

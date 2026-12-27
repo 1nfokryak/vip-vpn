@@ -72,14 +72,45 @@ impl Plan {
             })
     }
 
+    pub(super) fn supports_interactive(&self) -> bool {
+        self.0.iter().any(Self::is_interactive)
+    }
+
+    pub(super) fn is_interactive(link: &Link) -> bool {
+        !link.reserve
+            && matches!(
+                link.outbound["transport"]["type"].as_str(),
+                Some("grpc" | "http")
+            )
+            && link.outbound["tls"]["enabled"] == true
+            && link.outbound["tls"]["insecure"] != true
+    }
+
     pub(super) fn separate_dns(&self, settings: &Settings) -> bool {
-        settings.secure_dns && self.same_server_grpc() && probe_host(settings).is_some()
+        settings.secure_dns && self.supports_interactive() && probe_host(settings).is_some()
     }
 }
 
 fn probe_host(settings: &Settings) -> Option<String> {
     let url = url::Url::parse(&settings.probe).ok()?;
     Some(url.domain()?.to_owned())
+}
+
+// /dns/query может вернуть только CNAME или усечённый ответ. Этих данных
+// недостаточно, чтобы оставить DoH на отдельном канале для IPv4.
+fn has_ipv4_answer(answer: &Value) -> bool {
+    answer["Status"] == 0
+        && answer["TC"] != true
+        && answer["Answer"].as_array().is_some_and(|records| {
+            records.iter().any(|r| {
+                r["type"] == 1
+                    && r["data"].as_str().is_some_and(|data| {
+                        data.trim().parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
+                            !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
+                        })
+                    })
+            })
+        })
 }
 
 fn dns_server(ip: &str, tag: &str, secure: bool) -> Value {
@@ -103,48 +134,70 @@ fn dns_server(ip: &str, tag: &str, secure: bool) -> Value {
 }
 
 impl Control {
-    pub(super) fn config(&self, plan: &Plan, settings: &Settings, tun: bool) -> Value {
+    pub(super) fn config(
+        &self,
+        plan: &Plan,
+        settings: &Settings,
+        tun: bool,
+        initial: usize,
+    ) -> Value {
         let mut servers = vec![];
         let mut endpoints = vec![];
         let mut rules = vec![];
         let mut users = vec![];
         let mut tags = vec![];
+        let bootstrap = dns_server(&settings.dns, "bootstrap", settings.secure_dns);
+        let mut remote = dns_server(&settings.dns, "via-vip", settings.secure_dns);
+        remote["detour"] = json!("vip");
+        let local_hosts =
+            json!({"type":"hosts","tag":"local-hosts","predefined":{"localhost":"127.0.0.1"}});
+        let mut dns_servers = vec![bootstrap, remote, local_hosts];
         for link in &plan.0 {
-            let target = if link.outbound["type"] == "wireguard" {
-                &mut endpoints
-            } else {
-                &mut servers
-            };
+            let is_wg = link.outbound["type"] == "wireguard";
+            let target = if is_wg { &mut endpoints } else { &mut servers };
             target.push(link.outbound.clone());
             tags.push(&link.tag);
-            users.push(json!({"username":link.tag,"password":self.probe_token}));
+            users.push(json!({"username":link.tag,"password":self.probe_token.as_str()}));
+            if is_wg {
+                // Проба WireGuard-резерва не должна зависеть от DNS через мёртвый vip.
+                let dns_tag = format!("via-{}", link.tag);
+                let mut wg_dns = dns_server(&settings.dns, &dns_tag, settings.secure_dns);
+                wg_dns["detour"] = json!(link.tag);
+                dns_servers.push(wg_dns);
+                rules.push(json!({"inbound":"health","auth_user":link.tag,"action":"resolve","server":dns_tag}));
+            }
             rules.push(json!({"inbound":"health","auth_user":link.tag,"action":"route","outbound":link.tag}));
         }
+        // Выделенный пользователь для внутренних HTTPS-запросов самого клиента.
+        users.push(json!({"username":"app","password":self.probe_token.as_str()}));
+        rules.push(json!({"inbound":"health","auth_user":"app","action":"route","outbound":"vip"}));
         // Тестовый HTTP-вход недоступен без одноразового пароля. Его трафик никогда
         // не совпадает с пользовательскими маршрутами, даже если default = direct.
         rules.push(json!({"inbound":"health","action":"reject"}));
         let interactive = (tun && plan.separate_dns(settings)).then_some("vip-interactive");
         rules.extend(settings.routes.compile(tun, interactive));
+        let default_index = initial.min(tags.len().saturating_sub(1));
         servers.push(json!({"type":"selector","tag":"vip","outbounds":tags,
-            "default":tags[0],"interrupt_exist_connections":!plan.same_server_grpc()}));
+            "default":tags[default_index],"interrupt_exist_connections":!plan.same_server_grpc()}));
         servers.push(json!({"type":"direct","tag":"direct","domain_resolver":"via-vip"}));
-        let bootstrap = dns_server(&settings.dns, "bootstrap", settings.secure_dns);
-        let mut remote = dns_server(&settings.dns, "via-vip", settings.secure_dns);
-        remote["detour"] = json!("vip");
         if let Some(group) = interactive {
             // Игровой UDP и DoH не ждут повторных передач веб-загрузок.
             // Тот же сервер, TLS и ключ. Ни один выход не ведёт в direct.
             let mut paths = vec!["vip".to_owned()];
-            for link in &plan.0 {
+            for link in plan.0.iter().filter(|l| Plan::is_interactive(l)) {
                 let mut dns_link = link.outbound.clone();
                 let tag = format!("interactive-{}", link.tag);
                 dns_link["tag"] = json!(tag);
-                servers.push(dns_link);
+                if dns_link["type"] == "wireguard" {
+                    endpoints.push(dns_link);
+                } else {
+                    servers.push(dns_link);
+                }
                 paths.push(tag);
             }
             servers.push(json!({"type":"selector","tag":group,"outbounds":paths,
                 "default":"vip","interrupt_exist_connections":false}));
-            remote["detour"] = json!(group);
+            dns_servers[1]["detour"] = json!(group);
         }
         let mut inbound = vec![
             json!({"type":"mixed","tag":"local","listen":"127.0.0.1","listen_port":self.port}),
@@ -163,19 +216,21 @@ impl Control {
                 crate::routing::Target::Domain(_) | crate::routing::Target::Exact(_)
             )
         });
-        let local_hosts =
-            json!({"type":"hosts","tag":"local-hosts","predefined":{"localhost":"127.0.0.1"}});
         json!({
             "log":{"disabled":true},
-            "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{}",self.api),
-                "secret":self.secret}},
+            "experimental":{"clash_api":{
+                "external_controller":format!("127.0.0.1:{}",self.api),
+                "secret":self.secret.as_str(),
+                "access_control_allow_origin":[],
+                "access_control_allow_private_network":false
+            }},
             "inbounds":inbound,"outbounds":servers,"endpoints":endpoints,
             "route":{"auto_detect_interface":tun,"rules":rules,"final":settings.routes.default.tag(),
                 "default_domain_resolver":"via-vip"},
-            "dns":{"servers":[bootstrap,remote,local_hosts],
+            "dns":{"servers":dns_servers,
                 "rules":[{"domain":["localhost"],"server":"local-hosts"}],
                 "final":"via-vip","strategy":"ipv4_only","reverse_mapping":tun && domains,
-                "cache_capacity":4096,"timeout":"6s"}
+                "cache_capacity":4096,"optimistic":{"enabled":true,"timeout":"1h"},"timeout":"6s"}
         })
     }
 
@@ -187,7 +242,7 @@ impl Control {
         let response = self
             .agent
             .put(&format!("http://127.0.0.1:{}/proxies/{group}", self.api))
-            .set("Authorization", &format!("Bearer {}", self.secret))
+            .set("Authorization", &format!("Bearer {}", self.secret.as_str()))
             .set("Content-Type", "application/json")
             .send_string(&json!({"name":tag}).to_string())
             .ok()
@@ -197,7 +252,7 @@ impl Control {
     }
 
     pub(super) fn set_dns_path(&self, link: Option<&Link>) -> Result<()> {
-        match link {
+        match link.filter(|l| Plan::is_interactive(l)) {
             Some(link) => {
                 self.select_group("vip-interactive", &format!("interactive-{}", link.tag))
             }
@@ -205,24 +260,31 @@ impl Control {
         }
     }
 
-    pub(super) fn check_dns(&self, settings: &Settings) -> bool {
+    pub(super) fn check_dns(&self, settings: &Settings, cancel: &AtomicBool) -> bool {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(host) = probe_host(settings) else {
             return false;
         };
         let reply = self
             .agent
             .get(&format!("http://127.0.0.1:{}/dns/query", self.api))
-            .set("Authorization", &format!("Bearer {}", self.secret))
+            .set("Authorization", &format!("Bearer {}", self.secret.as_str()))
             .query("name", &host)
             .query("type", "A")
-            .timeout(D::from_secs(4))
+            .query("disable_cache", "true")
+            .timeout(D::from_secs(3))
             .call();
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
         let Ok(response) = reply else { return false };
         let Ok(answer) = serde_json::from_reader::<_, Value>(response.into_reader().take(65536))
         else {
             return false;
         };
-        answer["Status"] == 0 && answer["Answer"].as_array().is_some_and(|r| !r.is_empty())
+        has_ipv4_answer(&answer)
     }
 
     pub(super) fn probe_link(
@@ -241,11 +303,17 @@ impl Control {
         cancel: &AtomicBool,
         timeout: D,
     ) -> Result<u64> {
-        let proxy = format!(
+        self.start_probe(link, address, timeout).wait(cancel)
+    }
+
+    pub(super) fn start_probe(&self, link: &Link, address: &str, timeout: D) -> PendingProbe {
+        let proxy = Zeroizing::new(format!(
             "http://{}:{}@127.0.0.1:{}",
-            link.tag, self.probe_token, self.health
-        );
-        probe(&proxy, address, cancel, timeout)
+            link.tag,
+            self.probe_token.as_str(),
+            self.health
+        ));
+        PendingProbe::start(&proxy, address, timeout)
     }
 
     /// Проверяем другие пути только после отказа. Активный не переключается
@@ -266,12 +334,36 @@ impl Control {
             let link = &plan.0[index];
             if let Ok(ms) = self.probe_link(link, address, cancel) {
                 ensure!(!cancel.load(Ordering::Acquire), "Проверка отменена.");
-                if index != if skip_current { preferred } else { 0 } {
+                if index != preferred {
                     self.select(&link.tag)?;
                 }
                 return Ok((index, ms));
             }
         }
         bail!("Нет ответа HTTPS через VPN. Проверьте сервер, DNS и адрес проверки. Прямое подключение вместо VPN не использовалось.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_probe_needs_complete_ipv4_record() {
+        let alias = json!({"type":5,"data":"destination.example."});
+        let mut reply = json!({"Status":0, "TC":false, "Answer":[alias]});
+        assert!(!has_ipv4_answer(&reply));
+        reply["Answer"].as_array_mut().unwrap().push(Value::Null);
+        for data in ["", "0.0.0.0", "224.0.0.9", "2001:db8::1", "invalid"] {
+            reply["Answer"][1] = json!({"type":1, "data":data});
+            assert!(!has_ipv4_answer(&reply));
+        }
+        reply["Answer"][1] = json!({"type":1, "data":"192.0.2.1"});
+        assert!(has_ipv4_answer(&reply));
+        reply["TC"] = json!(true);
+        assert!(!has_ipv4_answer(&reply));
+        reply["TC"] = json!(false);
+        reply["Status"] = json!(2);
+        assert!(!has_ipv4_answer(&reply));
     }
 }

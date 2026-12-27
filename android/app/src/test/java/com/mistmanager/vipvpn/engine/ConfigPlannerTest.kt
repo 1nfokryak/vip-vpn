@@ -29,6 +29,7 @@ class ConfigPlannerTest {
         apiPort = 20810,
         apiSecret = "secret-hex",
         probeToken = "probe-hex",
+        appProxyPort = 20811,
     )
 
     private val realityGrpcKey =
@@ -73,12 +74,25 @@ class ConfigPlannerTest {
         // Log disabled
         assertEquals(true, cfg["log"]!!.jsonObject["disabled"]!!.jsonPrimitive.booleanOrNull)
 
-        // DNS servers
+        // DNS servers & optimistic cache
         val dns = cfg["dns"]!!.jsonObject
         assertEquals("ipv4_only", dns["strategy"]!!.jsonPrimitive.content)
         assertEquals(true, dns["reverse_mapping"]!!.jsonPrimitive.booleanOrNull)
         assertEquals(4096, dns["cache_capacity"]!!.jsonPrimitive.intOrNull)
         assertEquals("6s", dns["timeout"]!!.jsonPrimitive.content)
+        val optimistic = dns["optimistic"]!!.jsonObject
+        assertEquals(true, optimistic["enabled"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals("1h", optimistic["timeout"]!!.jsonPrimitive.content)
+
+        // experimental.cache_file (no deprecated store_rdrc) & clash_api CORS hardening
+        val exp = cfg["experimental"]!!.jsonObject
+        val cacheFile = exp["cache_file"]!!.jsonObject
+        assertEquals(true, cacheFile["enabled"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals("cache.db", cacheFile["path"]!!.jsonPrimitive.content)
+        assertNull(cacheFile["store_rdrc"])
+        val clashApi = exp["clash_api"]!!.jsonObject
+        assertEquals(0, clashApi["access_control_allow_origin"]!!.jsonArray.size)
+        assertEquals(false, clashApi["access_control_allow_private_network"]!!.jsonPrimitive.booleanOrNull)
         val servers = dns["servers"]!!.jsonArray.associateBy {
             it.jsonObject["tag"]!!.jsonPrimitive.content
         }
@@ -105,13 +119,63 @@ class ConfigPlannerTest {
         assertEquals(true, tun["auto_route"]!!.jsonPrimitive.booleanOrNull)
         assertEquals(true, tun["strict_route"]!!.jsonPrimitive.booleanOrNull)
 
-        // Health inbound auth + reject rule
+        // Health inbound auth + reject rule + app-vpn unconditional route before user rules
+        val appVpn = inbounds["app-vpn"]!!.jsonObject
+        assertEquals("http", appVpn["type"]!!.jsonPrimitive.content)
+        assertEquals("127.0.0.1", appVpn["listen"]!!.jsonPrimitive.content)
+        assertEquals(20811, appVpn["listen_port"]!!.jsonPrimitive.intOrNull)
+
         val rules = cfg["route"]!!.jsonObject["rules"]!!.jsonArray
         assertEquals("health", rules[0].jsonObject["inbound"]!!.jsonPrimitive.content)
         assertEquals("link-0", rules[0].jsonObject["auth_user"]!!.jsonPrimitive.content)
         assertEquals("link-0", rules[0].jsonObject["outbound"]!!.jsonPrimitive.content)
         assertEquals("health", rules[1].jsonObject["inbound"]!!.jsonPrimitive.content)
         assertEquals("reject", rules[1].jsonObject["action"]!!.jsonPrimitive.content)
+        assertEquals("app-vpn", rules[2].jsonObject["inbound"]!!.jsonPrimitive.content)
+        assertEquals("route", rules[2].jsonObject["action"]!!.jsonPrimitive.content)
+        assertEquals("vip", rules[2].jsonObject["outbound"]!!.jsonPrimitive.content)
+        // app-vpn route comes before vpn-in / user rules
+        val userRuleIdx = rules.indexOfFirst { it.jsonObject.containsKey("domain_suffix") }
+        assertTrue(userRuleIdx > 2)
+    }
+
+    @Test
+    fun interactiveSplitEnabledForSingleLinkGrpcAndHttpAndWithReserve() {
+        val primaryGrpc = ProfileParser.parse(realityGrpcKey)
+        val reserveTls = ProfileParser.parse(tlsKey)
+        val settingsNoRetry = Settings(strict = true, tlsRetry = false, secureDns = true)
+
+        // Single link gRPC (tlsRetry = false)
+        val singlePlan = ConnectionPlan.build(primaryGrpc, null, settingsNoRetry)
+        assertEquals(1, singlePlan.links.size)
+        assertFalse(singlePlan.sameServerGrpc())
+        assertTrue(singlePlan.supportsInteractiveSplit())
+        assertTrue(singlePlan.separateDns(settingsNoRetry))
+
+        // gRPC with reserve profile
+        val reservePlan = ConnectionPlan.build(primaryGrpc, reserveTls, settingsNoRetry)
+        assertEquals(2, reservePlan.links.size)
+        assertFalse(reservePlan.sameServerGrpc())
+        assertTrue(reservePlan.supportsInteractiveSplit())
+        assertTrue(reservePlan.separateDns(settingsNoRetry))
+        val cfgReserve = ConfigPlanner.buildConfig(reservePlan, settingsNoRetry, tun = true, ports = testPorts)
+        val outbounds = cfgReserve["outbounds"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        assertNotNull(outbounds["vip-interactive"])
+
+        // HTTP/H2 transport
+        val h2Key =
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443" +
+                "?encryption=none&security=tls&sni=cdn.example.org&type=h2&host=a.org&path=/h2#H2"
+        val h2Plan = ConnectionPlan.build(ProfileParser.parse(h2Key), null, settingsNoRetry)
+        assertTrue(h2Plan.supportsInteractiveSplit())
+        assertTrue(h2Plan.separateDns(settingsNoRetry))
+
+        // WS transport should NOT enable interactive split
+        val wsPlan = ConnectionPlan.build(reserveTls, null, settingsNoRetry)
+        assertFalse(wsPlan.supportsInteractiveSplit())
+        assertFalse(wsPlan.separateDns(settingsNoRetry))
     }
 
     @Test

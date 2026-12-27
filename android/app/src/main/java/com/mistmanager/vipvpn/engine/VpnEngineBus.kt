@@ -30,9 +30,10 @@ object VpnEngineBus {
 
     private val _trafficBytes = MutableStateFlow(0L to 0L)
     val trafficBytes: StateFlow<Pair<Long, Long>> = _trafficBytes.asStateFlow()
+    val hasTrafficSubscribers: Boolean get() = _trafficBytes.subscriptionCount.value > 0
 
-    private val logTimeFormat = ThreadLocal.withInitial {
-        SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val logTimeFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue() = SimpleDateFormat("HH:mm:ss", Locale.US)
     }
 
     fun setStatus(

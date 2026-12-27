@@ -1,6 +1,27 @@
 """Проверка одиночного EXE через Win32. Профили, порты и рабочая папка одноразовые."""
 import argparse, contextlib, hashlib, json, shutil, socket, tempfile
+from pathlib import Path
 from window import *
+
+EXPECTED_CORE_SHA256 = "221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6"
+QA_INSTANCE_SUFFIX = os.environ.get("VIP_VPN_INSTANCE_SUFFIX", "qa").strip() or "qa"
+CURL_EXE = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def verify_core_hash(core_path=None):
+    target = Path(core_path) if core_path is not None else (root / "core" / "sing-box.exe")
+    if not target.is_file():
+        raise FileNotFoundError(f"Не найдено ядро {target}")
+    actual = sha256_file(target)
+    if actual != EXPECTED_CORE_SHA256:
+        raise ValueError(f"Несовпадение SHA-256 для {target}: {actual}")
+    return target
 
 def port():
     with socket.socket() as sock:
@@ -35,18 +56,30 @@ def dismiss(hwnd,num=141):
 
 def confirm(hwnd,num):
     parent=current(hwnd)
-    dlg=until(lambda:find("#32770","VIP VPN by mistmanager") if not enabled(parent) else None)
-    assert owned(dlg,4)==parent
+    def find_owned_msgbox():
+        if enabled(parent):return None
+        dlg=find_next(None,None,"#32770","VIP VPN by mistmanager")
+        while dlg:
+            if owned(dlg,4)==parent:return dlg
+            dlg=find_next(None,dlg,"#32770","VIP VPN by mistmanager")
+        return None
+    dlg=until(find_owned_msgbox)
     ctrl=until(lambda:get(dlg,num) or (get(dlg,2) if num==1 else None))
     post(ctrl,0xf5,0,0)
     until(lambda:enabled(parent))
 
 @contextlib.contextmanager
-def client(exe,data):
-    assert not find(CLASS,None),"Закройте предыдущую копию клиента перед проверкой"
-    proc=subprocess.Popen([str(exe)],cwd=exe.parent,env=dict(os.environ,LOCALAPPDATA=str(data)))
+def client(exe,data,suffix=QA_INSTANCE_SUFFIX):
+    cls=window_class(suffix)
+    assert not find(cls,None),f"Закройте предыдущую копию QA-клиента ({cls}) перед проверкой"
+    env=dict(os.environ,LOCALAPPDATA=str(data),VIP_VPN_NO_AUTO_UPDATE="1")
+    if suffix:
+        env["VIP_VPN_INSTANCE_SUFFIX"]=suffix
+    else:
+        env.pop("VIP_VPN_INSTANCE_SUFFIX",None)
+    proc=subprocess.Popen([str(exe)],cwd=exe.parent,env=env)
     try:
-        hwnd=until(lambda:find(CLASS,None),10)
+        hwnd=until(lambda:find(cls,None),10)
         pid=t.DWORD()
         getpid(hwnd,c.byref(pid))
         assert pid.value==proc.pid
@@ -61,8 +94,9 @@ def client(exe,data):
 
 @contextlib.contextmanager
 def server(p):
+    core_path=verify_core_hash()
     cfg={"log":{"disabled":True},"inbounds":[{"type":"shadowsocks","listen":"127.0.0.1","listen_port":p,"method":"aes-128-gcm","password":"loopback-only"}],"outbounds":[{"type":"direct"}]}
-    srv=subprocess.Popen([str(root/"core"/"sing-box.exe"),"run","-c","stdin"],stdin=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW)
+    srv=subprocess.Popen([str(core_path),"run","-c","stdin"],stdin=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW)
     try:
         srv.stdin.write(json.dumps(cfg).encode())
         srv.stdin.close()
@@ -155,8 +189,7 @@ def check_connection(hwnd,p,srv,data):
         capture(hwnd,"verified")
         core=list((data/"VIP VPN"/"core").glob("*/sing-box.exe"))
         assert len(core)==1
-        with core[0].open("rb") as f:
-            assert hashlib.file_digest(f,"sha256").hexdigest()=="221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6"
+        assert sha256_file(core[0])==EXPECTED_CORE_SHA256
         log=show(hwnd,111,176)
         assert "Проверка HTTPS прошла" in read(hwnd,176)
         dismiss(hwnd)
@@ -170,7 +203,7 @@ def check_connection(hwnd,p,srv,data):
             print("Последние события изолированного клиента",read(hwnd,176).splitlines()[-3:])
             raise
         for scheme in ("http","socks5h"):
-            result=subprocess.check_output(["curl.exe","--silent","--show-error","--fail","--noproxy","","--max-time","10","--proxy",f"{scheme}://127.0.0.1:{p}","https://www.gstatic.com/generate_204","--write-out","%{response_code}","--output","NUL"],text=True)
+            result=subprocess.check_output([str(CURL_EXE),"--silent","--show-error","--fail","--noproxy","","--max-time","10","--proxy",f"{scheme}://127.0.0.1:{p}","https://www.gstatic.com/generate_204","--write-out","%{response_code}","--output","NUL"],text=True)
             assert result=="204"
             print(scheme,result)
         time.sleep(1.2) # период обновления счётчиков трафика — одна секунда
@@ -219,6 +252,9 @@ def script():
     parser.add_argument("exe",type=pathlib.Path,nargs="?",default=root/"target"/"release"/"vip-vpn.exe")
     parser.add_argument("--rounds",type=int,default=0)
     args=parser.parse_args()
+    os.environ["VIP_VPN_NO_AUTO_UPDATE"]="1"
+    os.environ["VIP_VPN_INSTANCE_SUFFIX"]=QA_INSTANCE_SUFFIX
+    qa.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=qa) as tmp:
         base=pathlib.Path(tmp)
         data=base/"данные"

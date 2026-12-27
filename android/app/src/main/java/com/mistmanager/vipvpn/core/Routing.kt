@@ -206,6 +206,9 @@ sealed class RouteTarget {
             require(n in 1..bits && (bits - n) <= trailing) {
                 "Проверьте маску и начальный адрес сети. Для всего трафика выберите маршрут по умолчанию."
             }
+            require(!ip.isLoopback && !ip.isUnspecified && !ip.isMulticast) {
+                "Нельзя маршрутизировать служебный адрес (loopback, unspecified или multicast)."
+            }
             return Network(ip.toCanonicalString(), n)
         }
     }
@@ -369,6 +372,12 @@ data class RoutingPolicy(
                 put("port", 53)
                 put("action", "hijack-dns")
             })
+            out.add(buildJsonObject {
+                put("inbound", "vpn-in")
+                put("port", 853)
+                put("action", "route")
+                put("outbound", "vip")
+            })
             // Никогда не отправляем адрес собственного адаптера в direct.
             out.add(buildJsonObject {
                 put("inbound", "vpn-in")
@@ -376,6 +385,11 @@ data class RoutingPolicy(
                 put("action", "reject")
             })
         }
+        out.add(buildJsonObject {
+            put("ip_is_private", true)
+            put("action", "route")
+            put("outbound", "direct")
+        })
         if (domains) {
             out.add(buildJsonObject {
                 put("ip_cidr", buildJsonArray {
@@ -394,7 +408,7 @@ data class RoutingPolicy(
                     add(JsonPrimitive("http"))
                     add(JsonPrimitive("tls"))
                 })
-                put("timeout", "300ms")
+                put("timeout", "150ms")
             })
             out.add(buildJsonObject {
                 put("ip_cidr", buildJsonArray {
@@ -405,7 +419,7 @@ data class RoutingPolicy(
                 put("port", 443)
                 put("action", "sniff")
                 put("sniffer", buildJsonArray { add(JsonPrimitive("quic")) })
-                put("timeout", "300ms")
+                put("timeout", "150ms")
             })
         }
 
@@ -423,16 +437,7 @@ data class RoutingPolicy(
                 put("outbound", tag)
             }
 
-        var privateInserted = false
         for ((key, values) in groups) {
-            if (!privateInserted && key.priority >= 3) {
-                out.add(buildJsonObject {
-                    put("ip_is_private", true)
-                    put("action", "route")
-                    put("outbound", "direct")
-                })
-                privateInserted = true
-            }
             if (interactiveTag != null && key.path == RoutePath.Vpn) {
                 out.add(udpRule(interactiveTag, key.field, values))
             }
@@ -440,13 +445,6 @@ data class RoutingPolicy(
                 put(key.field, buildJsonArray { values.forEach { add(JsonPrimitive(it)) } })
                 put("action", "route")
                 put("outbound", key.path.tag)
-            })
-        }
-        if (!privateInserted) {
-            out.add(buildJsonObject {
-                put("ip_is_private", true)
-                put("action", "route")
-                put("outbound", "direct")
             })
         }
         if (interactiveTag != null && default == RoutePath.Vpn) {

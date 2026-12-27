@@ -40,6 +40,7 @@ fun AboutScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
         ) {
             // Sunken gradient header card matching src/ui/views.rs About page
@@ -123,6 +124,7 @@ fun AboutScreen(
                     RetroButton(
                         text = "Импорт конфига (.json)",
                         icon = RetroArt.FOLDER,
+                        enabled = !state.isBusy,
                         fontSize = 11.sp,
                         onClick = actions::onOpenFileImport,
                         modifier = Modifier.weight(1f),

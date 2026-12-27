@@ -246,7 +246,13 @@ fun RoutesScreen(
                     }
                 } else {
                     LazyColumn {
-                        itemsIndexed(filteredIndices, key = { _, idx -> idx }) { _, ruleIdx ->
+                        itemsIndexed(
+                            items = filteredIndices,
+                            key = { _, ruleIdx ->
+                                val r = policy.rules[ruleIdx]
+                                "${r.target.label}|${r.target.display}|${r.path.name}|$ruleIdx"
+                            },
+                        ) { _, ruleIdx ->
                             val r = policy.rules[ruleIdx]
                             val selected = ruleIdx == selectedRuleIndex
                             Row(
@@ -333,10 +339,23 @@ fun RoutesScreen(
                     enabled = hasSelection,
                     fontSize = 11.sp,
                     onClick = {
+                        val posInFiltered = filteredIndices.indexOf(selectedRuleIndex)
                         val list = policy.rules.toMutableList()
                         list.removeAt(selectedRuleIndex)
                         policy = policy.copy(rules = list)
-                        selectedRuleIndex = selectedRuleIndex.coerceAtMost((list.size - 1).coerceAtLeast(0))
+                        val q = searchQuery.trim().lowercase()
+                        val remainingFiltered = list.indices.filter { idx ->
+                            if (q.isEmpty()) true
+                            else {
+                                val r = list[idx]
+                                "${r.path.label} ${r.target.label} ${r.target.display}".lowercase().contains(q)
+                            }
+                        }
+                        selectedRuleIndex = when {
+                            remainingFiltered.isEmpty() -> -1
+                            posInFiltered in remainingFiltered.indices -> remainingFiltered[posInFiltered]
+                            else -> remainingFiltered.last()
+                        }
                     },
                     modifier = Modifier.weight(1f),
                 )

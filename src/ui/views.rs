@@ -209,11 +209,15 @@ impl App {
                     h - 43,
                     w - 309,
                     31,
-                    "F2 — изм.   Del — удал.   Esc — закр.",
+                    &self.staged_update.as_ref().map_or_else(
+                        || "F2 — изм.   Del — удал.   Esc — закр.".to_owned(),
+                        |(ver, _)| format!("Готово обновление {ver}"),
+                    ),
                     2,
                     BLUE,
                 );
             }
+            Page::Update => self.draw_update(d, w, h),
         }
         if !matches!(self.page, Page::Log | Page::Settings) {
             d.line(14, h - 54, w - 28);
@@ -310,5 +314,111 @@ impl App {
                 SUB,
             );
         }
+    }
+
+    fn draw_update(&self, d: &Draw, w: i32, h: i32) {
+        let time_ms = self.forum.time();
+        let (title, subtitle, fraction, indeterminate, pct_text, eta_text, rate_text, hint) =
+            if let Some(dl) = &self.update_dl {
+                let stage = dl.control.stage();
+                let downloaded = dl.control.downloaded();
+                let total = dl.control.total();
+                let via = if dl.via_vpn {
+                    "Через VPN"
+                } else {
+                    "Прямое подключение"
+                };
+                match stage {
+                    crate::update::DownloadStage::CheckingSha => (
+                        format!("Подготовка обновления VIP VPN {}…", dl.version),
+                        "Получение контрольной суммы SHA-256".to_owned(),
+                        0.0,
+                        true,
+                        "—".to_owned(),
+                        format!("Подготовка… ({})", format_transfer(downloaded, total)),
+                        "—".to_owned(),
+                        "Можно отменить в любой момент",
+                    ),
+                    crate::update::DownloadStage::Downloading => {
+                        let frac = if total > 0 {
+                            (downloaded as f64 / total as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let pct = update_percent(downloaded, total);
+                        let rem = total.saturating_sub(downloaded);
+                        (
+                            format!("Загрузка обновления VIP VPN {}", dl.version),
+                            format!("GitHub Releases  •  {via}"),
+                            frac,
+                            false,
+                            format!("{pct}%"),
+                            format!(
+                                "{} ({})",
+                                format_eta(rem, dl.tracker.speed_bps),
+                                format_transfer(downloaded, total)
+                            ),
+                            format_rate(dl.tracker.speed_bps),
+                            "После загрузки будет проверен SHA-256",
+                        )
+                    }
+                    crate::update::DownloadStage::Verifying => (
+                        format!("Проверка обновления VIP VPN {}…", dl.version),
+                        "Сверка контрольной суммы SHA-256".to_owned(),
+                        1.0,
+                        false,
+                        "100%".to_owned(),
+                        format!("Завершено ({})", format_transfer(total, total)),
+                        "—".to_owned(),
+                        "После загрузки будет проверен SHA-256",
+                    ),
+                }
+            } else if let Some((ver, size)) = &self.update_offer {
+                (
+                    format!("Доступна версия VIP VPN {ver}"),
+                    "Подтвердите загрузку обновления".to_owned(),
+                    0.0,
+                    true,
+                    "—".to_owned(),
+                    format!(
+                        "Ожидание подтверждения ({:.2} МБ)",
+                        *size as f64 / (1024.0 * 1024.0)
+                    ),
+                    "—".to_owned(),
+                    "Можно отменить в любой момент",
+                )
+            } else {
+                let via = self.update_check.as_ref().is_some_and(|c| c.via_vpn);
+                (
+                    "Проверка обновлений VIP VPN…".to_owned(),
+                    if via {
+                        "Обращение к GitHub Releases  •  Через VPN".to_owned()
+                    } else {
+                        "Обращение к GitHub Releases".to_owned()
+                    },
+                    0.0,
+                    true,
+                    "—".to_owned(),
+                    "Оценка…".to_owned(),
+                    "—".to_owned(),
+                    "Можно отменить в любой момент",
+                )
+            };
+
+        d.sunken(13, 36, w - 26, 46);
+        d.gradient(15, 38, w - 30, 42, 0xd2e7ff, WHITE);
+        d.logo(22, 43, 32);
+        d.text(64, 42, w - 82, 19, &title, 1, BLUE);
+        d.text(64, 61, w - 82, 17, &subtitle, 2, SUB);
+
+        d.progress_bar(16, 96, w - 74, 19, fraction, indeterminate, time_ms);
+        d.text(w - 50, 96, 38, 19, &pct_text, 0, INK);
+
+        d.text(16, 125, 128, 18, "Осталось времени:", 0, INK);
+        d.text(148, 125, w - 164, 18, &eta_text, 0, INK);
+        d.text(16, 145, 128, 18, "Скорость загрузки:", 0, INK);
+        d.text(148, 145, w - 164, 18, &rate_text, 0, INK);
+
+        d.text(16, h - 43, w - 150, 31, hint, 2, SUB);
     }
 }

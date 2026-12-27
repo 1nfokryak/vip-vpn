@@ -7,10 +7,12 @@ import android.net.IpPrefix
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.os.SystemClock
 import android.system.OsConstants
 import io.nekohasekai.libbox.BridgeOptions
 import io.nekohasekai.libbox.BridgeSession
@@ -39,7 +41,12 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.util.Collections
-import java.util.concurrent.Executors
+import java.util.LinkedHashMap
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class AndroidPlatformInterface(
@@ -50,9 +57,21 @@ class AndroidPlatformInterface(
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val packageManager: PackageManager = context.packageManager
     private val myTunName = AtomicReference<String?>(null)
-    private val dnsExecutor = Executors.newCachedThreadPool { r ->
-        Thread(r, "vip-local-dns").apply { isDaemon = true }
-    }
+    private val dnsExecutor = ThreadPoolExecutor(
+        2,
+        MAX_DNS_THREADS,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(DNS_QUEUE_CAPACITY),
+        { r -> Thread(r, "vip-local-dns").apply { isDaemon = true } },
+    )
+    private val physicalNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
+    private val uidPackagesCache = Collections.synchronizedMap(
+        object : LinkedHashMap<Int, CachedUidPackages>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, CachedUidPackages>?): Boolean =
+                size > UID_CACHE_MAX_SIZE
+        },
+    )
 
     @Volatile
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
@@ -66,29 +85,33 @@ class AndroidPlatformInterface(
         override fun raw(): Boolean = false
 
         override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
-            dnsExecutor.execute {
-                try {
-                    val activeNet = defaultNetwork ?: connectivityManager.activeNetwork
-                    val addresses = if (activeNet != null) {
-                        activeNet.getAllByName(domain)
-                    } else {
-                        InetAddress.getAllByName(domain)
-                    }
-                    val filtered = addresses.filter { addr ->
-                        when (network) {
-                            "ip4" -> addr is Inet4Address
-                            "ip6" -> addr is Inet6Address
-                            else -> true
+            try {
+                dnsExecutor.execute {
+                    try {
+                        val activeNet = currentPhysicalNetwork()
+                        val addresses = if (activeNet != null) {
+                            activeNet.getAllByName(domain)
+                        } else {
+                            InetAddress.getAllByName(domain)
                         }
+                        val filtered = addresses.filter { addr ->
+                            when (network) {
+                                "ip4" -> addr is Inet4Address
+                                "ip6" -> addr is Inet6Address
+                                else -> true
+                            }
+                        }
+                        if (filtered.isEmpty()) {
+                            ctx.errorCode(3) // NXDOMAIN
+                        } else {
+                            ctx.success(filtered.joinToString("\n") { it.hostAddress ?: "" })
+                        }
+                    } catch (_: Exception) {
+                        ctx.errorCode(2) // SERVFAIL
                     }
-                    if (filtered.isEmpty()) {
-                        ctx.errorCode(3) // NXDOMAIN
-                    } else {
-                        ctx.success(filtered.joinToString("\n") { it.hostAddress ?: "" })
-                    }
-                } catch (_: Exception) {
-                    ctx.errorCode(2) // SERVFAIL
                 }
+            } catch (_: RejectedExecutionException) {
+                ctx.errorCode(2) // SERVFAIL
             }
         }
 
@@ -133,15 +156,13 @@ class AndroidPlatformInterface(
 
         val dnsMode = options.dnsMode?.value
         if (dnsMode != Libbox.DNSModeDisabled) {
-            try {
-                options.dnsServerAddress?.forEachString { dns ->
-                    if (dns.isNotBlank()) {
-                        builder.addDnsServer(dns)
-                    }
-                }
+            val servers = try {
+                options.dnsServerAddress.toStringList().filter(String::isNotBlank)
             } catch (_: Exception) {
-                // Keep TUN creation resilient if sing-box reports no DNS servers
+                throw IllegalStateException("Ядро не передало DNS для VPN.")
             }
+            check(servers.isNotEmpty()) { "Отсутствует DNS для VPN." }
+            servers.forEach { builder.addDnsServer(it) }
         }
 
         if (options.autoRoute) {
@@ -255,7 +276,15 @@ class AndroidPlatformInterface(
             }
             if (uid != Process.INVALID_UID && uid >= 0) {
                 owner.userId = uid
-                val packages = packageManager.getPackagesForUid(uid)?.toList().orEmpty()
+                val now = SystemClock.elapsedRealtime()
+                val cached = uidPackagesCache[uid]
+                val packages = if (cached != null && now - cached.updatedAtMs < UID_CACHE_TTL_MS) {
+                    cached.packages
+                } else {
+                    val resolved = packageManager.getPackagesForUid(uid)?.toList().orEmpty()
+                    uidPackagesCache[uid] = CachedUidPackages(resolved, now)
+                    resolved
+                }
                 if (packages.isNotEmpty()) {
                     owner.setAndroidPackageNames(ListStringIterator(packages))
                     owner.processPath = packages.first()
@@ -267,39 +296,139 @@ class AndroidPlatformInterface(
         return owner
     }
 
+    private fun isPhysicalCaps(caps: NetworkCapabilities?): Boolean =
+        caps != null &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+
+    private fun networkScore(network: Network, caps: NetworkCapabilities): Int {
+        var score = 0
+        if (network == connectivityManager.activeNetwork) score += 100
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 40
+        score += when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 30
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 20
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 10
+            else -> 5
+        }
+        return score
+    }
+
+    private fun pickBestPhysicalNetwork(): Pair<Network, NetworkCapabilities>? {
+        var best: Pair<Network, NetworkCapabilities>? = null
+        var bestScore = Int.MIN_VALUE
+        for ((net, caps) in physicalNetworks) {
+            if (!isPhysicalCaps(caps)) continue
+            val s = networkScore(net, caps)
+            if (s > bestScore) {
+                bestScore = s
+                best = net to caps
+            }
+        }
+        if (best != null) return best
+        val active = connectivityManager.activeNetwork
+        if (active != null) {
+            val activeCaps = connectivityManager.getNetworkCapabilities(active)
+            if (isPhysicalCaps(activeCaps)) {
+                return active to activeCaps!!
+            }
+        }
+        @Suppress("DEPRECATION")
+        val all = runCatching { connectivityManager.allNetworks }.getOrNull() ?: return null
+        for (net in all) {
+            val caps = connectivityManager.getNetworkCapabilities(net)
+            if (!isPhysicalCaps(caps)) continue
+            val s = networkScore(net, caps!!)
+            if (s > bestScore) {
+                bestScore = s
+                best = net to caps
+            }
+        }
+        return best
+    }
+
+    private fun currentPhysicalNetwork(): Network? {
+        val current = defaultNetwork
+        if (current != null && isPhysicalCaps(connectivityManager.getNetworkCapabilities(current))) {
+            return current
+        }
+        return pickBestPhysicalNetwork()?.first
+    }
+
+    private fun applyUnderlyingNetwork(network: Network?) {
+        val service = vpnService ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            runCatching {
+                service.setUnderlyingNetworks(if (network != null) arrayOf(network) else emptyArray())
+            }
+        }
+    }
+
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         stopMonitorLocked()
+        physicalNetworks.clear()
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                defaultNetwork = network
-                updateListener(network, listener)
+                val caps = connectivityManager.getNetworkCapabilities(network) ?: return
+                if (!isPhysicalCaps(caps)) return
+                physicalNetworks[network] = caps
+                refreshBestNetwork(listener)
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                defaultNetwork = network
-                updateListener(network, listener, caps)
+                if (!isPhysicalCaps(caps)) {
+                    physicalNetworks.remove(network)
+                    if (defaultNetwork == network) refreshBestNetwork(listener)
+                    return
+                }
+                physicalNetworks[network] = caps
+                refreshBestNetwork(listener)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                defaultNetwork = network
-                updateListener(network, listener, linkProperties = linkProperties)
+                val caps = connectivityManager.getNetworkCapabilities(network) ?: return
+                if (!isPhysicalCaps(caps)) return
+                physicalNetworks[network] = caps
+                if (defaultNetwork == network) {
+                    updateListener(network, listener, caps = caps, linkProperties = linkProperties)
+                } else {
+                    refreshBestNetwork(listener)
+                }
             }
 
             override fun onLost(network: Network) {
+                physicalNetworks.remove(network)
                 if (defaultNetwork == network) {
-                    defaultNetwork = null
-                    listener.updateDefaultInterface("", -1, false, false)
+                    refreshBestNetwork(listener)
                 }
             }
         }
         defaultNetworkCallback = callback
-        connectivityManager.registerDefaultNetworkCallback(callback)
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        connectivityManager.registerNetworkCallback(request, callback)
 
-        val current = connectivityManager.activeNetwork
-        if (current != null) {
-            defaultNetwork = current
-            updateListener(current, listener)
+        refreshBestNetwork(listener)
+    }
+
+    private fun refreshBestNetwork(listener: InterfaceUpdateListener) {
+        val best = pickBestPhysicalNetwork()
+        if (best == null) {
+            defaultNetwork = null
+            applyUnderlyingNetwork(null)
+            listener.updateDefaultInterface("", -1, false, false)
+            return
         }
+        val (network, caps) = best
+        val changed = defaultNetwork != network
+        defaultNetwork = network
+        if (changed) {
+            applyUnderlyingNetwork(network)
+        }
+        updateListener(network, listener, caps = caps)
     }
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
@@ -307,6 +436,7 @@ class AndroidPlatformInterface(
     }
 
     private fun stopMonitorLocked() {
+        physicalNetworks.clear()
         val cb = defaultNetworkCallback ?: return
         defaultNetworkCallback = null
         try {
@@ -322,6 +452,7 @@ class AndroidPlatformInterface(
         caps: NetworkCapabilities? = connectivityManager.getNetworkCapabilities(network),
         linkProperties: LinkProperties? = connectivityManager.getLinkProperties(network),
     ) {
+        if (!isPhysicalCaps(caps)) return
         val ifName = linkProperties?.interfaceName ?: return
         if (ifName.isEmpty() || ifName == myTunName.get()) return
         val ifIndex = try {
@@ -338,14 +469,21 @@ class AndroidPlatformInterface(
     override fun getInterfaces(): NetworkInterfaceIterator {
         val result = ArrayList<LibboxNetworkInterface>()
         val ownTun = myTunName.get()
+        val vpnIfNames = HashSet<String>()
         val networksByName = HashMap<String, Pair<LinkProperties, NetworkCapabilities?>>()
         try {
             @Suppress("DEPRECATION")
             for (net in connectivityManager.allNetworks) {
                 val lp = connectivityManager.getLinkProperties(net) ?: continue
                 val name = lp.interfaceName ?: continue
-                if (name == ownTun) continue
                 val caps = connectivityManager.getNetworkCapabilities(net)
+                val isVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true ||
+                    caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == false
+                if (isVpn) {
+                    vpnIfNames.add(name)
+                    continue
+                }
+                if (name == ownTun) continue
                 networksByName[name] = lp to caps
             }
         } catch (_: Exception) {
@@ -360,7 +498,7 @@ class AndroidPlatformInterface(
 
         for (sysIf in sysInterfaces) {
             val name = sysIf.name ?: continue
-            if (name == ownTun) continue
+            if (name == ownTun || name in vpnIfNames) continue
             val (lp, caps) = networksByName[name] ?: (null to null)
 
             val addresses = ArrayList<String>()
@@ -493,7 +631,20 @@ class AndroidPlatformInterface(
     fun shutdown() {
         stopMonitorLocked()
         closeTun()
+        uidPackagesCache.clear()
         dnsExecutor.shutdownNow()
+    }
+
+    private data class CachedUidPackages(
+        val packages: List<String>,
+        val updatedAtMs: Long,
+    )
+
+    companion object {
+        private const val MAX_DNS_THREADS = 8
+        private const val DNS_QUEUE_CAPACITY = 64
+        private const val UID_CACHE_MAX_SIZE = 256
+        private const val UID_CACHE_TTL_MS = 30_000L
     }
 }
 

@@ -1,6 +1,6 @@
-# VIP VPN by mistmanager 1.3.0
+# VIP VPN by mistmanager 1.3.4
 
-Клиент для Windows x64. Интерфейс и управление написаны на Rust с Win32. Сетевой процесс — sing-box 1.14.11. Для подключения нужен собственный сервер или действующий ключ. Клиент не разворачивает сервер и не выдаёт подписок.
+Клиент для Windows x64 и Android. Версия для Windows написана на Rust с Win32 и использует отдельное ядро sing-box 1.14.11. Клиент для Android написан на Kotlin / Jetpack Compose и использует встроенную библиотеку `libbox.aar`. Для подключения нужен собственный сервер или действующий ключ. Клиент не разворачивает сервер и не выдаёт подписок.
 
 ## Запуск
 
@@ -76,7 +76,21 @@ F2 в списке открывает редактирование. Чтобы �
 
 ## Сборка из исходников
 
-Нужны Rust для x86_64-pc-windows-msvc, MSVC Build Tools и Windows SDK. В корне выполните `powershell -File tools/package.ps1`. Для сборки только EXE с уже подготовленным ядром используйте `cargo build --locked --release --features standalone`. При отсутствии ядра скрипт загрузит архив SagerNet и сверит SHA-256. Сборка появится в dist. Для полного набора тестов с сетевой проверкой выполните `cargo test --locked --release --all-features -- --include-ignored`. Закройте другие копии VIP VPN и выполните `python tools/loopback.py --rounds 30`. Для этой проверки нужны Python с Pillow и curl.exe. Скрипт запускает отдельную копию с временной папкой профилей, проверяет окна, сохранение настроек и связь через локальный сервер. Дополнительные сценарии запускаются командами `python tools/routes.py` и `python tools/reserve.py`.
+### Windows x64
+
+Нужны Rust для `x86_64-pc-windows-msvc`, MSVC Build Tools и Windows SDK. В корне выполните `powershell -File tools/package.ps1` (поддерживаются флаги `-Offline` и `-SkipBuild`). При отсутствии ядра скрипт скачает архив SagerNet по TLS 1.2 и сверит SHA-256. Во время сборки `build.rs` повторно проверяет SHA-256 `core/sing-box.exe` перед встраиванием в EXE. Готовые файлы и контрольные суммы сохраняются в `dist/` и `dist/release-<версия>/` (существующие Android APK не перезаписываются).
+
+Для сборки только EXE с уже подготовленным ядром выполните `cargo build --locked --release --features standalone`. Для полного набора тестов с сетевой проверкой выполните `cargo test --locked --release --all-features -- --include-ignored`.
+
+Изолированные проверки GUI и локального прокси (`python tools/loopback.py --rounds 30`, `python tools/routes.py --picker`, `python tools/reserve.py`, `python tools/throughput.py --baseline <old.exe> --candidate <new.exe>`) требуют Python с Pillow и `curl.exe`. Они запускают отдельную копию с временной папкой профилей, `VIP_VPN_INSTANCE_SUFFIX=qa` и `VIP_VPN_NO_AUTO_UPDATE=1`, не затрагивая работающий клиент пользователя.
+
+### Android (APK)
+
+Нужны JDK 17 и Android SDK (`compileSdk 35`, `buildTools 35.0.1`), а также `android/app/libs/libbox.aar`. Перед `preBuild` задача Gradle `verifyLibboxHash` сверяет SHA-256 `libbox.aar`. Отладочная сборка и тесты запускаются из каталога `android/`:
+
+- `.\gradlew.bat testDebugUnitTest assembleDebug`
+
+Релизная сборка (`assembleRelease`, `bundleRelease`, `signReleaseBundle`) требует настроенной подписи в `android/keystore/keystore.properties`; без неё задача завершится ошибкой. Для подготовки телефона используется `python android/tools/provision_phone.py --host <ssh-alias>` (или переменная окружения `VIP_VPN_SSH_HOST`). По умолчанию выполняется только чтение (`--dry-run`); перед `adb install` скрипт проверяет `.sha256` выбранного APK.
 
 ## Компоненты
 

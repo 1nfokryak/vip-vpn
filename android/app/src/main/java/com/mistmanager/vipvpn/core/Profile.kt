@@ -434,8 +434,11 @@ internal data class ParsedUrl(
     }
 }
 
-internal fun decodeFormComponent(s: String): String =
-    percentDecodeBytes(s.replace('+', ' '))
+internal fun decodeFormComponent(s: String): String {
+    val decoded = percentDecodeBytes(s.replace('+', ' '))
+    require(!decoded.hasControlChars()) { "В ключе есть управляющие символы." }
+    return decoded
+}
 
 internal fun percentDecode(s: String): String {
     val bytes = percentDecodeToBytes(s)
@@ -580,9 +583,13 @@ internal fun parseUrl(raw: String): ParsedUrl? {
     val port: Int? = if (portStr != null) {
         if (!portStr.all { it in '0'..'9' }) return null
         val n = portStr.toIntOrNull() ?: return null
-        if (n !in 0..65535) return null
+        if (n !in 1..65535) return null
         n
     } else null
+
+    if (path.hasControlChars() || query?.hasControlChars() == true) {
+        return null
+    }
 
     val normalizedHost = if (isIpv6) {
         host
@@ -652,6 +659,14 @@ data class Endpoint(
             throw IllegalArgumentException(
                 "Защита отклонила профиль. $warning\n\nПроверьте параметры сервера. Для совместимости можно снять строгую проверку в настройках."
             )
+        }
+        if (strict && protocol == "VMess") {
+            val aid = (outbound["alter_id"] as? JsonPrimitive)?.longOrNull ?: 0L
+            if (aid > 0L) {
+                throw IllegalArgumentException(
+                    "Защита отклонила профиль. VMess с alter_id > 0 небезопасен. Используйте alter_id = 0 или снимите строгую проверку в настройках."
+                )
+            }
         }
     }
 
@@ -954,6 +969,9 @@ object ProfileParser {
                     ob["transport"] = buildJsonObject {
                         put("type", "grpc")
                         put("service_name", serviceName)
+                        put("idle_timeout", "15s")
+                        put("ping_timeout", "10s")
+                        put("permit_without_stream", false)
                     }
                 }
                 "http", "h2" -> {
@@ -1013,7 +1031,9 @@ object ProfileParser {
                     put("short_id", sid)
                 }
             }
-            if ((sec == "reality" || fp.isNotEmpty()) && protocol !in setOf("TUIC", "Hysteria 2")) {
+            if ((sec == "reality" || fp.isNotEmpty() || protocol in setOf("VLESS", "Trojan", "VMess")) &&
+                protocol !in setOf("TUIC", "Hysteria 2")
+            ) {
                 tls["utls"] = buildJsonObject {
                     put("enabled", true)
                     put("fingerprint", p.first(arrayOf("fp"), "chrome"))
@@ -1277,7 +1297,9 @@ data class ManualProfileForm(
         sb.append(withPort(cleanHost, cleanPort))
         if (kind in setOf(0, 1, 2, 6, 7, 8)) {
             val tls = if (kind == 0 || kind == 8) {
-                arrayOf("tls", "reality", "none")[security]
+                val secNames = arrayOf("tls", "reality", "none")
+                require(security in secNames.indices) { "Неизвестный режим TLS." }
+                secNames[security]
             } else {
                 "tls"
             }
@@ -1292,7 +1314,11 @@ data class ManualProfileForm(
                 sb.append("&flow=xtls-rprx-vision")
             }
             if (kind in setOf(0, 2, 8) && transport != 0) {
-                val trName = arrayOf("tcp", "ws", "grpc", "httpupgrade")[transport]
+                val trNames = arrayOf("tcp", "ws", "grpc", "httpupgrade")
+                require(transport in trNames.indices) {
+                    "Транспорт не поддерживается. Доступны TCP, WS, gRPC, HTTP и HTTPUpgrade."
+                }
+                val trName = trNames[transport]
                 sb.append("&type=").append(trName)
                     .append("&path=").append(percentEncodeNonAlphanumeric(path))
                     .append("&host=").append(percentEncodeNonAlphanumeric(header.trim()))

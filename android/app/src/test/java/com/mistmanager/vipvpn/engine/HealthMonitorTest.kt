@@ -1,16 +1,21 @@
 package com.mistmanager.vipvpn.engine
 
 import com.mistmanager.vipvpn.core.Settings
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -67,12 +72,16 @@ class HealthMonitorTest {
                     val response = when {
                         reqLine.startsWith("PUT /proxies/") ->
                             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        reqLine.startsWith("GET /version") -> {
+                            val json = """{"version":"sing-box 1.14.11"}"""
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.length}\r\nConnection: close\r\n\r\n$json"
+                        }
                         reqLine.startsWith("GET /connections") -> {
                             val json = """{"downloadTotal":1234,"uploadTotal":567}"""
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.length}\r\nConnection: close\r\n\r\n$json"
                         }
                         reqLine.startsWith("GET /dns/query") -> {
-                            val json = """{"Status":0,"Answer":[{"data":"142.250.1.1"}]}"""
+                            val json = """{"Status":0,"TC":false,"Answer":[{"type":1,"data":"142.250.1.1"}]}"""
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.length}\r\nConnection: close\r\n\r\n$json"
                         }
                         else -> "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -85,6 +94,9 @@ class HealthMonitorTest {
 
         try {
             val api = ClashApiClient()
+            assertTrue(api.ready(port, "test-secret"))
+            assertTrue(received.single().startsWith("GET /version "))
+            assertTrue(received.single().contains("Bearer test-secret"))
             api.select(port, "test-secret", "link-1")
             assertEquals(1234L to 567L, api.stats(port, "test-secret"))
             assertTrue(api.checkDns(port, "test-secret", Settings(probe = "https://www.gstatic.com/generate_204")))
@@ -211,5 +223,137 @@ class HealthMonitorTest {
         assertTrue(events.any { it is HealthEvent.Degraded })
         assertTrue(events.any { it is HealthEvent.Alert })
         assertEquals(HealthMonitor.CONFIRM_INTERVAL_MS, monitor.nextDelayMs())
+    }
+
+    @Test
+    fun hasIpv4AnswerRejectsCnameTruncatedAndInvalidAddresses() {
+        fun parse(raw: String) = Json.parseToJsonElement(raw).jsonObject
+        assertTrue(ClashApiClient.hasIpv4Answer(parse("""{"Status":0,"TC":false,"Answer":[{"type":5,"data":"alias.example."},{"type":1,"data":"192.0.2.1"}]}""")))
+        assertFalse(ClashApiClient.hasIpv4Answer(parse("""{"Status":0,"TC":false,"Answer":[{"type":5,"data":"alias.example."}]}""")))
+        assertFalse(ClashApiClient.hasIpv4Answer(parse("""{"Status":0,"TC":true,"Answer":[{"type":1,"data":"192.0.2.1"}]}""")))
+        assertFalse(ClashApiClient.hasIpv4Answer(parse("""{"Status":0,"TC":false,"Answer":[{"type":1,"data":"0.0.0.0"}]}""")))
+        assertFalse(ClashApiClient.hasIpv4Answer(parse("""{"Status":0,"TC":false,"Answer":[{"type":1,"data":"224.0.0.1"}]}""")))
+        assertFalse(ClashApiClient.hasIpv4Answer(parse("""{"Status":0,"TC":false,"Answer":[{"type":1,"data":"255.255.255.255"}]}""")))
+    }
+
+    @Test
+    fun readHttpHeaderBlockHandlesBareLfWithoutPrematureTermination() {
+        val raw = "HTTP/1.1 200 OK\nProxy-Agent: test\n\nEXTRA"
+        val input = ByteArrayInputStream(raw.toByteArray(Charsets.ISO_8859_1))
+        val headers = ClashApiClient.readHttpHeaderBlock(input, 4096)
+        assertEquals("HTTP/1.1 200 OK\nProxy-Agent: test\n\n", headers)
+        assertEquals(200, ClashApiClient.parseStatusCode(headers))
+        assertEquals("EXTRA", String(input.readBytes(), Charsets.ISO_8859_1))
+    }
+
+    @Test
+    fun nextTrafficDeltaAndStreamTrafficProduceCumulativeTotals() {
+        val valid = ByteArrayInputStream("{\"down\":57,\"up\":17}\n".toByteArray(Charsets.UTF_8))
+        assertEquals(57L to 17L, ClashApiClient.nextTrafficDelta(valid))
+        for (bad in listOf("", "{\"down\":1,\"up\":2}", "{\"down\":-1,\"up\":2}\n", "{\"down\":42}\n", "0".repeat(300))) {
+            assertNull(ClashApiClient.nextTrafficDelta(ByteArrayInputStream(bad.toByteArray(Charsets.UTF_8))))
+        }
+
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val running = AtomicBoolean(true)
+        val t = thread(isDaemon = true) {
+            for ((expectedPrefix, body) in listOf(
+                "GET /connections " to """{"downloadTotal":100,"uploadTotal":200}""",
+                "GET /traffic " to "{\"down\":10,\"up\":5}\n{\"down\":20,\"up\":15}\n",
+            )) {
+                val s = try {
+                    server.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                s.use { sock ->
+                    val r = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                    val line = r.readLine().orEmpty()
+                    assertTrue("Expected $expectedPrefix, got $line", line.startsWith(expectedPrefix))
+                    while (true) {
+                        val h = r.readLine() ?: break
+                        if (h.isEmpty()) break
+                    }
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                    sock.getOutputStream().flush()
+                }
+            }
+            running.set(false)
+        }
+        try {
+            val samples = mutableListOf<Pair<Long, Long>>()
+            ClashApiClient().streamTraffic(port, "sec", isCancelled = { false }) { d, u ->
+                samples.add(d to u)
+            }
+            assertEquals(listOf(100L to 200L, 110L to 205L, 130L to 220L), samples)
+        } finally {
+            server.close()
+            t.join(2_000)
+        }
+    }
+
+    @Test
+    fun pendingProbeWaitWithTriggersLazyBackupOnlyWhenSlow() {
+        val q = LinkedBlockingQueue<Result<Long>>(1)
+        q.offer(Result.success(42L))
+        var fakeNow = 0L
+        val fast = PendingProbe(q, startedMs = 0L, timeoutMs = 2_000L, clockMs = { fakeNow })
+        val res = fast.waitWith(isCancelled = { false }, afterMs = 100L) {
+            throw AssertionError("Backup should not start for fast probe")
+        }
+        assertEquals(42L, res)
+
+        val slowQ = LinkedBlockingQueue<Result<Long>>(1)
+        var slowNow = 0L
+        var triggered = false
+        val slow = PendingProbe(slowQ, startedMs = 0L, timeoutMs = 2_000L, clockMs = {
+            val cur = slowNow
+            slowNow += 150L
+            cur
+        })
+        val slowRes = slow.waitWith(isCancelled = { false }, afterMs = 100L) {
+            triggered = true
+            slowQ.offer(Result.success(2_400L))
+        }
+        assertTrue(triggered)
+        assertEquals(2_400L, slowRes)
+    }
+
+    @Test
+    fun healthMonitorScreenOffBackoffAndUnresponsiveDetection() {
+        var fakeNow = 0L
+        var interactive = false
+        val link0 = PlanLink("link-0", reserve = false, retryNote = null, outbound = JsonObject(emptyMap()))
+        val plan = ConnectionPlan(listOf(link0))
+        val ports = EnginePorts(20808, 1, 1, "sec", "tok")
+        val monitor = HealthMonitor(
+            api = ClashApiClient(),
+            plan = plan,
+            settings = Settings(),
+            ports = ports,
+            tun = false,
+            isCancelled = { false },
+            clockMs = { fakeNow },
+            isScreenInteractive = { interactive },
+            onEvent = {},
+        )
+        assertFalse(monitor.unresponsive())
+        // Failures >= 2 + unreachable API twice -> unresponsive()
+        fakeNow = HealthMonitor.REGULAR_INTERVAL_MS
+        monitor.poll(0) // failure 1 -> checkApi resets apiFailures = 0
+        assertFalse(monitor.unresponsive())
+        fakeNow += HealthMonitor.CONFIRM_INTERVAL_MS
+        monitor.poll(0) // failure 2 -> apiFailures = 1
+        assertFalse(monitor.unresponsive())
+        fakeNow += 10_000L
+        monitor.poll(0) // failure 3 -> apiFailures = 2
+        assertTrue(monitor.unresponsive())
+
+        // Schedule immediate check wakes immediately
+        monitor.scheduleImmediateCheck()
+        assertEquals(0L, monitor.nextDelayMs())
+        interactive = true
     }
 }

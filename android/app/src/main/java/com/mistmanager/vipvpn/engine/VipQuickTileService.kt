@@ -13,8 +13,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class VipQuickTileService : TileService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -38,11 +40,28 @@ class VipQuickTileService : TileService() {
         super.onStopListening()
     }
 
+    override fun onDestroy() {
+        collectJob?.cancel()
+        collectJob = null
+        scope.cancel()
+        super.onDestroy()
+    }
+
     override fun onClick() {
         super.onClick()
+        if (isLocked) {
+            unlockAndRun { handleToggle() }
+        } else {
+            handleToggle()
+        }
+    }
+
+    private fun handleToggle() {
         val status = VpnEngineBus.status.value
         if (status is VpnStatus.Paused) {
-            ContextCompat.startForegroundService(this, VipVpnService.resumeIntent(this))
+            runCatching {
+                ContextCompat.startForegroundService(this, VipVpnService.resumeIntent(this))
+            }
             return
         }
         val active = status is VpnStatus.Connected ||
@@ -50,7 +69,9 @@ class VipQuickTileService : TileService() {
             status is VpnStatus.Degraded
 
         if (active) {
-            startService(VipVpnService.stopIntent(this))
+            runCatching {
+                startService(VipVpnService.stopIntent(this))
+            }
             return
         }
 
@@ -59,25 +80,36 @@ class VipQuickTileService : TileService() {
             val openMain = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startActivityAndCollapse(
-                    android.app.PendingIntent.getActivity(
-                        this,
-                        0,
-                        openMain,
-                        android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
-                    ),
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(openMain)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startActivityAndCollapse(
+                        android.app.PendingIntent.getActivity(
+                            this,
+                            0,
+                            openMain,
+                            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+                        ),
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    startActivityAndCollapse(openMain)
+                }
             }
             return
         }
 
         val app = application as? VipVpnApp
-        val selected = runCatching { app?.store?.loadState()?.selected ?: 0 }.getOrDefault(0)
-        ContextCompat.startForegroundService(this, VipVpnService.startIntent(this, selected))
+        scope.launch {
+            val selected = withContext(Dispatchers.IO) {
+                runCatching { app?.store?.loadState()?.selected ?: 0 }.getOrDefault(0)
+            }
+            runCatching {
+                ContextCompat.startForegroundService(
+                    this@VipQuickTileService,
+                    VipVpnService.startIntent(this@VipQuickTileService, selected),
+                )
+            }
+        }
     }
 
     private fun updateTile(status: VpnStatus, text: String) {

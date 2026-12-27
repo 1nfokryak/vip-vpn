@@ -50,6 +50,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @Composable
 fun QrScannerDialog(
@@ -110,9 +111,15 @@ fun QrScannerDialog(
                     }
                 }
                 val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
+                val disposed = remember { AtomicBoolean(false) }
+                val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
 
                 DisposableEffect(Unit) {
                     onDispose {
+                        disposed.set(true)
+                        cameraProviderRef.getAndSet(null)?.let { provider ->
+                            runCatching { provider.unbindAll() }
+                        }
                         executor.shutdown()
                     }
                 }
@@ -123,8 +130,14 @@ fun QrScannerDialog(
                         val previewView = PreviewView(ctx)
                         val providerFuture = ProcessCameraProvider.getInstance(ctx)
                         providerFuture.addListener({
+                            if (disposed.get()) return@addListener
                             try {
                                 val provider = providerFuture.get()
+                                if (disposed.get()) {
+                                    runCatching { provider.unbindAll() }
+                                    return@addListener
+                                }
+                                cameraProviderRef.set(provider)
                                 val preview = Preview.Builder().build().also {
                                     it.setSurfaceProvider(previewView.surfaceProvider)
                                 }
@@ -133,7 +146,7 @@ fun QrScannerDialog(
                                     .build()
                                     .also { imageAnalysis ->
                                         imageAnalysis.setAnalyzer(executor) { proxy ->
-                                            if (handled.get()) {
+                                            if (handled.get() || disposed.get()) {
                                                 proxy.close()
                                                 return@setAnalyzer
                                             }
@@ -141,22 +154,10 @@ fun QrScannerDialog(
                                             proxy.close()
                                             if (!decoded.isNullOrBlank() && handled.compareAndSet(false, true)) {
                                                 mainExecutor.execute {
+                                                    if (disposed.get()) return@execute
                                                     val trimmed = decoded.trim()
-                                                    val err = actions.onAddProfileFromKey(trimmed, "")
-                                                    if (err == null) {
-                                                        onDismiss()
-                                                    } else {
-                                                        actions.onOpenDialog(
-                                                            ActiveDialog.AddProfile(
-                                                                initialTab = if (trimmed.startsWith("https://")) {
-                                                                    AddTab.Subscription
-                                                                } else {
-                                                                    AddTab.Paste
-                                                                },
-                                                                prefillText = trimmed,
-                                                            ),
-                                                        )
-                                                    }
+                                                    onDismiss()
+                                                    actions.onHandleIncomingImport(trimmed)
                                                 }
                                             }
                                         }
@@ -170,7 +171,9 @@ fun QrScannerDialog(
                                 )
                             } catch (t: Throwable) {
                                 mainExecutor.execute {
-                                    statusMessage = "Не удалось открыть камеру: ${t.localizedMessage ?: "ошибка"}"
+                                    if (!disposed.get()) {
+                                        statusMessage = "Не удалось открыть камеру: ${t.localizedMessage ?: "ошибка"}"
+                                    }
                                 }
                             }
                         }, mainExecutor)
