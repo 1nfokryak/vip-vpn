@@ -1,10 +1,16 @@
 # Keep libbox & Go runtime bindings intact for JNI reflection calls
 -keep class io.nekohasekai.libbox.** { *; }
--keepinterface io.nekohasekai.libbox.** { *; }
+-keep interface io.nekohasekai.libbox.** { *; }
 -keep class go.** { *; }
--keepinterface go.** { *; }
+-keep interface go.** { *; }
 -dontwarn io.nekohasekai.libbox.**
 -dontwarn go.**
+
+# Keep Kotlin callbacks invoked from libbox via Go/JNI
+-keep class com.mistmanager.vipvpn.engine.AndroidPlatformInterface** { *; }
+-keep class com.mistmanager.vipvpn.engine.AndroidPlatformInterface$* { *; }
+-keep class com.mistmanager.vipvpn.engine.VipCommandServerHandler { *; }
+-keep class com.mistmanager.vipvpn.engine.ListStringIterator { *; }
 
 # Keep VIP VPN core models & serialization metadata
 -keep class com.mistmanager.vipvpn.core.** { *; }
@@ -29,5 +35,7 @@
 -keep public class com.mistmanager.vipvpn.engine.VipVpnService { *; }
 -keep public class com.mistmanager.vipvpn.engine.VipQuickTileService { *; }
 
-# Suppress optional CameraX / ZXing warnings if minification is ever enabled
+# Keep CameraX classes instantiated via reflection and suppress optional ZXing warnings
+-keep class androidx.camera.** { *; }
+-dontwarn androidx.camera.**
 -dontwarn com.google.zxing.**

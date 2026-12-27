@@ -148,7 +148,32 @@ data class AppState(
 
     fun applyBundle(bundle: ConfigBundle): Pair<AppState, Int> {
         bundle.settings.validate()
-        var next = copy(settings = bundle.settings)
+        // Выбор доверенного резерва принадлежит владельцу устройства.
+        // Импортируемый файл не может назначить свой ключ или снять ранее включённую защиту.
+        val keepLocalAutoPause = !bundle.settings.autoPause && bundle.settings.autoPausePackages.isEmpty()
+        val nextNetworkLock = settings.networkLock || bundle.settings.networkLock
+        val nextMode = if (nextNetworkLock && settings.mode == VpnMode.Tun) {
+            VpnMode.Tun
+        } else {
+            bundle.settings.mode
+        }
+        val nextSettings = bundle.settings.copy(
+            mode = nextMode,
+            strict = settings.strict || bundle.settings.strict,
+            secureDns = settings.secureDns || bundle.settings.secureDns,
+            networkLock = nextNetworkLock,
+            reserve = settings.reserve,
+            autoPause = if (keepLocalAutoPause) settings.autoPause else bundle.settings.autoPause,
+            autoPausePackages = if (keepLocalAutoPause) {
+                settings.autoPausePackages
+            } else {
+                bundle.settings.autoPausePackages
+            },
+        )
+        for (p in bundle.profiles) {
+            ProfileParser.parse(p.key).checkSecurity(nextSettings.strict)
+        }
+        var next = copy(settings = nextSettings)
         val added = if (bundle.profiles.isEmpty()) {
             0
         } else {
@@ -292,17 +317,15 @@ object BundleCodec {
         }
         bundle.settings.validate()
         require(bundle.profiles.size <= MAX_PROFILES) { "Допускается до $MAX_PROFILES профилей." }
-        for (p in bundle.profiles) {
-            val endpoint = ProfileParser.parse(p.key)
-            endpoint.checkSecurity(bundle.settings.strict)
+        val sanitizedProfiles = bundle.profiles.map { p ->
+            val sanitized = ProfileParser.createProfile(p.key, p.name)
+            ProfileParser.parse(sanitized.key).checkSecurity(bundle.settings.strict)
+            sanitized
         }
-        val target = bundle.settings.reserveBytes()
-        val validReserve = target != null && bundle.profiles.any { it.identity().contentEquals(target) }
-        return if (target != null && !validReserve) {
-            bundle.copy(settings = bundle.settings.copy(reserve = null))
-        } else {
-            bundle
-        }
+        return bundle.copy(
+            settings = bundle.settings.copy(reserve = null),
+            profiles = sanitizedProfiles,
+        )
     }
 
     fun encodeState(state: AppState): String = compactJson.encodeToString(state)

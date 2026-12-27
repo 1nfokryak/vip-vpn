@@ -116,7 +116,7 @@ fn has_ipv4_answer(answer: &Value) -> bool {
 fn dns_server(ip: &str, tag: &str, secure: bool) -> Value {
     if !secure {
         return if tag == "bootstrap" {
-            json!({"type":"local","tag":tag})
+            json!({"type":"udp","tag":tag,"server":ip})
         } else {
             json!({"type":"tcp","tag":tag,"server":ip})
         };
@@ -206,7 +206,7 @@ impl Control {
         if tun {
             inbound.push(
                 json!({"type":"tun","tag":"vpn-in","interface_name":"VIP-VPN",
-                "address":["172.30.250.1/30"],"mtu":settings.mtu,
+                "address":["172.30.250.1/30","fdfe:dcba:9876::1/126"],"mtu":settings.mtu,
                 "auto_route":true,"strict_route":true,"dns_mode":"hijack","stack":"gvisor"}),
             );
         }

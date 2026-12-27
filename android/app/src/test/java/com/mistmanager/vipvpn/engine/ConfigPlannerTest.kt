@@ -118,12 +118,21 @@ class ConfigPlannerTest {
         assertEquals(1400, tun["mtu"]!!.jsonPrimitive.intOrNull)
         assertEquals(true, tun["auto_route"]!!.jsonPrimitive.booleanOrNull)
         assertEquals(true, tun["strict_route"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals(
+            listOf("172.30.250.1/30", "fdfe:dcba:9876::1/126"),
+            tun["address"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertNull(inbounds["local"])
 
-        // Health inbound auth + reject rule + app-vpn unconditional route before user rules
+        // Health inbound auth + reject rule + app-vpn auth + reject before user rules
         val appVpn = inbounds["app-vpn"]!!.jsonObject
         assertEquals("http", appVpn["type"]!!.jsonPrimitive.content)
         assertEquals("127.0.0.1", appVpn["listen"]!!.jsonPrimitive.content)
         assertEquals(20811, appVpn["listen_port"]!!.jsonPrimitive.intOrNull)
+        val appUsers = appVpn["users"]!!.jsonArray
+        assertEquals(1, appUsers.size)
+        assertEquals("app", appUsers[0].jsonObject["username"]!!.jsonPrimitive.content)
+        assertEquals(testPorts.probeToken, appUsers[0].jsonObject["password"]!!.jsonPrimitive.content)
 
         val rules = cfg["route"]!!.jsonObject["rules"]!!.jsonArray
         assertEquals("health", rules[0].jsonObject["inbound"]!!.jsonPrimitive.content)
@@ -132,11 +141,14 @@ class ConfigPlannerTest {
         assertEquals("health", rules[1].jsonObject["inbound"]!!.jsonPrimitive.content)
         assertEquals("reject", rules[1].jsonObject["action"]!!.jsonPrimitive.content)
         assertEquals("app-vpn", rules[2].jsonObject["inbound"]!!.jsonPrimitive.content)
+        assertEquals("app", rules[2].jsonObject["auth_user"]!!.jsonPrimitive.content)
         assertEquals("route", rules[2].jsonObject["action"]!!.jsonPrimitive.content)
         assertEquals("vip", rules[2].jsonObject["outbound"]!!.jsonPrimitive.content)
-        // app-vpn route comes before vpn-in / user rules
+        assertEquals("app-vpn", rules[3].jsonObject["inbound"]!!.jsonPrimitive.content)
+        assertEquals("reject", rules[3].jsonObject["action"]!!.jsonPrimitive.content)
+        // app-vpn route and reject come before vpn-in / user rules
         val userRuleIdx = rules.indexOfFirst { it.jsonObject.containsKey("domain_suffix") }
-        assertTrue(userRuleIdx > 2)
+        assertTrue(userRuleIdx > 3)
     }
 
     @Test
@@ -255,5 +267,109 @@ class ConfigPlannerTest {
         assertFalse(outboundTags.contains("link-0"))
         assertTrue(outboundTags.contains("vip"))
         assertTrue(outboundTags.contains("direct"))
+
+        val inbounds = cfg["inbounds"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        assertNotNull(inbounds["local"])
+        assertEquals("mixed", inbounds["local"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun wireGuardReserveWithGrpcPrimaryKeepsWgInEndpointsAndAddsResolveRule() {
+        val primary = ProfileParser.parse(realityGrpcKey)
+        val reserve = ProfileParser.parse(wireGuardKey)
+        val settings = Settings(strict = true, tlsRetry = false, secureDns = true)
+        val plan = ConnectionPlan.build(primary, reserve, settings)
+        assertTrue(plan.supportsInteractiveSplit())
+
+        val cfg = ConfigPlanner.buildConfig(plan, settings, tun = true, ports = testPorts)
+        val endpoints = cfg["endpoints"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        val wgLink = plan.links.single { it.outbound["type"]?.jsonPrimitive?.contentOrNull == "wireguard" }
+        assertEquals("wireguard", endpoints[wgLink.tag]!!.jsonObject["type"]!!.jsonPrimitive.content)
+
+        val outbounds = cfg["outbounds"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(outbounds.none { it["type"]?.jsonPrimitive?.contentOrNull == "wireguard" })
+        assertTrue(outbounds.none { it["tag"]?.jsonPrimitive?.contentOrNull == wgLink.tag })
+        assertTrue(outbounds.none { it["tag"]?.jsonPrimitive?.contentOrNull == "interactive-${wgLink.tag}" })
+
+        val dnsServers = cfg["dns"]!!.jsonObject["servers"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        val viaWg = dnsServers["via-${wgLink.tag}"]?.jsonObject
+        assertNotNull("Expected DNS server via-${wgLink.tag}", viaWg)
+        assertEquals(wgLink.tag, viaWg!!["detour"]!!.jsonPrimitive.content)
+
+        val rules = cfg["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val resolveRule = rules.firstOrNull {
+            it["inbound"]?.jsonPrimitive?.contentOrNull == "health" &&
+                it["action"]?.jsonPrimitive?.contentOrNull == "resolve" &&
+                it["server"]?.jsonPrimitive?.contentOrNull == "via-${wgLink.tag}"
+        }
+        assertNotNull("Expected resolve rule on inbound=health for via-${wgLink.tag}", resolveRule)
+    }
+
+    @Test
+    fun localInboundOmittedInTunAndPresentOtherwise() {
+        val primary = ProfileParser.parse(tlsKey)
+        val settings = Settings(strict = true, tlsRetry = false)
+        val plan = ConnectionPlan.build(primary, null, settings)
+
+        val tunCfg = ConfigPlanner.buildConfig(plan, settings, tun = true, ports = testPorts)
+        val tunInbounds = tunCfg["inbounds"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        assertNull(tunInbounds["local"])
+
+        val localCfg = ConfigPlanner.buildConfig(plan, settings, tun = false, ports = testPorts)
+        val localInbounds = localCfg["inbounds"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        val local = localInbounds["local"]?.jsonObject
+        assertNotNull(local)
+        assertEquals("mixed", local!!["type"]!!.jsonPrimitive.content)
+        assertEquals(testPorts.localPort, local["listen_port"]!!.jsonPrimitive.intOrNull)
+    }
+
+    @Test
+    fun insecureDnsBootstrapUsesUdpWithConfiguredServer() {
+        val primary = ProfileParser.parse(tlsKey)
+        val settings = Settings(dns = "1.1.1.1", secureDns = false, strict = true, tlsRetry = false)
+        val plan = ConnectionPlan.build(primary, null, settings)
+        val cfg = ConfigPlanner.buildConfig(plan, settings, tun = true, ports = testPorts)
+
+        val dnsServers = cfg["dns"]!!.jsonObject["servers"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        val bootstrap = dnsServers["bootstrap"]!!.jsonObject
+        assertEquals("udp", bootstrap["type"]!!.jsonPrimitive.content)
+        assertEquals("1.1.1.1", bootstrap["server"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun initialLinkIndexSetsVipDefault() {
+        val primary = ProfileParser.parse(tlsKey)
+        val reserve = ProfileParser.parse(wireGuardKey)
+        val settings = Settings(strict = true, tlsRetry = false)
+        val plan = ConnectionPlan.build(primary, reserve, settings)
+        assertEquals(2, plan.links.size)
+
+        val cfgDefault = ConfigPlanner.buildConfig(plan, settings, tun = true, ports = testPorts)
+        val vipDefault = cfgDefault["outbounds"]!!.jsonArray
+            .first { it.jsonObject["tag"]!!.jsonPrimitive.content == "vip" }.jsonObject
+        assertEquals("link-0", vipDefault["default"]!!.jsonPrimitive.content)
+
+        val cfgSecond = ConfigPlanner.buildConfig(
+            plan,
+            settings,
+            tun = true,
+            ports = testPorts,
+            initialLinkIndex = 1,
+        )
+        val vipSecond = cfgSecond["outbounds"]!!.jsonArray
+            .first { it.jsonObject["tag"]!!.jsonPrimitive.content == "vip" }.jsonObject
+        assertEquals("link-1", vipSecond["default"]!!.jsonPrimitive.content)
     }
 }

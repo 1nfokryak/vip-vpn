@@ -73,65 +73,12 @@ pub(super) fn dialog_class() -> String {
 pub(super) fn no_auto_update() -> bool {
     std::env::var("VIP_VPN_NO_AUTO_UPDATE").is_ok_and(|v| v == "1")
 }
-struct GifSchedule {
-    ends: Vec<u64>,
-    duration: u64,
-}
-impl GifSchedule {
-    fn load(bytes: &'static [u8]) -> Self {
-        use image::{codecs::gif::GifDecoder, AnimationDecoder};
-        let gif = GifDecoder::new(std::io::Cursor::new(bytes)).expect("GIF schedule");
-        let mut ends = Vec::new();
-        let mut duration = 0u64;
-        for f in gif.into_frames() {
-            let frame = f.expect("GIF frame");
-            let (n, d) = frame.delay().numer_denom_ms();
-            duration += u64::from((n / d.max(1)).max(30));
-            ends.push(duration);
-        }
-        Self { ends, duration }
-    }
-    fn index(&self, time: u64) -> usize {
-        if self.duration == 0 {
-            return 0;
-        }
-        let t = time % self.duration;
-        self.ends.partition_point(|&e| e <= t)
-    }
-}
-struct GifSchedules {
-    banner: GifSchedule,
-    pc: GifSchedule,
-    privacy: GifSchedule,
-    coffee: GifSchedule,
-    burn: GifSchedule,
-    torch: GifSchedule,
-}
-impl GifSchedules {
-    fn new() -> Self {
-        Self {
-            banner: GifSchedule::load(include_bytes!(
-                "../assets/forum/cooltext521674226983126.gif"
-            )),
-            pc: GifSchedule::load(include_bytes!("../assets/forum/pc.gif")),
-            privacy: GifSchedule::load(include_bytes!("../assets/forum/privacy.gif")),
-            coffee: GifSchedule::load(include_bytes!("../assets/forum/coffee.gif")),
-            burn: GifSchedule::load(include_bytes!("../assets/forum/burn.gif")),
-            torch: GifSchedule::load(include_bytes!("../assets/forum/torch.gif")),
-        }
-    }
-    fn indices(&self, time: u64) -> [usize; 6] {
-        [
-            self.banner.index(time),
-            self.pc.index(time),
-            self.privacy.index(time),
-            self.coffee.index(time),
-            self.burn.index(time),
-            self.torch.index(time),
-        ]
-    }
+fn taskbar_created_msg() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
 }
 type PathCallback = Box<dyn FnOnce(&mut App, PathBuf)>;
+type AnswerCallback = Box<dyn FnOnce(&mut App, bool)>;
 enum Modal {
     Message {
         hwnd: HWND,
@@ -141,7 +88,7 @@ enum Modal {
     Prompt {
         hwnd: HWND,
         text: String,
-        on_answer: Box<dyn FnOnce(&mut App, bool)>,
+        on_answer: AnswerCallback,
     },
     File {
         owner: HWND,
@@ -371,8 +318,7 @@ impl ProgressTracker {
             {
                 self.samples.pop_front();
             }
-            if let (Some(&(t0, b0)), Some(&(t1, b1))) =
-                (self.samples.front(), self.samples.back())
+            if let (Some(&(t0, b0)), Some(&(t1, b1))) = (self.samples.front(), self.samples.back())
             {
                 let dt = t1.duration_since(t0).as_secs_f64();
                 if dt >= 0.25 && b1 >= b0 {
@@ -457,8 +403,8 @@ struct App {
     animation_paint: Surface,
     row_paint: Surface,
     dialog_paint: Option<Surface>,
-    gif_schedules: GifSchedules,
     last_gif_frames: std::cell::Cell<[usize; 6]>,
+    timer_ms: u32,
     protocols: Vec<Option<&'static str>>,
     dirty: std::cell::Cell<bool>,
     forum: forum::Forum,
@@ -508,8 +454,8 @@ impl App {
             animation_paint: Surface::new(hwnd, W, H),
             row_paint: Surface::new(hwnd, PANEL_W, 40),
             dialog_paint: None,
-            gif_schedules: GifSchedules::new(),
             last_gif_frames: std::cell::Cell::new([usize::MAX; 6]),
+            timer_ms: 0,
             protocols: vec![],
             dirty: std::cell::Cell::new(true),
             hwnd,
@@ -735,6 +681,19 @@ impl App {
             }
         }
     }
+    fn sync_timer(&mut self) {
+        let target = if !self.tray && unsafe { IsIconic(self.hwnd) == 0 } {
+            50
+        } else {
+            500
+        };
+        if self.timer_ms != target {
+            self.timer_ms = target;
+            unsafe {
+                SetTimer(self.hwnd, 1, target, None);
+            }
+        }
+    }
     fn hide(&mut self) {
         unsafe {
             if self.tray || Shell_NotifyIconW(NIM_ADD, &self.tray_data()) != 0 {
@@ -744,6 +703,7 @@ impl App {
                 ShowWindow(self.hwnd, SW_MINIMIZE);
             }
         }
+        self.sync_timer();
     }
     fn show(&mut self) {
         unsafe {
@@ -755,6 +715,7 @@ impl App {
             SetForegroundWindow(self.active_window());
             self.invalidate();
         }
+        self.sync_timer();
     }
     fn tray_click(&mut self, msg: u32) {
         if msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK {
@@ -806,8 +767,11 @@ impl App {
                 SRCCOPY,
             );
             let d = Draw::new(back, &self.theme);
-            self.banner(&d);
-            self.left_gifs(&d);
+            let t = self.forum.time();
+            if forum::intersects(&r, forum::banner_rect()) {
+                self.banner(&d, t);
+            }
+            self.left_gifs(&d, t, &r);
             BitBlt(dc, r.left, r.top, w, h, back, r.left, r.top, SRCCOPY);
             EndPaint(self.hwnd, &ps);
         }
@@ -917,6 +881,7 @@ fn drain_modals() {
                         hwnd,
                         null(),
                     );
+                    PostMessageW(hwnd, WM_NULL, 0, 0);
                     DestroyMenu(menu);
                     chosen
                 };
@@ -935,139 +900,181 @@ fn drain_modals() {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
-    match msg {
-        WM_ERASEBKGND => return 1,
-        WM_NCHITTEST => {
-            let mut pt = POINT {
-                x: w_signed(l),
-                y: w_signed(l >> 16),
-            };
-            ScreenToClient(hwnd, &mut pt);
-            let mut r = RECT::default();
-            GetClientRect(hwnd, &mut r);
-            if pt.y < px(28)
-                && pt.x
-                    < r.right
-                        - px(if GetWindow(hwnd, GW_OWNER).is_null() {
-                            51
-                        } else {
-                            28
-                        })
-            {
-                return HTCAPTION as isize;
-            }
-            return HTCLIENT as isize;
-        }
-        WM_MEASUREITEM => {
-            (*(l as *mut Controls::MEASUREITEMSTRUCT)).itemHeight = px(39) as u32;
-            return 1;
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            return 0;
-        }
-        WM_CLOSE => {
-            PostMessageW(hwnd, WM_COMMAND, EXIT, 0);
-            return 0;
-        }
-        WM_ENDSESSION if w != 0 => {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let taskbar_msg = taskbar_created_msg();
+        if taskbar_msg != 0 && msg == taskbar_msg {
             APP.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut() {
-                    if let Some(a) = guard.as_mut() {
-                        if a.tray {
-                            Shell_NotifyIconW(NIM_DELETE, &a.tray_data());
-                            a.tray = false;
+                if let Ok(guard) = cell.try_borrow() {
+                    if let Some(a) = guard.as_ref() {
+                        if a.tray && hwnd == a.hwnd {
+                            Shell_NotifyIconW(NIM_ADD, &a.tray_data());
                         }
-                        a.app_proxy = None;
-                        a.worker.take();
                     }
                 }
             });
-            PostQuitMessage(0);
             return 0;
         }
-        _ => {}
-    }
-    if msg == WM_PAINT
-        || msg == WM_DRAWITEM
-        || msg == WM_CTLCOLORSTATIC
-        || msg == WM_CTLCOLORBTN
-        || msg == WM_CTLCOLORLISTBOX
-    {
-        if let Some(result) = APP.with(|cell| {
-            let guard = cell.try_borrow().ok()?;
-            let a = guard.as_ref()?;
-            match msg {
-                WM_PAINT => {
-                    a.paint(hwnd);
-                    Some(0)
-                }
-                WM_DRAWITEM => {
-                    a.draw_item(&*(l as *const Controls::DRAWITEMSTRUCT));
-                    Some(1)
-                }
-                WM_CTLCOLORSTATIC | WM_CTLCOLORBTN if GetDlgCtrlID(l as HWND) != HISTORY as i32 => {
-                    SetBkColor(w as HDC, rgb(FACE));
-                    SetTextColor(w as HDC, rgb(INK));
-                    Some(a.theme.brush as isize)
-                }
-                WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
-                    SetBkColor(w as HDC, rgb(WHITE));
-                    Some(GetStockObject(WHITE_BRUSH) as isize)
-                }
-                _ => None,
-            }
-        }) {
-            return result;
-        }
-    }
-    // Уведомление кнопки синхронное. Пересоздавать элементы можно только
-    // после возврата в очередь сообщений и освобождения захвата мыши USER32.
-    if msg == WM_COMMAND {
-        let id = w & 0xffff;
-        if w >> 16 == 0
-            || matches!(
-                id,
-                LIST | PROTOCOL | SEC | TRANSPORT | RULE_LIST | RULE_PROCESS | ROUTE_DEFAULT
-            )
-            || (id == RULE_SEARCH && (w >> 16) as u32 == EN_CHANGE)
-        {
-            PostMessageW(hwnd, ACTION, w, l);
-        }
-        return 0;
-    }
-    if matches!(msg, ACTION | WM_TIMER | TRAY_MSG | SHOW | START) {
-        APP.with(|cell| {
-            if let Ok(mut guard) = cell.try_borrow_mut() {
-                if let Some(a) = guard.as_mut() {
-                    if a.modal_open {
-                        return;
-                    }
-                    match msg {
-                        WM_TIMER => a.tick(),
-                        TRAY_MSG => a.tray_click(l as u32),
-                        SHOW => a.show(),
-                        START => {
-                            if a.state.current().is_some() {
-                                a.handle(CONNECT, 0);
+        match msg {
+            WM_ERASEBKGND => return 1,
+            WM_SIZE => {
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(a) = guard.as_mut() {
+                            if hwnd == a.hwnd {
+                                a.sync_timer();
                             }
                         }
-                        ACTION
-                            if (hwnd == a.active_window()
-                                || (hwnd == a.hwnd && (w & 0xffff) == EXIT && l == 0))
-                                && (l == 0 || a.child(w & 0xffff) == l as HWND) =>
-                        {
-                            a.handle(w & 0xffff, (w >> 16) as u32)
+                    }
+                });
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            WM_NCHITTEST => {
+                let mut pt = POINT {
+                    x: w_signed(l),
+                    y: w_signed(l >> 16),
+                };
+                ScreenToClient(hwnd, &mut pt);
+                let mut r = RECT::default();
+                GetClientRect(hwnd, &mut r);
+                if pt.y < px(28)
+                    && pt.x
+                        < r.right
+                            - px(if GetWindow(hwnd, GW_OWNER).is_null() {
+                                51
+                            } else {
+                                28
+                            })
+                {
+                    return HTCAPTION as isize;
+                }
+                return HTCLIENT as isize;
+            }
+            WM_MEASUREITEM => {
+                if l == 0 {
+                    return 0;
+                }
+                let m = &mut *(l as *mut Controls::MEASUREITEMSTRUCT);
+                if m.CtlID == LIST as u32 {
+                    m.itemHeight = px(39) as u32;
+                    return 1;
+                }
+                return 0;
+            }
+            WM_DESTROY => {
+                KillTimer(hwnd, 1);
+                PostQuitMessage(0);
+                return 0;
+            }
+            WM_CLOSE => {
+                PostMessageW(hwnd, WM_COMMAND, EXIT, 0);
+                return 0;
+            }
+            WM_ENDSESSION if w != 0 => {
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(a) = guard.as_mut() {
+                            if a.tray {
+                                Shell_NotifyIconW(NIM_DELETE, &a.tray_data());
+                                a.tray = false;
+                            }
+                            a.app_proxy = None;
+                            a.worker.take();
                         }
-                        _ => {}
+                    }
+                });
+                PostQuitMessage(0);
+                return 0;
+            }
+            _ => {}
+        }
+        if msg == WM_PAINT
+            || msg == WM_DRAWITEM
+            || msg == WM_CTLCOLORSTATIC
+            || msg == WM_CTLCOLORBTN
+            || msg == WM_CTLCOLORLISTBOX
+        {
+            if let Some(result) = APP.with(|cell| {
+                let guard = cell.try_borrow().ok()?;
+                let a = guard.as_ref()?;
+                match msg {
+                    WM_PAINT => {
+                        a.paint(hwnd);
+                        Some(0)
+                    }
+                    WM_DRAWITEM => {
+                        if l == 0 {
+                            return Some(0);
+                        }
+                        a.draw_item(&*(l as *const Controls::DRAWITEMSTRUCT));
+                        Some(1)
+                    }
+                    WM_CTLCOLORSTATIC | WM_CTLCOLORBTN
+                        if GetDlgCtrlID(l as HWND) != HISTORY as i32 =>
+                    {
+                        SetBkColor(w as HDC, rgb(FACE));
+                        SetTextColor(w as HDC, rgb(INK));
+                        Some(a.theme.brush as isize)
+                    }
+                    WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
+                        SetBkColor(w as HDC, rgb(WHITE));
+                        SetTextColor(w as HDC, rgb(INK));
+                        Some(GetStockObject(WHITE_BRUSH) as isize)
+                    }
+                    _ => None,
+                }
+            }) {
+                return result;
+            }
+        }
+        // Уведомление кнопки синхронное. Пересоздавать элементы можно только
+        // после возврата в очередь сообщений и освобождения захвата мыши USER32.
+        if msg == WM_COMMAND {
+            let id = w & 0xffff;
+            if w >> 16 == 0
+                || matches!(
+                    id,
+                    LIST | PROTOCOL | SEC | TRANSPORT | RULE_LIST | RULE_PROCESS | ROUTE_DEFAULT
+                )
+                || (id == RULE_SEARCH && (w >> 16) as u32 == EN_CHANGE)
+            {
+                PostMessageW(hwnd, ACTION, w, l);
+            }
+            return 0;
+        }
+        if matches!(msg, ACTION | WM_TIMER | TRAY_MSG | SHOW | START) {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(a) = guard.as_mut() {
+                        if a.modal_open {
+                            return;
+                        }
+                        match msg {
+                            WM_TIMER => a.tick(),
+                            TRAY_MSG => a.tray_click(l as u32),
+                            SHOW => a.show(),
+                            START => {
+                                if a.state.current().is_some() {
+                                    a.handle(CONNECT, 0);
+                                }
+                            }
+                            ACTION
+                                if (hwnd == a.active_window()
+                                    || (hwnd == a.hwnd && (w & 0xffff) == EXIT && l == 0))
+                                    && (l == 0 || a.child(w & 0xffff) == l as HWND) =>
+                            {
+                                a.handle(w & 0xffff, (w >> 16) as u32)
+                            }
+                            _ => {}
+                        }
                     }
                 }
-            }
-        });
-        drain_modals();
-        return 0;
-    }
-    DefWindowProcW(hwnd, msg, w, l)
+            });
+            drain_modals();
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, w, l))
 }
 fn w_signed(n: isize) -> i32 {
     n as i16 as i32
@@ -1195,7 +1202,11 @@ pub fn run() -> Result<()> {
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
-        SetTimer(hwnd, 1, 50, None);
+        APP.with(|cell| {
+            if let Some(a) = cell.borrow_mut().as_mut() {
+                a.sync_timer();
+            }
+        });
         if auto {
             PostMessageW(hwnd, START, 0, 0);
         }

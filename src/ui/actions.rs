@@ -730,6 +730,8 @@ impl App {
                 .unwrap_or(&self.state.settings)
                 .routes
                 .clone(),
+            auto_pause: self.state.settings.auto_pause,
+            auto_pause_packages: self.state.settings.auto_pause_packages.clone(),
         };
         s.validate()?;
         Ok(s)
@@ -1301,7 +1303,7 @@ impl App {
                     self.log("Отключено.");
                 }
                 self.traffic = Traffic::default();
-                if self.tray {
+                if self.tray && error.is_some() {
                     self.show();
                 }
                 self.build();
@@ -1323,6 +1325,7 @@ impl App {
         }
     }
     pub(super) fn tick(&mut self) {
+        self.sync_timer();
         self.drain_worker_events();
         if !self.busy() && self.loading.is_none() && !self.has_modals() {
             if let Some(path) = self.pending_bundle.take() {
@@ -1427,7 +1430,9 @@ impl App {
                     match r {
                         Ok(staged) => {
                             if deferred {
-                                self.log(&format!("Обновление {ver} проверено. Установка отложена."));
+                                self.log(&format!(
+                                    "Обновление {ver} проверено. Установка отложена."
+                                ));
                                 self.staged_update = Some((ver, staged));
                                 self.sync_update_button();
                                 self.queue_message(
@@ -1456,28 +1461,26 @@ impl App {
                 self.invalidate_dialog();
             }
             self.hover();
-            let frames = self.gif_schedules.indices(self.forum.time());
+            let frames = self.forum.frame_indices(self.forum.time());
             let prev = self.last_gif_frames.get();
             // Анимации остаются в главном окне даже при открытом диалоге.
             // Все области заданы в координатах его клиентской части.
             unsafe {
                 if frames[0] != prev[0] {
-                    InvalidateRect(self.hwnd, &rc(12, BANNER + 2, PANEL_W - 4, BANNER_H - 4), 0);
+                    let (x, y, w, h) = forum::banner_rect();
+                    InvalidateRect(self.hwnd, &rc(x, y, w, h), 0);
                 }
                 if self.state.profiles.len() <= 4 && frames[1] != prev[1] {
-                    let y = PANEL
-                        + if self.state.profiles.is_empty() {
-                            84
-                        } else {
-                            203
-                        };
-                    InvalidateRect(self.hwnd, &rc((W - 67) / 2, y, 67, 50), 0);
+                    let (x, y, w, h) = forum::pc_rect(self.state.profiles.is_empty());
+                    InvalidateRect(self.hwnd, &rc(x, y, w, h), 0);
                 }
                 if frames[2] != prev[2] {
-                    InvalidateRect(self.hwnd, &rc((W - 183) / 2, PANEL + 278, 88, 31), 0);
+                    let (x, y, w, h) = forum::privacy_rect();
+                    InvalidateRect(self.hwnd, &rc(x, y, w, h), 0);
                 }
                 if frames[3] != prev[3] {
-                    InvalidateRect(self.hwnd, &rc((W - 183) / 2 + 95, PANEL + 278, 88, 31), 0);
+                    let (x, y, w, h) = forum::coffee_rect();
+                    InvalidateRect(self.hwnd, &rc(x, y, w, h), 0);
                 }
             }
             if self.burning() && (frames[4] != prev[4] || frames[5] != prev[5]) {

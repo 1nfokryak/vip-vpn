@@ -1,6 +1,8 @@
 package com.mistmanager.vipvpn
 
 import android.app.Application
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.net.VpnService
 import androidx.lifecycle.AndroidViewModel
@@ -24,7 +26,7 @@ import com.mistmanager.vipvpn.ui.UiActions
 import com.mistmanager.vipvpn.ui.UiState
 import com.mistmanager.vipvpn.ui.UpdateUiState
 import com.mistmanager.vipvpn.ui.VpnStatus
-import com.mistmanager.vipvpn.ui.requestProxyPort
+import com.mistmanager.vipvpn.ui.requestProxyAuth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -112,14 +114,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
     private val updateDownloadCancelled = AtomicBoolean(false)
 
     private val activeSubConn = AtomicReference<HttpsURLConnection?>()
-    private val activeSubPort = AtomicReference<Int?>(null)
+    private val activeSubAuth = AtomicReference<Pair<Int, String>?>(null)
     private val activeUpdateCheckConn = AtomicReference<HttpsURLConnection?>()
-    private val activeUpdateCheckPort = AtomicReference<Int?>(null)
+    private val activeUpdateCheckAuth = AtomicReference<Pair<Int, String>?>(null)
     private val activeUpdateDownloadConn = AtomicReference<HttpsURLConnection?>()
-    private val activeUpdateDownloadPort = AtomicReference<Int?>(null)
+    private val activeUpdateDownloadAuth = AtomicReference<Pair<Int, String>?>(null)
 
     var pendingExportJson: String? = null
-    var clipboardReader: (() -> String?) = { null }
 
     // Новая строка журнала, прогресс загрузки и пинг не требуют повторного
     // разбора каждого ключа из подписки.
@@ -200,23 +201,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
     private fun observeRouteChanges() {
         viewModelScope.launch {
             VpnEngineBus.status.collect { status ->
-                val currentPort = runCatching { status.requestProxyPort() }
+                val currentAuth = runCatching { status.requestProxyAuth() }
                 val toDisconnect = mutableListOf<HttpsURLConnection>()
                 fun checkConn(
                     connRef: AtomicReference<HttpsURLConnection?>,
-                    portRef: AtomicReference<Int?>,
+                    authRef: AtomicReference<Pair<Int, String>?>,
                 ) {
                     val conn = connRef.get() ?: return
-                    val expected = portRef.get()
-                    if (currentPort.isFailure || currentPort.getOrNull() != expected) {
+                    val expected = authRef.get()
+                    if (currentAuth.isFailure || currentAuth.getOrNull() != expected) {
                         if (connRef.compareAndSet(conn, null)) {
                             toDisconnect.add(conn)
                         }
                     }
                 }
-                checkConn(activeSubConn, activeSubPort)
-                checkConn(activeUpdateCheckConn, activeUpdateCheckPort)
-                checkConn(activeUpdateDownloadConn, activeUpdateDownloadPort)
+                checkConn(activeSubConn, activeSubAuth)
+                checkConn(activeUpdateCheckConn, activeUpdateCheckAuth)
+                checkConn(activeUpdateDownloadConn, activeUpdateDownloadAuth)
                 if (toDisconnect.isNotEmpty()) {
                     launch(Dispatchers.IO) {
                         toDisconnect.forEach { conn -> runCatching { conn.disconnect() } }
@@ -847,18 +848,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         return null
     }
 
-    override fun onPasteFromClipboard(): String? = clipboardReader()
+    private fun readClipboardText(): String? {
+        val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+        val clip = cm.primaryClip ?: return null
+        if (clip.itemCount == 0) return null
+        return clip.getItemAt(0).coerceToText(app)?.toString()
+    }
+
+    override fun onPasteFromClipboard(): String? = readClipboardText()
 
     override fun onImportSubscription(url: String) {
         if (_transient.value.loadingSubscription) return
         val requestStatus = VpnEngineBus.status.value
-        val port = try {
-            requestStatus.requestProxyPort()
+        val auth = try {
+            requestStatus.requestProxyAuth()
         } catch (e: Exception) {
             showError(e.message ?: "Дождитесь подключения VPN и повторите загрузку.")
             return
         }
-        activeSubPort.set(port)
+        activeSubAuth.set(auth)
         _transient.update { it.copy(loadingSubscription = true) }
         viewModelScope.launch {
             val result = try {
@@ -866,15 +874,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                     runCatching {
                         SubscriptionClient.fetch(
                             link = url,
-                            proxyPort = port,
+                            proxyPort = auth?.first,
+                            proxyToken = auth?.second,
                             activeConnection = activeSubConn,
-                            isCancelled = { requestRouteChanged(port) },
+                            isCancelled = { requestRouteChanged(auth) },
                         )
                     }
                 }
             } finally {
                 activeSubConn.set(null)
-                activeSubPort.set(null)
+                activeSubAuth.set(null)
             }
             result.onSuccess { incoming ->
                 try {
@@ -1071,16 +1080,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         _effects.trySend(UiEffect.OpenUrl(url))
     }
 
-    private fun requestRouteChanged(port: Int?): Boolean =
-        runCatching { VpnEngineBus.status.value.requestProxyPort() != port }.getOrDefault(true)
+    private fun requestRouteChanged(auth: Pair<Int, String>?): Boolean =
+        runCatching { VpnEngineBus.status.value.requestProxyAuth() != auth }.getOrDefault(true)
 
     override fun onCheckUpdate(silent: Boolean) {
         val current = _transient.value.updateState
         if (silent && (current !is UpdateUiState.Idle || VpnEngineBus.status.value !is VpnStatus.Connected)) return
         if (current is UpdateUiState.Checking || current is UpdateUiState.Downloading) return
         val requestStatus = VpnEngineBus.status.value
-        val proxyPort = try {
-            requestStatus.requestProxyPort()
+        val auth = try {
+            requestStatus.requestProxyAuth()
         } catch (e: Exception) {
             if (!silent) {
                 val msg = LogRedactor.redact(e.message ?: "Дождитесь подключения VPN и повторите проверку.")
@@ -1093,7 +1102,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             }
             return
         }
-        activeUpdateCheckPort.set(proxyPort)
+        activeUpdateCheckAuth.set(auth)
         if (!silent) {
             _transient.update {
                 it.copy(
@@ -1110,15 +1119,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                     runCatching {
                         UpdateManager.check(
                             currentVersion = BuildConfig.VERSION_NAME,
-                            proxyPort = proxyPort,
+                            proxyPort = auth?.first,
+                            proxyToken = auth?.second,
                             activeConnection = activeUpdateCheckConn,
-                            isCancelled = { requestRouteChanged(proxyPort) },
+                            isCancelled = { requestRouteChanged(auth) },
                         )
                     }
                 }
             } finally {
                 activeUpdateCheckConn.set(null)
-                activeUpdateCheckPort.set(null)
+                activeUpdateCheckAuth.set(null)
             }
             result.onSuccess { check ->
                 when (check) {
@@ -1158,8 +1168,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             else -> return
         }
         val requestStatus = VpnEngineBus.status.value
-        val proxyPort = try {
-            requestStatus.requestProxyPort()
+        val auth = try {
+            requestStatus.requestProxyAuth()
         } catch (e: Exception) {
             _transient.update {
                 it.copy(updateState = UpdateUiState.Error(e.message ?: "Дождитесь подключения VPN."))
@@ -1167,7 +1177,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
             return
         }
         updateDownloadCancelled.set(false)
-        activeUpdateDownloadPort.set(proxyPort)
+        activeUpdateDownloadAuth.set(auth)
         _transient.update {
             it.copy(
                 updateState = UpdateUiState.Downloading(release, 0L, release.sizeBytes),
@@ -1182,7 +1192,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                         release = release,
                         cacheDir = app.cacheDir,
                         currentVersion = BuildConfig.VERSION_NAME,
-                        proxyPort = proxyPort,
+                        proxyPort = auth?.first,
+                        proxyToken = auth?.second,
                         activeConnection = activeUpdateDownloadConn,
                         apkVerifier = { file -> UpdateManager.verifyApkSignatureAndMeta(app, file) },
                         onProgress = { done, total ->
@@ -1198,7 +1209,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                                 }
                             }
                         },
-                        isCancelled = { updateDownloadCancelled.get() || requestRouteChanged(proxyPort) },
+                        isCancelled = { updateDownloadCancelled.get() || requestRouteChanged(auth) },
                     )
                 }
                 VpnEngineBus.appendLog("Обновление ${release.version} скачано и проверено.")
@@ -1240,7 +1251,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                 }
             } finally {
                 activeUpdateDownloadConn.set(null)
-                activeUpdateDownloadPort.set(null)
+                activeUpdateDownloadAuth.set(null)
                 updateDownloadJob = null
             }
         }

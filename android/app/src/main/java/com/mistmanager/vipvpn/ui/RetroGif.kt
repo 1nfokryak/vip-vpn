@@ -2,12 +2,12 @@ package com.mistmanager.vipvpn.ui
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 
@@ -210,7 +211,7 @@ object RetroGifCache {
 
                         elapsed += maxOf(delayMs, 30L)
                         val bitmap = Bitmap.createBitmap(
-                            canvas.copyOf(),
+                            canvas,
                             screenW,
                             screenH,
                             Bitmap.Config.ARGB_8888,
@@ -351,21 +352,22 @@ object RetroGifCache {
 
 /**
  * Shared frame clock for GIF animations. Returns a lambda that MUST only be read
- * inside the Canvas draw phase to avoid full-screen recomposition at 60–120 FPS.
- * Automatically pauses when lifecycle drops below STARTED.
+ * inside the Canvas draw phase to avoid full-screen recomposition.
+ * Caps redraws at 20 FPS (50 ms tick) and pauses when [paused] is true or
+ * lifecycle drops below STARTED.
  */
 @Composable
-fun rememberGifClockMs(): () -> Long {
+fun rememberGifClockMs(paused: Boolean = false): () -> Long {
     val elapsedMs = remember { mutableLongStateOf(0L) }
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(lifecycleOwner) {
+    LaunchedEffect(lifecycleOwner, paused) {
+        if (paused) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             val baseMs = elapsedMs.longValue
-            val startMs = withFrameMillis { it }
+            val startMs = SystemClock.uptimeMillis()
             while (true) {
-                withFrameMillis { now ->
-                    elapsedMs.longValue = baseMs + (now - startMs)
-                }
+                delay(50L)
+                elapsedMs.longValue = baseMs + (SystemClock.uptimeMillis() - startMs)
             }
         }
     }

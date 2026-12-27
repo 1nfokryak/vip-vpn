@@ -317,6 +317,7 @@ object UpdateManager {
     fun check(
         currentVersion: String,
         proxyPort: Int? = null,
+        proxyToken: String? = null,
         activeConnection: AtomicReference<HttpsURLConnection?>? = null,
         isCancelled: () -> Boolean = { false },
     ): UpdateCheckResult {
@@ -326,6 +327,7 @@ object UpdateManager {
             url = apiUrl,
             userAgent = "VIP-VPN-Android/$currentVersion",
             proxyPort = proxyPort,
+            proxyToken = proxyToken,
             maxBytes = MAX_API_BYTES,
             connectTimeoutMs = API_TIMEOUT_MS,
             readTimeoutMs = API_TIMEOUT_MS,
@@ -346,6 +348,7 @@ object UpdateManager {
         cacheDir: File,
         currentVersion: String,
         proxyPort: Int? = null,
+        proxyToken: String? = null,
         minApkBytes: Long = MIN_APK_BYTES,
         activeConnection: AtomicReference<HttpsURLConnection?>? = null,
         apkVerifier: ((File) -> Unit)? = null,
@@ -360,6 +363,7 @@ object UpdateManager {
             url = release.shaUrl,
             userAgent = "VIP-VPN-Android/$currentVersion",
             proxyPort = proxyPort,
+            proxyToken = proxyToken,
             maxBytes = MAX_SHA_BYTES,
             connectTimeoutMs = SHA_TIMEOUT_MS,
             readTimeoutMs = SHA_TIMEOUT_MS,
@@ -385,6 +389,7 @@ object UpdateManager {
                     url = release.apkUrl,
                     userAgent = "VIP-VPN-Android/$currentVersion",
                     proxyPort = proxyPort,
+                    proxyToken = proxyToken,
                     maxBytes = MAX_APK_BYTES,
                     connectTimeoutMs = APK_CONNECT_TIMEOUT_MS,
                     readTimeoutMs = APK_READ_TIMEOUT_MS,
@@ -437,6 +442,7 @@ object UpdateManager {
         url: String,
         userAgent: String,
         proxyPort: Int?,
+        proxyToken: String? = null,
         maxBytes: Long,
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
@@ -449,6 +455,38 @@ object UpdateManager {
     ): Long {
         require(isTrustedUrl(url)) { "Недоверенный адрес сервера обновлений." }
         val proxy = requestProxy(proxyPort)
+        return AppProxyAuth.withProxyAuth(proxyPort, proxyToken) {
+            getCheckedWithProxy(
+                url = url,
+                userAgent = userAgent,
+                proxy = proxy,
+                maxBytes = maxBytes,
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs,
+                out = out,
+                digest = digest,
+                expectedTotal = expectedTotal,
+                activeConnection = activeConnection,
+                onProgress = onProgress,
+                isCancelled = isCancelled,
+            )
+        }
+    }
+
+    private fun getCheckedWithProxy(
+        url: String,
+        userAgent: String,
+        proxy: java.net.Proxy,
+        maxBytes: Long,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        out: OutputStream,
+        digest: MessageDigest? = null,
+        expectedTotal: Long = 0L,
+        activeConnection: AtomicReference<HttpsURLConnection?>? = null,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+        isCancelled: () -> Boolean = { false },
+    ): Long {
 
         var currentUrl = url
         for (hop in 0..MAX_REDIRECTS) {

@@ -11,12 +11,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.HandshakeCompletedListener
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLSession
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import kotlin.concurrent.thread
 
 class HealthMonitorTest {
@@ -355,5 +363,152 @@ class HealthMonitorTest {
         monitor.scheduleImmediateCheck()
         assertEquals(0L, monitor.nextDelayMs())
         interactive = true
+    }
+
+    @Test
+    fun screenOffIntervalIsFiveMinutesAndAppliedWhenHealthy() {
+        assertEquals(300_000L, HealthMonitor.SCREEN_OFF_INTERVAL_MS)
+
+        val proxyServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val apiServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+
+        val proxyThread = thread(isDaemon = true) {
+            while (running.get()) {
+                val sock = try {
+                    proxyServer.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                sock.use { s ->
+                    val r = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.US_ASCII))
+                    while (true) {
+                        val line = r.readLine() ?: return@use
+                        if (line.isEmpty()) break
+                    }
+                    s.getOutputStream().write(
+                        "HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII),
+                    )
+                    s.getOutputStream().flush()
+                    while (true) {
+                        val line = r.readLine() ?: return@use
+                        if (line.isEmpty()) break
+                    }
+                    s.getOutputStream().write(
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .toByteArray(Charsets.US_ASCII),
+                    )
+                    s.getOutputStream().flush()
+                }
+            }
+        }
+        val apiThread = thread(isDaemon = true) {
+            while (running.get()) {
+                val sock = try {
+                    apiServer.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                sock.use { s ->
+                    val r = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.US_ASCII))
+                    while (true) {
+                        val line = r.readLine() ?: return@use
+                        if (line.isEmpty()) break
+                    }
+                    val body = """{"version":"sing-box 1.14.11"}"""
+                    s.getOutputStream().write(
+                        "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                            .toByteArray(Charsets.US_ASCII),
+                    )
+                    s.getOutputStream().flush()
+                }
+            }
+        }
+
+        try {
+            val api = ClashApiClient(
+                sslSocketFactory = PassthroughSslSocketFactory,
+                hostnameVerifier = HostnameVerifier { _, _ -> true },
+            )
+            val link0 = PlanLink("link-0", reserve = false, retryNote = null, outbound = JsonObject(emptyMap()))
+            val plan = ConnectionPlan(listOf(link0))
+            val ports = EnginePorts(20808, proxyServer.localPort, apiServer.localPort, "sec", "tok")
+            var fakeNow = HealthMonitor.REGULAR_INTERVAL_MS
+            var interactive = false
+
+            val monitor = HealthMonitor(
+                api = api,
+                plan = plan,
+                settings = Settings(),
+                ports = ports,
+                tun = false,
+                isCancelled = { false },
+                clockMs = { fakeNow },
+                isScreenInteractive = { interactive },
+                onEvent = {},
+            )
+
+            // Screen off + healthy probe -> 5 min (300_000 ms) backoff
+            monitor.poll(0, force = true)
+            assertEquals(300_000L, monitor.nextDelayMs())
+
+            // Screen on + healthy probe -> regular 15 s interval
+            interactive = true
+            fakeNow += 300_000L
+            monitor.poll(0, force = true)
+            assertEquals(HealthMonitor.REGULAR_INTERVAL_MS, monitor.nextDelayMs())
+        } finally {
+            running.set(false)
+            proxyServer.close()
+            apiServer.close()
+            proxyThread.join(2_000)
+            apiThread.join(2_000)
+        }
+    }
+
+    private object PassthroughSslSocketFactory : SSLSocketFactory() {
+        override fun getDefaultCipherSuites(): Array<String> = emptyArray()
+        override fun getSupportedCipherSuites(): Array<String> = emptyArray()
+        override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
+            PassthroughSslSocket(s)
+        override fun createSocket(host: String, port: Int): Socket = throw UnsupportedOperationException()
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            throw UnsupportedOperationException()
+        override fun createSocket(host: InetAddress, port: Int): Socket = throw UnsupportedOperationException()
+        override fun createSocket(
+            address: InetAddress,
+            port: Int,
+            localAddress: InetAddress,
+            localPort: Int,
+        ): Socket = throw UnsupportedOperationException()
+    }
+
+    private class PassthroughSslSocket(private val delegate: Socket) : SSLSocket() {
+        private var protocols = arrayOf("TLSv1.3", "TLSv1.2")
+        override fun getInputStream(): InputStream = delegate.getInputStream()
+        override fun getOutputStream(): OutputStream = delegate.getOutputStream()
+        override fun setSoTimeout(timeout: Int) { delegate.soTimeout = timeout }
+        override fun getSoTimeout(): Int = delegate.soTimeout
+        override fun close() { delegate.close() }
+        override fun getSupportedCipherSuites(): Array<String> = emptyArray()
+        override fun getEnabledCipherSuites(): Array<String> = emptyArray()
+        override fun setEnabledCipherSuites(suites: Array<out String>?) {}
+        override fun getSupportedProtocols(): Array<String> = protocols
+        override fun getEnabledProtocols(): Array<String> = protocols
+        override fun setEnabledProtocols(protocols: Array<out String>?) {
+            this.protocols = protocols?.map { it }?.toTypedArray() ?: emptyArray()
+        }
+        override fun getSession(): SSLSession? = null
+        override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+        override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+        override fun startHandshake() {}
+        override fun setUseClientMode(mode: Boolean) {}
+        override fun getUseClientMode(): Boolean = true
+        override fun setNeedClientAuth(need: Boolean) {}
+        override fun getNeedClientAuth(): Boolean = false
+        override fun setWantClientAuth(want: Boolean) {}
+        override fun getWantClientAuth(): Boolean = false
+        override fun setEnableSessionCreation(flag: Boolean) {}
+        override fun getEnableSessionCreation(): Boolean = false
     }
 }

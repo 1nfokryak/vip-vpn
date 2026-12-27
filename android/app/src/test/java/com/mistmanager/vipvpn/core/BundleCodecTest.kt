@@ -87,7 +87,7 @@ class BundleCodecTest {
     }
 
     @Test
-    fun exportBundlePreservesMatchingReserveAndProfiles() {
+    fun bundleParseClearsReserveAndApplyPreservesLocalReserve() {
         val p1 = ProfileParser.createProfile("hy2://secret1@one.example.org:443#One", "")
         val p2 = ProfileParser.createProfile("hy2://secret2@two.example.org:443#Two", "")
         val reserve = p2.identity().map { it.toInt() and 0xFF }
@@ -95,11 +95,76 @@ class BundleCodecTest {
         val exported = BundleCodec.exportBundle(settings, listOf(p1, p2))
         val parsed = BundleCodec.parse(exported)
         assertEquals(2, parsed.profiles.size)
-        assertEquals(reserve, parsed.settings.reserve)
+        assertNull(parsed.settings.reserve)
 
-        val (state, added) = AppState().applyBundle(parsed)
+        val (emptyApplied, added) = AppState().applyBundle(parsed)
         assertEquals(2, added)
-        assertEquals("Two", state.reserveProfile()?.name)
+        assertNull(emptyApplied.reserveProfile())
+
+        val initial = AppState(
+            profiles = listOf(p1, p2),
+            selected = 0,
+            settings = Settings(reserve = reserve),
+        )
+        val (kept, _) = initial.applyBundle(parsed)
+        assertEquals(reserve, kept.settings.reserve)
+        assertEquals("Two", kept.reserveProfile()?.name)
+    }
+
+    @Test
+    fun bundleParseSanitizesProfileNames() {
+        val raw = """
+            {
+              "format": "vip-vpn-config",
+              "version": 1,
+              "settings": {"strict": true},
+              "profiles": [
+                {"name": "  Bad\n\r\u0007Name\t  ", "key": "hy2://secret@example.org:443#orig"}
+              ]
+            }
+        """.trimIndent()
+        val parsed = BundleCodec.parse(raw)
+        assertEquals(1, parsed.profiles.size)
+        val sanitized = parsed.profiles[0].name
+        assertTrue(sanitized.isNotBlank())
+        assertEquals(sanitized.trim(), sanitized)
+        assertTrue(sanitized.none { it.isISOControl() })
+        assertFalse(sanitized.contains('\n'))
+        assertFalse(sanitized.contains('\r'))
+    }
+
+    @Test
+    fun applyBundlePreservesSecurityFlagsAndLocalAutoPauseWhenOmitted() {
+        val old = AppState(
+            settings = Settings(
+                strict = true,
+                secureDns = true,
+                networkLock = true,
+                autoPause = true,
+                autoPausePackages = listOf("ru.example.bank"),
+            ),
+        )
+        val raw = """
+            {
+              "format": "vip-vpn-config",
+              "version": 1,
+              "settings": {
+                "strict": false,
+                "secure_dns": false,
+                "network_lock": false,
+                "dns": "1.1.1.1"
+              },
+              "profiles": []
+            }
+        """.trimIndent()
+        val parsed = BundleCodec.parse(raw)
+        val (applied, _) = old.applyBundle(parsed)
+        assertEquals("1.1.1.1", applied.settings.dns)
+        assertTrue(applied.settings.strict)
+        assertTrue(applied.settings.secureDns)
+        assertTrue(applied.settings.networkLock)
+        assertTrue(applied.settings.autoPause)
+        assertEquals(listOf("ru.example.bank"), applied.settings.autoPausePackages)
     }
 
     @Test

@@ -41,9 +41,9 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.util.Collections
+import java.util.HashMap
 import java.util.LinkedHashMap
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicReference
 class AndroidPlatformInterface(
     private val context: Context,
     private val vpnService: VpnService?,
+    private val onPhysicalNetworkChanged: (() -> Unit)? = null,
 ) : PlatformInterface {
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -65,7 +66,8 @@ class AndroidPlatformInterface(
         ArrayBlockingQueue(DNS_QUEUE_CAPACITY),
         { r -> Thread(r, "vip-local-dns").apply { isDaemon = true } },
     )
-    private val physicalNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
+    private val networkLock = Any()
+    private val physicalNetworks = HashMap<Network, NetworkCapabilities>()
     private val uidPackagesCache = Collections.synchronizedMap(
         object : LinkedHashMap<Int, CachedUidPackages>(64, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, CachedUidPackages>?): Boolean =
@@ -89,11 +91,11 @@ class AndroidPlatformInterface(
                 dnsExecutor.execute {
                     try {
                         val activeNet = currentPhysicalNetwork()
-                        val addresses = if (activeNet != null) {
-                            activeNet.getAllByName(domain)
-                        } else {
-                            InetAddress.getAllByName(domain)
+                        if (activeNet == null) {
+                            ctx.errorCode(2) // SERVFAIL
+                            return@execute
                         }
+                        val addresses = activeNet.getAllByName(domain)
                         val filtered = addresses.filter { addr ->
                             when (network) {
                                 "ip4" -> addr is Inet4Address
@@ -138,10 +140,6 @@ class AndroidPlatformInterface(
         val builder = service.Builder()
             .setSession("VIP VPN")
             .setMtu(options.mtu)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            builder.setMetered(false)
-        }
 
         var hasV4Address = false
         options.inet4Address?.forEachPrefix { prefix ->
@@ -253,6 +251,7 @@ class AndroidPlatformInterface(
                 VpnEngineBus.appendLog("Предупреждение: не удалось закрыть прежний TUN: ${e.message}")
             }
         }
+        applyUnderlyingNetwork(currentPhysicalNetwork())
         return pfd.fd
     }
 
@@ -302,10 +301,16 @@ class AndroidPlatformInterface(
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
 
-    private fun networkScore(network: Network, caps: NetworkCapabilities): Int {
+    private fun networkScore(
+        network: Network,
+        caps: NetworkCapabilities,
+        active: Network?,
+        activeCaps: NetworkCapabilities?,
+    ): Int {
         var score = 0
-        if (network == connectivityManager.activeNetwork) score += 100
+        if (network == active && isPhysicalCaps(activeCaps)) score += 100
         if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 40
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) score -= 50
         score += when {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 30
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 20
@@ -315,31 +320,32 @@ class AndroidPlatformInterface(
         return score
     }
 
-    private fun pickBestPhysicalNetwork(): Pair<Network, NetworkCapabilities>? {
+    private fun pickBestPhysicalNetwork(
+        active: Network? = connectivityManager.activeNetwork,
+        activeCaps: NetworkCapabilities? = active?.let { connectivityManager.getNetworkCapabilities(it) },
+    ): Pair<Network, NetworkCapabilities>? {
         var best: Pair<Network, NetworkCapabilities>? = null
         var bestScore = Int.MIN_VALUE
-        for ((net, caps) in physicalNetworks) {
-            if (!isPhysicalCaps(caps)) continue
-            val s = networkScore(net, caps)
-            if (s > bestScore) {
-                bestScore = s
-                best = net to caps
+        synchronized(networkLock) {
+            for ((net, caps) in physicalNetworks) {
+                if (!isPhysicalCaps(caps)) continue
+                val s = networkScore(net, caps, active, activeCaps)
+                if (s > bestScore) {
+                    bestScore = s
+                    best = net to caps
+                }
             }
         }
         if (best != null) return best
-        val active = connectivityManager.activeNetwork
-        if (active != null) {
-            val activeCaps = connectivityManager.getNetworkCapabilities(active)
-            if (isPhysicalCaps(activeCaps)) {
-                return active to activeCaps!!
-            }
+        if (active != null && isPhysicalCaps(activeCaps)) {
+            return active to activeCaps!!
         }
         @Suppress("DEPRECATION")
         val all = runCatching { connectivityManager.allNetworks }.getOrNull() ?: return null
         for (net in all) {
             val caps = connectivityManager.getNetworkCapabilities(net)
             if (!isPhysicalCaps(caps)) continue
-            val s = networkScore(net, caps!!)
+            val s = networkScore(net, caps!!, active, activeCaps)
             if (s > bestScore) {
                 bestScore = s
                 best = net to caps
@@ -349,7 +355,7 @@ class AndroidPlatformInterface(
     }
 
     private fun currentPhysicalNetwork(): Network? {
-        val current = defaultNetwork
+        val current = synchronized(networkLock) { defaultNetwork }
         if (current != null && isPhysicalCaps(connectivityManager.getNetworkCapabilities(current))) {
             return current
         }
@@ -367,30 +373,42 @@ class AndroidPlatformInterface(
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         stopMonitorLocked()
-        physicalNetworks.clear()
+        synchronized(networkLock) {
+            physicalNetworks.clear()
+        }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val caps = connectivityManager.getNetworkCapabilities(network) ?: return
                 if (!isPhysicalCaps(caps)) return
-                physicalNetworks[network] = caps
+                synchronized(networkLock) {
+                    physicalNetworks[network] = caps
+                }
                 refreshBestNetwork(listener)
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (!isPhysicalCaps(caps)) {
-                    physicalNetworks.remove(network)
-                    if (defaultNetwork == network) refreshBestNetwork(listener)
+                    val wasDefault = synchronized(networkLock) {
+                        physicalNetworks.remove(network)
+                        defaultNetwork == network
+                    }
+                    if (wasDefault) refreshBestNetwork(listener)
                     return
                 }
-                physicalNetworks[network] = caps
+                synchronized(networkLock) {
+                    physicalNetworks[network] = caps
+                }
                 refreshBestNetwork(listener)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 val caps = connectivityManager.getNetworkCapabilities(network) ?: return
                 if (!isPhysicalCaps(caps)) return
-                physicalNetworks[network] = caps
-                if (defaultNetwork == network) {
+                val isDefault = synchronized(networkLock) {
+                    physicalNetworks[network] = caps
+                    defaultNetwork == network
+                }
+                if (isDefault) {
                     updateListener(network, listener, caps = caps, linkProperties = linkProperties)
                 } else {
                     refreshBestNetwork(listener)
@@ -398,8 +416,11 @@ class AndroidPlatformInterface(
             }
 
             override fun onLost(network: Network) {
-                physicalNetworks.remove(network)
-                if (defaultNetwork == network) {
+                val wasDefault = synchronized(networkLock) {
+                    physicalNetworks.remove(network)
+                    defaultNetwork == network
+                }
+                if (wasDefault) {
                     refreshBestNetwork(listener)
                 }
             }
@@ -415,20 +436,44 @@ class AndroidPlatformInterface(
     }
 
     private fun refreshBestNetwork(listener: InterfaceUpdateListener) {
-        val best = pickBestPhysicalNetwork()
+        val active = connectivityManager.activeNetwork
+        val activeCaps = active?.let { connectivityManager.getNetworkCapabilities(it) }
+        val fallbackBest = pickBestPhysicalNetwork(active = active, activeCaps = activeCaps)
+
+        var selected: Pair<Network, NetworkCapabilities>? = null
+        var changed = false
+        synchronized(networkLock) {
+            var bestScore = Int.MIN_VALUE
+            for ((net, caps) in physicalNetworks) {
+                if (!isPhysicalCaps(caps)) continue
+                val s = networkScore(net, caps, active, activeCaps)
+                if (s > bestScore) {
+                    bestScore = s
+                    selected = net to caps
+                }
+            }
+            if (selected == null) {
+                selected = fallbackBest
+            }
+            val newNet = selected?.first
+            changed = defaultNetwork != newNet
+            defaultNetwork = newNet
+        }
+
+        val best = selected
         if (best == null) {
-            defaultNetwork = null
             applyUnderlyingNetwork(null)
             listener.updateDefaultInterface("", -1, false, false)
             return
         }
         val (network, caps) = best
-        val changed = defaultNetwork != network
-        defaultNetwork = network
         if (changed) {
             applyUnderlyingNetwork(network)
         }
         updateListener(network, listener, caps = caps)
+        if (changed) {
+            onPhysicalNetworkChanged?.invoke()
+        }
     }
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
@@ -436,9 +481,14 @@ class AndroidPlatformInterface(
     }
 
     private fun stopMonitorLocked() {
-        physicalNetworks.clear()
-        val cb = defaultNetworkCallback ?: return
-        defaultNetworkCallback = null
+        val cb: ConnectivityManager.NetworkCallback?
+        synchronized(networkLock) {
+            physicalNetworks.clear()
+            defaultNetwork = null
+            cb = defaultNetworkCallback
+            defaultNetworkCallback = null
+        }
+        if (cb == null) return
         try {
             connectivityManager.unregisterNetworkCallback(cb)
         } catch (_: Exception) {

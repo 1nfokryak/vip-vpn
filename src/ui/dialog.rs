@@ -184,14 +184,15 @@ pub(super) unsafe extern "system" fn dialog_proc(
     w: usize,
     l: isize,
 ) -> isize {
-    match msg {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_CLOSE => {
             PostMessageW(hwnd, WM_COMMAND, CANCEL, 0);
             0
         }
         WM_DESTROY => 0,
         _ => proc(hwnd, msg, w, l),
-    }
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, w, l))
 }
 
 #[cfg(test)]

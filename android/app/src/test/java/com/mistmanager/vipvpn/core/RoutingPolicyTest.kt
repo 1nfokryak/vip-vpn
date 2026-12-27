@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -95,22 +96,50 @@ class RoutingPolicyTest {
 
         val rules = policy.compile(tun = true, interactiveTag = null)
         val order = rules.mapNotNull { it["outbound"]?.jsonPrimitive?.contentOrNull }
-        // port 853(vip), ip_is_private(direct), Exact(vip), sub.example.org(vip),
-        // example.org(direct), 10.0.1.0/24(vip), 10.0.0.0/8(direct), app:com.example.app(direct)
+        // port 853(vip), 10.0.1.0/24(vip), 10.0.0.0/8(direct), ip_is_private(direct),
+        // Exact(vip), sub.example.org(vip), example.org(direct), app:com.example.app(direct)
         assertEquals(
-            listOf("vip", "direct", "vip", "vip", "direct", "vip", "direct", "direct"),
+            listOf("vip", "vip", "direct", "direct", "vip", "vip", "direct", "direct"),
             order,
         )
         assertEquals("hijack-dns", rules[0]["action"]!!.jsonPrimitive.content)
         assertEquals(853, rules[1]["port"]!!.jsonPrimitive.content.toInt())
         assertEquals("vip", rules[1]["outbound"]!!.jsonPrimitive.content)
         assertEquals("reject", rules[2]["action"]!!.jsonPrimitive.content)
-        assertTrue(rules[3]["ip_is_private"]!!.jsonPrimitive.boolean)
-        assertEquals("direct", rules[3]["outbound"]!!.jsonPrimitive.content)
-        assertEquals("sniff", rules[4]["action"]!!.jsonPrimitive.content)
-        assertEquals("150ms", rules[4]["timeout"]!!.jsonPrimitive.content)
-        assertEquals("sniff", rules[5]["action"]!!.jsonPrimitive.content)
-        assertEquals("150ms", rules[5]["timeout"]!!.jsonPrimitive.content)
+
+        // Network (ip_cidr) rules appear before ip_is_private -> direct
+        val privateIdx = rules.indexOfFirst { it["ip_is_private"]?.jsonPrimitive?.boolean == true }
+        val cidrVipIdx = rules.indexOfFirst {
+            it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("10.0.1.0/24")
+        }
+        val cidrDirectIdx = rules.indexOfFirst {
+            it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("10.0.0.0/8")
+        }
+        assertTrue(cidrVipIdx in 3 until privateIdx)
+        assertTrue(cidrDirectIdx in (cidrVipIdx + 1) until privateIdx)
+        assertEquals("direct", rules[privateIdx]["outbound"]!!.jsonPrimitive.content)
+
+        // IPv6 ::/0 reject appears right after ip_is_private -> direct when tun == true
+        val v6Reject = rules[privateIdx + 1]
+        assertEquals(listOf("::/0"), v6Reject["ip_cidr"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("reject", v6Reject["action"]!!.jsonPrimitive.content)
+
+        assertEquals("sniff", rules[privateIdx + 2]["action"]!!.jsonPrimitive.content)
+        assertEquals("150ms", rules[privateIdx + 2]["timeout"]!!.jsonPrimitive.content)
+        assertEquals("sniff", rules[privateIdx + 3]["action"]!!.jsonPrimitive.content)
+        assertEquals("150ms", rules[privateIdx + 3]["timeout"]!!.jsonPrimitive.content)
+
+        // tun == false omits ::/0 reject, keeps Network rules before ip_is_private -> direct
+        val noTunRules = policy.compile(tun = false, interactiveTag = null)
+        val noTunPrivateIdx = noTunRules.indexOfFirst { it["ip_is_private"]?.jsonPrimitive?.boolean == true }
+        val noTunCidrIdx = noTunRules.indexOfFirst {
+            it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("10.0.1.0/24")
+        }
+        assertTrue(noTunCidrIdx in 0 until noTunPrivateIdx)
+        assertTrue(noTunRules.none {
+            it["action"]?.jsonPrimitive?.contentOrNull == "reject" &&
+                it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("::/0")
+        })
 
         // Windows Program/File rules are preserved in policy but skipped on Android compile
         val rendered = rules.toString()
@@ -153,12 +182,14 @@ class RoutingPolicyTest {
 
         // Default empty policy
         val defaultRules = RoutingPolicy().compile(tun = true, interactiveTag = null)
-        assertEquals(4, defaultRules.size)
+        assertEquals(5, defaultRules.size)
         assertEquals("hijack-dns", defaultRules[0]["action"]!!.jsonPrimitive.content)
         assertEquals(853, defaultRules[1]["port"]!!.jsonPrimitive.content.toInt())
         assertEquals("vip", defaultRules[1]["outbound"]!!.jsonPrimitive.content)
         assertEquals("reject", defaultRules[2]["action"]!!.jsonPrimitive.content)
         assertTrue(defaultRules[3]["ip_is_private"]!!.jsonPrimitive.boolean)
         assertEquals("direct", defaultRules[3]["outbound"]!!.jsonPrimitive.content)
+        assertEquals(listOf("::/0"), defaultRules[4]["ip_cidr"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("reject", defaultRules[4]["action"]!!.jsonPrimitive.content)
     }
 }

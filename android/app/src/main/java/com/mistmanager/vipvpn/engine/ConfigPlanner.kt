@@ -38,10 +38,7 @@ class ConnectionPlan(val links: List<PlanLink>) {
         }
 
     fun supportsInteractiveSplit(): Boolean =
-        links.any { link ->
-            val tr = link.outbound.nestedString("transport", "type")
-            tr == "grpc" || tr == "http" || tr == "h2"
-        }
+        links.any(::isInteractive)
 
     fun separateDns(settings: Settings): Boolean =
         settings.secureDns && supportsInteractiveSplit() && ConfigPlanner.probeHost(settings) != null
@@ -49,6 +46,12 @@ class ConnectionPlan(val links: List<PlanLink>) {
     companion object {
         const val NOTE_REALITY_UTLS_RETRY = "Подключено с резервным профилем uTLS для REALITY."
         const val NOTE_TLS_RECORD_FRAGMENT = "Установлено соединение с разделением записей TLS."
+
+        fun isInteractive(link: PlanLink): Boolean =
+            !link.reserve &&
+                link.outbound.nestedString("transport", "type") in setOf("grpc", "http") &&
+                link.outbound.nestedBoolean("tls", "enabled") == true &&
+                link.outbound.nestedBoolean("tls", "insecure") != true
 
         fun build(
             primary: Endpoint,
@@ -150,8 +153,9 @@ object ConfigPlanner {
         if (!secure) {
             return if (tag == "bootstrap") {
                 buildJsonObject {
-                    put("type", "local")
+                    put("type", "udp")
                     put("tag", tag)
+                    put("server", ip)
                 }
             } else {
                 buildJsonObject {
@@ -187,6 +191,7 @@ object ConfigPlanner {
         settings: Settings,
         tun: Boolean,
         ports: EnginePorts,
+        initialLinkIndex: Int = 0,
     ): JsonObject {
         require(plan.links.isNotEmpty()) { "План подключения пуст." }
 
@@ -195,9 +200,11 @@ object ConfigPlanner {
         val rules = ArrayList<JsonObject>()
         val users = ArrayList<JsonObject>()
         val tags = ArrayList<String>()
+        val wgDnsServers = ArrayList<JsonObject>()
 
         for (link in plan.links) {
-            if (link.outbound.stringField("type") == "wireguard") {
+            val isWireGuard = link.outbound.stringField("type") == "wireguard"
+            if (isWireGuard) {
                 endpoints.add(link.outbound)
             } else {
                 servers.add(link.outbound)
@@ -207,6 +214,20 @@ object ConfigPlanner {
                 put("username", link.tag)
                 put("password", ports.probeToken)
             })
+            if (isWireGuard) {
+                // Проба WireGuard-резерва не должна зависеть от DNS через мёртвый vip.
+                val dnsTag = "via-${link.tag}"
+                wgDnsServers.add(
+                    dnsServer(settings.dns, dnsTag, settings.secureDns)
+                        .withField("detour", JsonPrimitive(link.tag)),
+                )
+                rules.add(buildJsonObject {
+                    put("inbound", "health")
+                    put("auth_user", link.tag)
+                    put("action", "resolve")
+                    put("server", dnsTag)
+                })
+            }
             rules.add(buildJsonObject {
                 put("inbound", "health")
                 put("auth_user", link.tag)
@@ -222,24 +243,30 @@ object ConfigPlanner {
             put("action", "reject")
         })
 
-        // Внутренний прокси приложения (обновление/подписки) всегда идёт через VPN,
-        // независимо от пользовательских правил маршрутизации.
+        // Внутренний прокси приложения (обновление/подписки) доступен только с токеном
+        // и всегда идёт через VPN, независимо от пользовательских правил маршрутизации.
         if (ports.appProxyPort > 0) {
             rules.add(buildJsonObject {
                 put("inbound", "app-vpn")
+                put("auth_user", "app")
                 put("action", "route")
                 put("outbound", "vip")
+            })
+            rules.add(buildJsonObject {
+                put("inbound", "app-vpn")
+                put("action", "reject")
             })
         }
 
         val interactive = if (tun && plan.separateDns(settings)) "vip-interactive" else null
         rules.addAll(settings.routes.compile(tun = tun, interactiveTag = interactive))
 
+        val defaultTag = tags[initialLinkIndex.coerceIn(0, tags.lastIndex)]
         servers.add(buildJsonObject {
             put("type", "selector")
             put("tag", "vip")
             put("outbounds", buildJsonArray { tags.forEach { add(JsonPrimitive(it)) } })
-            put("default", tags.first())
+            put("default", defaultTag)
             put("interrupt_exist_connections", !plan.sameServerGrpc())
         })
         servers.add(buildJsonObject {
@@ -258,6 +285,7 @@ object ConfigPlanner {
             val paths = ArrayList<String>(plan.links.size + 1)
             paths.add("vip")
             for (link in plan.links) {
+                if (!ConnectionPlan.isInteractive(link)) continue
                 val tag = "interactive-${link.tag}"
                 servers.add(link.outbound.withField("tag", JsonPrimitive(tag)))
                 paths.add(tag)
@@ -273,12 +301,14 @@ object ConfigPlanner {
         }
 
         val inbounds = ArrayList<JsonObject>(4)
-        inbounds.add(buildJsonObject {
-            put("type", "mixed")
-            put("tag", "local")
-            put("listen", "127.0.0.1")
-            put("listen_port", ports.localPort)
-        })
+        if (!tun) {
+            inbounds.add(buildJsonObject {
+                put("type", "mixed")
+                put("tag", "local")
+                put("listen", "127.0.0.1")
+                put("listen_port", ports.localPort)
+            })
+        }
         inbounds.add(buildJsonObject {
             put("type", "http")
             put("tag", "health")
@@ -292,6 +322,12 @@ object ConfigPlanner {
                 put("tag", "app-vpn")
                 put("listen", "127.0.0.1")
                 put("listen_port", ports.appProxyPort)
+                put("users", buildJsonArray {
+                    add(buildJsonObject {
+                        put("username", "app")
+                        put("password", ports.probeToken)
+                    })
+                })
             })
         }
         if (tun) {
@@ -299,7 +335,10 @@ object ConfigPlanner {
                 put("type", "tun")
                 put("tag", "vpn-in")
                 put("interface_name", "VIP-VPN")
-                put("address", buildJsonArray { add(JsonPrimitive("172.30.250.1/30")) })
+                put("address", buildJsonArray {
+                    add(JsonPrimitive("172.30.250.1/30"))
+                    add(JsonPrimitive("fdfe:dcba:9876::1/126"))
+                })
                 put("mtu", settings.mtu)
                 put("auto_route", true)
                 put("strict_route", true)
@@ -349,6 +388,7 @@ object ConfigPlanner {
                     add(bootstrap)
                     add(remote)
                     add(localHosts)
+                    wgDnsServers.forEach { add(it) }
                 })
                 put("rules", buildJsonArray {
                     add(buildJsonObject {

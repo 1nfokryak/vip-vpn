@@ -12,14 +12,15 @@ pub(super) struct Monitor<'a> {
     settings: &'a Settings,
     tx: &'a Sender<Event>,
     cancel: &'a AtomicBool,
-    next: Instant,
-    failures: u8,
+    pub(super) next: Instant,
+    pub(super) failures: u8,
+    pub(super) alerted: bool,
     api_failures: u8,
-    slow: bool,
-    compare_after: Instant,
-    split_dns: bool,
-    dns_active: bool,
-    dns_check: Option<Instant>,
+    pub(super) slow: bool,
+    pub(super) compare_after: Instant,
+    pub(super) split_dns: bool,
+    pub(super) dns_active: bool,
+    pub(super) dns_check: Option<Instant>,
 }
 
 impl<'a> Monitor<'a> {
@@ -40,6 +41,7 @@ impl<'a> Monitor<'a> {
             cancel,
             next: now + REGULAR,
             failures: 0,
+            alerted: false,
             api_failures: 0,
             slow: false,
             compare_after: now,
@@ -75,8 +77,10 @@ impl<'a> Monitor<'a> {
             if link.is_some_and(Plan::is_interactive) {
                 let selected = self.ctl.set_dns_path(link).is_ok();
                 self.verify_dns(selected);
+            } else if self.ctl.set_dns_path(None).is_err() {
+                self.dns_active = true;
+                self.dns_check = Some(Instant::now() + CONFIRM);
             } else {
-                let _ = self.ctl.set_dns_path(None);
                 self.dns_active = false;
                 self.dns_check = None;
             }
@@ -163,6 +167,7 @@ impl<'a> Monitor<'a> {
                     let _ = self.tx.send(Event::Latency(ms));
                 }
                 self.failures = 0;
+                self.alerted = false;
                 let slow = grpc && ms >= SLOW_MS && Instant::now() >= self.compare_after;
                 if slow && self.slow {
                     online = self.candidate(current, Some(ms), pending.take());
@@ -183,14 +188,24 @@ impl<'a> Monitor<'a> {
                 self.slow = false;
                 self.failures = self.failures.saturating_add(1);
                 let speculative = pending.take();
-                if self.failures == 1 && speculative.is_none() {
-                    let _ = self.tx.send(Event::Alert(
-                        "Нет ответа HTTPS. Повторная проверка через 3 с.".into(),
-                    ));
-                } else if let Some(path) = self.candidate(current, None, speculative) {
+                let switched = if self.failures == 1 && speculative.is_none() {
+                    None
+                } else {
+                    self.candidate(current, None, speculative)
+                };
+                if let Some(path) = switched {
                     online = Some(path);
                     self.failures = 0;
+                    self.alerted = false;
                     self.compare_after = Instant::now() + COOLDOWN;
+                } else if !self.alerted {
+                    self.alerted = true;
+                    let msg = if self.failures == 1 {
+                        "Нет ответа HTTPS. Повторная проверка через 3 с."
+                    } else {
+                        "Нет ответа HTTPS. Повторная проверка."
+                    };
+                    let _ = self.tx.send(Event::Alert(msg.into()));
                 }
             }
         }

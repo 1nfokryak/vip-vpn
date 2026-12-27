@@ -196,8 +196,13 @@ class ClashApiClient(
     fun checkDns(apiPort: Int, secret: String, settings: Settings): Boolean {
         val host = ConfigPlanner.probeHost(settings) ?: return false
         val encodedHost = URLEncoder.encode(host, "UTF-8")
-        val obj = queryApi(apiPort, secret, "/dns/query?name=$encodedHost&type=A", MAX_DNS_RESPONSE_BYTES, DNS_TIMEOUT_MS)
-            ?: return false
+        val obj = queryApi(
+            apiPort,
+            secret,
+            "/dns/query?name=$encodedHost&type=A&disable_cache=true",
+            MAX_DNS_RESPONSE_BYTES,
+            DNS_TIMEOUT_MS,
+        ) ?: return false
         return hasIpv4Answer(obj)
     }
 
@@ -356,7 +361,7 @@ class ClashApiClient(
     companion object {
         const val DEFAULT_PROBE_TIMEOUT_MS = 10_000
         const val FAST_GRPC_TIMEOUT_MS = 4_000
-        const val API_TIMEOUT_MS = 800
+        const val API_TIMEOUT_MS = 2_000
         const val TRAFFIC_READ_TIMEOUT_MS = 3_000
         const val DNS_TIMEOUT_MS = 4_000
         private const val MAX_HEADER_BYTES = 16 * 1024

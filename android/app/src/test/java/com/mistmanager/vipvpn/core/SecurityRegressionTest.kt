@@ -67,6 +67,10 @@ class SecurityRegressionTest {
         val confirmed = old.applyBundle(BundleCodec.parse(preview.text)).first
         assertEquals(RoutePath.Direct, confirmed.settings.routes.default)
         assertEquals(profile.key, confirmed.current()?.key)
+        assertTrue(confirmed.settings.strict)
+        assertTrue(confirmed.settings.secureDns)
+        assertTrue(confirmed.settings.networkLock)
+        assertTrue(confirmed.settings.autoPause)
     }
 
     @Test

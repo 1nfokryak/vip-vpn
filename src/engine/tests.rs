@@ -239,13 +239,23 @@ fn encrypted_dns_and_dedicated_health_path() {
     );
     assert_eq!(cfg["route"]["rules"][0]["inbound"], "health");
     assert_eq!(cfg["route"]["final"], "direct");
-    // В Windows strict_route с адресом только IPv4 блокирует внешний
-    // обход по IPv6, а hijack добавляет фильтры для DNS в обоих семействах.
+    // В Windows TUN захватывает IPv4 и IPv6; ::/0 отклоняется после
+    // ip_is_private, а hijack добавляет фильтры для DNS в обоих семействах.
     assert_eq!(cfg["inbounds"][2]["auto_route"], true);
     assert_eq!(cfg["inbounds"][2]["strict_route"], true);
     assert_eq!(cfg["inbounds"][2]["dns_mode"], "hijack");
     assert_eq!(cfg["inbounds"][2]["stack"], "gvisor");
-    assert_eq!(cfg["inbounds"][2]["address"], json!(["172.30.250.1/30"]));
+    assert_eq!(
+        cfg["inbounds"][2]["address"],
+        json!(["172.30.250.1/30", "fdfe:dcba:9876::1/126"])
+    );
+    let tun_rules = cfg["route"]["rules"].as_array().unwrap();
+    let priv_idx = tun_rules
+        .iter()
+        .position(|r| r["ip_is_private"] == true)
+        .unwrap();
+    assert_eq!(tun_rules[priv_idx + 1]["ip_cidr"], json!(["::/0"]));
+    assert_eq!(tun_rules[priv_idx + 1]["action"], "reject");
     assert_eq!(cfg["dns"]["strategy"], "ipv4_only");
     assert_eq!(cfg["dns"]["servers"][2]["type"], "hosts");
     assert_eq!(cfg["dns"]["rules"][0]["domain"], json!(["localhost"]));
@@ -256,7 +266,8 @@ fn encrypted_dns_and_dedicated_health_path() {
     s.secure_dns = false;
     s.tls_retry = false;
     let cfg = control.config(&Plan::new(&main, None, &s), &s, true, 0);
-    assert_eq!(cfg["dns"]["servers"][0]["type"], "local");
+    assert_eq!(cfg["dns"]["servers"][0]["type"], "udp");
+    assert_eq!(cfg["dns"]["servers"][0]["server"], s.dns);
     assert_eq!(cfg["dns"]["servers"][1]["type"], "tcp");
     assert!(!cfg.to_string().contains("record_fragment"));
 }
@@ -1180,4 +1191,257 @@ fn wireguard_reserve_avoids_vip_dns_deadlock() {
         .unwrap()
         .iter()
         .any(|o| o["tag"] == wg_link.tag || o["tag"] == format!("interactive-{}", wg_link.tag)));
+}
+
+#[test]
+fn android_app_rules_round_trip_and_are_ignored_on_windows() {
+    use crate::routing::{is_valid_android_package, Path, Policy, Target};
+    assert!(is_valid_android_package("com.example.Messenger_2"));
+    assert!(is_valid_android_package("ru.sberbankmobile"));
+    for bad in [
+        "",
+        "single",
+        "1com.example",
+        "com..example",
+        "com.example-app",
+        "com.bad\nname",
+        "ru.приложение",
+    ] {
+        assert!(!is_valid_android_package(bad), "expected invalid: {bad}");
+    }
+    let long_pkg = format!("com.{}", "a".repeat(252));
+    assert!(!is_valid_android_package(&long_pkg));
+
+    let raw = r#"{
+        "format": "vip-vpn-config",
+        "version": 1,
+        "settings": {
+            "routes": {
+                "default": "Vpn",
+                "rules": [
+                    {"target": {"App": "com.example.Messenger"}, "path": "Direct"},
+                    {"target": {"Domain": "example.org"}, "path": "Direct"}
+                ]
+            }
+        },
+        "profiles": []
+    }"#;
+    let parsed = crate::store::Bundle::parse(raw).unwrap();
+    assert_eq!(parsed.settings.routes.rules.len(), 2);
+    assert_eq!(
+        parsed.settings.routes.rules[0].target,
+        Target::App("com.example.Messenger".into())
+    );
+    assert_eq!(
+        parsed.settings.routes.rules[0].target.display(),
+        "app:com.example.Messenger"
+    );
+    assert_eq!(
+        Target::parse("APP:com.example.Messenger").unwrap(),
+        Target::App("com.example.Messenger".into())
+    );
+    let compact_routes = serde_json::to_string(&parsed.settings.routes).unwrap();
+    assert!(compact_routes.contains(r#"{"App":"com.example.Messenger"}"#));
+    let exported = crate::store::Bundle::export_settings(&parsed.settings).unwrap();
+    let reparsed = crate::store::Bundle::parse(&exported).unwrap();
+    assert_eq!(reparsed.settings.routes.rules.len(), 2);
+    let compiled = parsed.settings.routes.compile(true, None);
+    let text = serde_json::to_string(&compiled).unwrap();
+    assert!(!text.contains("Messenger"));
+    assert!(!text.contains("package_name"));
+    assert!(text.contains("example.org"));
+
+    let mut invalid_policy = Policy::default();
+    invalid_policy.rules.push(crate::routing::Rule {
+        target: Target::App("bad".into()),
+        path: Path::Direct,
+    });
+    assert!(invalid_policy.validate().is_err());
+    assert!(Target::parse("app:com.example.exe").is_ok());
+}
+
+#[test]
+fn settings_auto_pause_fields_round_trip() {
+    let raw = r#"{
+        "format": "vip-vpn-config",
+        "version": 1,
+        "settings": {
+            "auto_pause": true,
+            "auto_pause_packages": ["ru.sberbankmobile", "com.example.bank"]
+        },
+        "profiles": []
+    }"#;
+    let parsed = crate::store::Bundle::parse(raw).unwrap();
+    assert!(parsed.settings.auto_pause);
+    assert_eq!(
+        parsed.settings.auto_pause_packages,
+        vec!["ru.sberbankmobile", "com.example.bank"]
+    );
+    let exported = crate::store::Bundle::export_settings(&parsed.settings).unwrap();
+    let reparsed = crate::store::Bundle::parse(&exported).unwrap();
+    assert!(reparsed.settings.auto_pause);
+    assert_eq!(
+        reparsed.settings.auto_pause_packages,
+        parsed.settings.auto_pause_packages
+    );
+    // По умолчанию поля не засоряют экспорт Windows.
+    let default_export = crate::store::Bundle::export_settings(&Settings::default()).unwrap();
+    assert!(!default_export.contains("auto_pause"));
+}
+
+#[test]
+fn profiles_backup_fallback_and_corrupt_profile_quarantine() {
+    let dir = std::env::temp_dir().join(format!(
+        "vip-vpn-store-bak-{}-{}",
+        getrandom::u64().unwrap(),
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let primary = dir.join("profiles.dpapi");
+    let backup = crate::store::backup_path(&primary);
+    assert_eq!(
+        backup.file_name().and_then(|n| n.to_str()),
+        Some("profiles.dpapi.bak")
+    );
+
+    let good1 = Profile::new("hy2://pass1@one.example.org", "One").unwrap();
+    let good2 = Profile::new("hy2://pass2@two.example.org", "Two").unwrap();
+    let mut state = crate::store::State::default();
+    state.settings.reserve = Some(good1.identity());
+    state.merge(vec![good1.clone(), good2.clone()]).unwrap();
+    state.selected = 1;
+    let mut plain = serde_json::to_vec(&state).unwrap();
+    let sealed = crate::store::protect(&mut plain, true).unwrap();
+    std::fs::write(&primary, &sealed).unwrap();
+    crate::store::backup_file(&primary, &backup).unwrap();
+
+    // Повреждённый основной файл откатывается на profiles.dpapi.bak.
+    std::fs::write(&primary, b"corrupted-dpapi-bytes").unwrap();
+    let recovered = crate::store::load_state_with_backup(&primary).unwrap();
+    assert_eq!(recovered.profiles.len(), 2);
+    assert_eq!(recovered.selected, 1);
+
+    // Один битый профиль отбрасывается без падения запуска, reserve сбрасывается.
+    let mixed = json!({
+        "profiles": [
+            {"name": "One", "key": "hy2://pass1@one.example.org"},
+            {"name": "Bad", "key": "not-a-valid-key"},
+            {"name": "Two", "key": good2.key}
+        ],
+        "selected": 2,
+        "settings": {"reserve": good1.identity()}
+    });
+    let mut mixed_bytes = serde_json::to_vec(&mixed).unwrap();
+    let quarantined = crate::store::recover_state(&mixed_bytes).unwrap();
+    assert_eq!(quarantined.profiles.len(), 2);
+    assert_eq!(quarantined.selected, 1);
+    assert_eq!(quarantined.current().unwrap().name, "Two");
+
+    let reserve_dropped = json!({
+        "profiles": [
+            {"name": "Bad", "key": "not-a-valid-key"},
+            {"name": "Two", "key": good2.key}
+        ],
+        "selected": 0,
+        "settings": {"reserve": good1.identity()}
+    });
+    mixed_bytes = serde_json::to_vec(&reserve_dropped).unwrap();
+    let quarantined = crate::store::recover_state(&mixed_bytes).unwrap();
+    assert_eq!(quarantined.profiles.len(), 1);
+    assert_eq!(quarantined.selected, 0);
+    assert!(quarantined.settings.reserve.is_none());
+
+    // Полностью пустой или сломанный JSON по-прежнему отклоняется.
+    assert!(crate::store::recover_state(b"").is_err());
+    assert!(crate::store::recover_state(b"{broken").is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tun_ipv6_reject_follows_ip_is_private_and_preserves_explicit_rules() {
+    use crate::routing::{Path, Policy};
+    let mut policy = Policy::default();
+    policy.insert("[2001:db8::]/32", Path::Vpn).unwrap();
+    policy.insert("example.org", Path::Direct).unwrap();
+    let rules = policy.compile(true, None);
+    let user_v6 = rules
+        .iter()
+        .position(|r| r["ip_cidr"] == json!(["2001:db8::/32"]) && r["outbound"] == "vip")
+        .unwrap();
+    let priv_pos = rules
+        .iter()
+        .position(|r| r["ip_is_private"] == true && r["outbound"] == "direct")
+        .unwrap();
+    let v6_reject = rules
+        .iter()
+        .position(|r| r["ip_cidr"] == json!(["::/0"]) && r["action"] == "reject")
+        .unwrap();
+    let sniff_pos = rules.iter().position(|r| r["action"] == "sniff").unwrap();
+    assert!(user_v6 < priv_pos);
+    assert_eq!(v6_reject, priv_pos + 1);
+    assert!(v6_reject < sniff_pos);
+    // В локальном/system режиме правило ::/0 -> reject не добавляется.
+    assert!(!policy
+        .compile(false, None)
+        .iter()
+        .any(|r| r["ip_cidr"] == json!(["::/0"]) && r["action"] == "reject"));
+}
+
+#[test]
+fn monitor_emits_alert_on_speculative_grpc_dual_failure_and_keeps_dns_on_reset_err() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let health_port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut workers = Vec::new();
+        for idx in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let worker = thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf);
+                if idx == 0 {
+                    thread::sleep(D::from_millis(1450));
+                }
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+                );
+            });
+            workers.push(worker);
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+    });
+
+    let mut ctl = Control::new(0).unwrap();
+    ctl.health = health_port;
+    ctl.api = 0;
+    let grpc_key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=svc");
+    let endpoint = Endpoint::parse(&grpc_key).unwrap();
+    let settings = Settings::default();
+    let plan = Plan::new(&endpoint, None, &settings);
+    assert!(plan.same_server_grpc());
+    let (tx, rx) = mpsc::channel();
+    let cancel = AtomicBool::new(false);
+    let mut monitor = health::Monitor::new(&ctl, &plan, &settings, false, &tx, &cancel);
+    monitor.slow = true;
+    monitor.compare_after = Instant::now();
+    monitor.next = Instant::now();
+    let switched = monitor.poll(0);
+    server.join().unwrap();
+    assert!(switched.is_none());
+    assert_eq!(monitor.failures, 1);
+    assert!(monitor.alerted);
+    assert!(matches!(rx.try_recv(), Ok(Event::Alert(_))));
+
+    // Ошибка сброса отдельного DNS-пути оставляет dns_active = true и перепланирует проверку.
+    let non_interactive = Endpoint::parse(&sample_keys()[0]).unwrap();
+    let plain_plan = Plan::new(&non_interactive, None, &settings);
+    let mut dns_monitor = health::Monitor::new(&ctl, &plain_plan, &settings, true, &tx, &cancel);
+    dns_monitor.split_dns = true;
+    dns_monitor.dns_active = true;
+    dns_monitor.dns(0);
+    assert!(dns_monitor.dns_active);
+    assert!(dns_monitor.dns_check.is_some());
 }

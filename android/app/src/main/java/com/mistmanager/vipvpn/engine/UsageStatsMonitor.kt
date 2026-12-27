@@ -155,7 +155,7 @@ class UsageStatsMonitor(
                 val interruptedWhileStopped = synchronized(screenLock) {
                     if (running && !isInteractive) {
                         try {
-                            screenLock.wait(IDLE_SCREEN_OFF_WAIT_MS)
+                            screenLock.wait()
                             false
                         } catch (_: InterruptedException) {
                             !running
@@ -258,12 +258,11 @@ class UsageStatsMonitor(
         }
 
     companion object {
-        private const val POLL_INTERVAL_MS = 450L
-        private const val PAUSED_POLL_INTERVAL_MS = 250L
-        private const val ACCESS_CHECK_INTERVAL_MS = 3_000L
+        private const val POLL_INTERVAL_MS = 1_000L
+        private const val PAUSED_POLL_INTERVAL_MS = 500L
+        private const val ACCESS_CHECK_INTERVAL_MS = 15_000L
         private const val OVERLAP_MS = 3_000L
         private const val MAX_LOOKBACK_MS = 15_000L
-        private const val START_LOOKBACK_MS = 60_000L
-        private const val IDLE_SCREEN_OFF_WAIT_MS = 2_000L
+        private const val START_LOOKBACK_MS = 2_000L
     }
 }

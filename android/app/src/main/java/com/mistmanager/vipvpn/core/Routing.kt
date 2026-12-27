@@ -351,21 +351,57 @@ data class RoutingPolicy(
     }
 
     fun compile(tun: Boolean, interactiveTag: String? = null): List<JsonObject> {
-        val groups = java.util.TreeMap<GroupKey, MutableList<String>>()
+        val ipGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
+        val domainGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
+        val appGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
         var domains = false
         for (r in rules) {
             val info = r.target.groupForAndroid() ?: continue
-            if (info.priority < 2) domains = true
             val value = when (val t = r.target) {
                 is RouteTarget.Exact -> t.value
                 is RouteTarget.App -> t.packageName
                 else -> t.display
             }
             val key = GroupKey(info.priority, info.depth, info.field, r.path)
-            groups.getOrPut(key) { ArrayList() }.add(value)
+            val targetGroups = when {
+                info.priority < 2 -> {
+                    domains = true
+                    domainGroups
+                }
+                info.priority == 2 -> ipGroups
+                else -> appGroups
+            }
+            targetGroups.getOrPut(key) { ArrayList() }.add(value)
         }
 
+        fun udpRule(tag: String, extraField: String? = null, extraValues: List<String>? = null): JsonObject =
+            buildJsonObject {
+                if (extraField != null && extraValues != null) {
+                    put(extraField, buildJsonArray { extraValues.forEach { add(JsonPrimitive(it)) } })
+                }
+                put("network", "udp")
+                put("port_range", buildJsonArray {
+                    add(JsonPrimitive("1:442"))
+                    add(JsonPrimitive("444:65535"))
+                })
+                put("action", "route")
+                put("outbound", tag)
+            }
+
         val out = ArrayList<JsonObject>()
+        fun pushGroups(groups: Map<GroupKey, List<String>>) {
+            for ((key, values) in groups) {
+                if (interactiveTag != null && key.path == RoutePath.Vpn) {
+                    out.add(udpRule(interactiveTag, key.field, values))
+                }
+                out.add(buildJsonObject {
+                    put(key.field, buildJsonArray { values.forEach { add(JsonPrimitive(it)) } })
+                    put("action", "route")
+                    put("outbound", key.path.tag)
+                })
+            }
+        }
+
         if (tun) {
             out.add(buildJsonObject {
                 put("inbound", "vpn-in")
@@ -385,11 +421,20 @@ data class RoutingPolicy(
                 put("action", "reject")
             })
         }
+        // Явные пользовательские сети важнее автоправила ip_is_private.
+        pushGroups(ipGroups)
         out.add(buildJsonObject {
             put("ip_is_private", true)
             put("action", "route")
             put("outbound", "direct")
         })
+        if (tun) {
+            // Закрываем внешний IPv6 в TUN-режиме (::1 и явные правила выше сохраняются).
+            out.add(buildJsonObject {
+                put("ip_cidr", buildJsonArray { add(JsonPrimitive("::/0")) })
+                put("action", "reject")
+            })
+        }
         if (domains) {
             out.add(buildJsonObject {
                 put("ip_cidr", buildJsonArray {
@@ -422,31 +467,8 @@ data class RoutingPolicy(
                 put("timeout", "150ms")
             })
         }
-
-        fun udpRule(tag: String, extraField: String? = null, extraValues: List<String>? = null): JsonObject =
-            buildJsonObject {
-                if (extraField != null && extraValues != null) {
-                    put(extraField, buildJsonArray { extraValues.forEach { add(JsonPrimitive(it)) } })
-                }
-                put("network", "udp")
-                put("port_range", buildJsonArray {
-                    add(JsonPrimitive("1:442"))
-                    add(JsonPrimitive("444:65535"))
-                })
-                put("action", "route")
-                put("outbound", tag)
-            }
-
-        for ((key, values) in groups) {
-            if (interactiveTag != null && key.path == RoutePath.Vpn) {
-                out.add(udpRule(interactiveTag, key.field, values))
-            }
-            out.add(buildJsonObject {
-                put(key.field, buildJsonArray { values.forEach { add(JsonPrimitive(it)) } })
-                put("action", "route")
-                put("outbound", key.path.tag)
-            })
-        }
+        pushGroups(domainGroups)
+        pushGroups(appGroups)
         if (interactiveTag != null && default == RoutePath.Vpn) {
             out.add(udpRule(interactiveTag))
         }

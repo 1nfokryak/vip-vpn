@@ -6,9 +6,21 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
+import java.net.Authenticator
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ServerSocket
+import java.net.URL
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 class UpdateManagerTest {
     @Test
@@ -143,6 +155,140 @@ class UpdateManagerTest {
         }
         assertThrows(SecurityException::class.java) {
             UpdateManager.verifyApkMetadata("com.mistmanager.vipvpn", "com.mistmanager.vipvpn", 10L, 11L, emptySet(), emptySet())
+        }
+    }
+
+    @Test
+    fun appProxyAuthHandles407AndScopesCredentialsToLoopbackProxyPort() {
+        val token = "unit-test-probe-token"
+        val expectedHeader = "Basic " + Base64Codec.encodeStandard("app:$token".toByteArray(Charsets.UTF_8))
+        val receivedAuth = CopyOnWriteArrayList<String>()
+        val requests = AtomicInteger(0)
+
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
+            val port = server.localPort
+            server.soTimeout = 5_000
+            val proxyThread = thread(isDaemon = true) {
+                repeat(2) {
+                    val sock = try {
+                        server.accept()
+                    } catch (_: Exception) {
+                        return@thread
+                    }
+                    sock.use { s ->
+                        s.soTimeout = 3_000
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.US_ASCII))
+                        val reqLine = reader.readLine() ?: return@use
+                        var auth = ""
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Proxy-Authorization:", ignoreCase = true)) {
+                                auth = line.substringAfter(':').trim()
+                            }
+                        }
+                        requests.incrementAndGet()
+                        receivedAuth.add(auth)
+                        val resp = if (auth.isEmpty()) {
+                            "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                                "Proxy-Authenticate: Basic realm=\"VIP\"\r\n" +
+                                "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else {
+                            val body = "ok:$reqLine"
+                            "HTTP/1.1 200 OK\r\n" +
+                                "Content-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                        }
+                        s.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                        s.getOutputStream().flush()
+                    }
+                }
+            }
+
+            try {
+                AppProxyAuth.withProxyAuth(port, token) {
+                    // Scoping checks: exact loopback proxy matches, other host/port/type do not
+                    val matched = Authenticator.requestPasswordAuthentication(
+                        "127.0.0.1",
+                        InetAddress.getByName("127.0.0.1"),
+                        port,
+                        "http",
+                        "VIP",
+                        "Basic",
+                        null,
+                        Authenticator.RequestorType.PROXY,
+                    )
+                    assertEquals("app", matched?.userName)
+                    assertEquals(token, matched?.password?.concatToString())
+
+                    assertNull(
+                        Authenticator.requestPasswordAuthentication(
+                            "127.0.0.1",
+                            InetAddress.getByName("127.0.0.1"),
+                            port + 1,
+                            "http",
+                            "VIP",
+                            "Basic",
+                            null,
+                            Authenticator.RequestorType.PROXY,
+                        ),
+                    )
+                    assertNull(
+                        Authenticator.requestPasswordAuthentication(
+                            "192.0.2.1",
+                            InetAddress.getByName("192.0.2.1"),
+                            port,
+                            "http",
+                            "VIP",
+                            "Basic",
+                            null,
+                            Authenticator.RequestorType.PROXY,
+                        ),
+                    )
+                    assertNull(
+                        Authenticator.requestPasswordAuthentication(
+                            "127.0.0.1",
+                            InetAddress.getByName("127.0.0.1"),
+                            port,
+                            "http",
+                            "VIP",
+                            "Basic",
+                            null,
+                            Authenticator.RequestorType.SERVER,
+                        ),
+                    )
+
+                    val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
+                    val conn = URL("http://example.invalid/test").openConnection(proxy) as HttpURLConnection
+                    conn.connectTimeout = 3_000
+                    conn.readTimeout = 3_000
+                    try {
+                        assertEquals(200, conn.responseCode)
+                        val body = conn.inputStream.bufferedReader(Charsets.US_ASCII).readText()
+                        assertTrue(body.startsWith("ok:GET http://example.invalid/test"))
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            } finally {
+                proxyThread.join(3_000)
+            }
+        }
+
+        assertEquals(2, requests.get())
+        assertEquals("", receivedAuth[0])
+        assertEquals(expectedHeader, receivedAuth[1])
+    }
+
+    @Test
+    fun subscriptionRejectsLoopbackAndPrivateHosts() {
+        for (bad in listOf(
+            "https://127.0.0.1/sub",
+            "https://localhost/sub",
+            "https://192.168.1.1/sub",
+        )) {
+            assertThrows("Expected rejection for $bad", IllegalArgumentException::class.java) {
+                SubscriptionClient.validateHttpsUrl(bad)
+            }
         }
     }
 }

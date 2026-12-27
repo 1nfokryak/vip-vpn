@@ -12,7 +12,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,8 +23,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicText
@@ -163,7 +167,7 @@ fun MainScreen(
     state: UiState,
     actions: UiActions,
 ) {
-    val gifClockMs = rememberGifClockMs()
+    val gifClockMs = rememberGifClockMs(paused = state.activeDialog != ActiveDialog.None)
     val hasProfiles = state.profiles.isNotEmpty()
     val isConnected = state.status is VpnStatus.Connected
     val isConnecting = state.status is VpnStatus.Connecting
@@ -174,14 +178,26 @@ fun MainScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(QipColors.Face)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(2.dp)
-            .background(QipColors.Face)
-            .retroRaised()
-            .padding(3.dp),
+            .background(QipColors.Face),
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(QipColors.TitleStart)
+                .windowInsetsTopHeight(WindowInsets.statusBars),
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .consumeWindowInsets(WindowInsets.statusBars)
+                .displayCutoutPadding()
+                .padding(2.dp)
+                .background(QipColors.Face)
+                .retroRaised()
+                .padding(3.dp),
+        ) {
         // Classic gradient title bar with fiery owner app icon
         Row(
             modifier = Modifier
@@ -730,6 +746,7 @@ fun MainScreen(
                     )
                 }
             }
+        }
         }
     }
 }

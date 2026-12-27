@@ -537,6 +537,7 @@ fn check_payload(payload: ReleasePayload, current: &str) -> Result<CheckResult> 
     }))
 }
 
+#[allow(dead_code)]
 pub fn download_verified(release: &Release, proxy: Option<&str>) -> Result<StagedUpdate> {
     download_verified_with_progress(release, proxy, None)
 }

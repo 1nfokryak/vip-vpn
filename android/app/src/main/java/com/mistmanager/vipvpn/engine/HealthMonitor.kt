@@ -1,5 +1,6 @@
 package com.mistmanager.vipvpn.engine
 
+import android.os.SystemClock
 import com.mistmanager.vipvpn.core.Settings
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -77,7 +78,7 @@ class HealthMonitor(
     private val ports: EnginePorts,
     private val tun: Boolean,
     private val isCancelled: () -> Boolean,
-    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val isScreenInteractive: () -> Boolean = { true },
     private val onEvent: (HealthEvent) -> Unit,
 ) {
@@ -88,7 +89,10 @@ class HealthMonitor(
     private var slow: Boolean = false
     private var compareAfterMs: Long = clockMs()
     private val splitDns: Boolean = tun && plan.separateDns(settings)
+    private var dnsActive: Boolean = false
     private var dnsCheckAtMs: Long? = null
+
+    internal val isDnsActive: Boolean get() = dnsActive
 
     fun nextDelayMs(): Long = (nextCheckMs - clockMs()).coerceAtLeast(0L)
 
@@ -116,6 +120,7 @@ class HealthMonitor(
         if (splitDns && !isCancelled()) {
             val selected = try {
                 api.setDnsPath(ports.apiPort, ports.apiSecret, plan.links[current])
+                dnsActive = true
                 true
             } catch (_: Exception) {
                 false
@@ -127,13 +132,23 @@ class HealthMonitor(
     private fun verifyDns(selected: Boolean) {
         val ok = selected && api.checkDns(ports.apiPort, ports.apiSecret, settings)
         if (ok) {
+            dnsActive = true
             dnsCheckAtMs = clockMs() + COOLDOWN_MS
         } else if (!isCancelled()) {
-            dnsCheckAtMs = null
-            try {
+            val cleared = try {
                 api.setDnsPath(ports.apiPort, ports.apiSecret, null)
+                true
             } catch (_: Exception) {
-                dnsCheckAtMs = clockMs() + CONFIRM_INTERVAL_MS
+                false
+            }
+            if (cleared) {
+                dnsActive = false
+                dnsCheckAtMs = null
+            } else {
+                // Не удалось вернуть DoH на основной канал — оставляем флаг активным
+                // и повторяем попытку сброса после паузы.
+                dnsActive = true
+                dnsCheckAtMs = clockMs() + COOLDOWN_MS
             }
         }
     }
@@ -301,7 +316,7 @@ class HealthMonitor(
     companion object {
         // Exact values matching src/engine/health.rs
         const val REGULAR_INTERVAL_MS = 15_000L
-        const val SCREEN_OFF_INTERVAL_MS = 60_000L
+        const val SCREEN_OFF_INTERVAL_MS = 300_000L
         const val CONFIRM_INTERVAL_MS = 3_000L
         const val COOLDOWN_MS = 60_000L
         const val SLOW_MS = 1_200L

@@ -38,16 +38,19 @@ import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.mistmanager.vipvpn.core.UpdateManager
 import com.mistmanager.vipvpn.engine.VipVpnService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
 
     private var pendingStartProfileIndex: Int? = null
+    private val installingApk = AtomicBoolean(false)
 
     private val vpnPrepareLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -113,8 +116,6 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = true
         }
-
-        viewModel.clipboardReader = { readClipboardText() }
 
         observeEffects()
 
@@ -371,13 +372,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun readClipboardText(): String? {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
-        val clip = cm.primaryClip ?: return null
-        if (clip.itemCount == 0) return null
-        return clip.getItemAt(0).coerceToText(this)?.toString()
-    }
-
     private fun copyToClipboard(label: String, text: String) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         cm.setPrimaryClip(ClipData.newPlainText(label, text))
@@ -398,14 +392,6 @@ class MainActivity : ComponentActivity() {
             viewModel.onDownloadedApkMissing()
             return
         }
-        val verifiedFile = try {
-            UpdateManager.verifyApkSignatureAndMeta(this, apkFile)
-        } catch (err: Exception) {
-            runCatching { apkFile.delete() }
-            viewModel.onDownloadedApkMissing()
-            viewModel.showError(err.message ?: "Проверка подписи обновления не пройдена.")
-            return
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             val permIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -421,19 +407,40 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        runCatching {
-            val contentUri = FileProvider.getUriForFile(
-                this,
-                "${BuildConfig.APPLICATION_ID}.fileprovider",
-                verifiedFile,
-            )
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (!installingApk.compareAndSet(false, true)) return
+        lifecycleScope.launch {
+            try {
+                val verifiedFile = withContext(Dispatchers.IO) {
+                    try {
+                        Result.success(UpdateManager.verifyApkSignatureAndMeta(this@MainActivity, apkFile))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (err: Exception) {
+                        runCatching { apkFile.delete() }
+                        Result.failure(err)
+                    }
+                }.getOrElse { err ->
+                    viewModel.onDownloadedApkMissing()
+                    viewModel.showError(err.message ?: "Проверка подписи обновления не пройдена.")
+                    return@launch
+                }
+                runCatching {
+                    val contentUri = FileProvider.getUriForFile(
+                        this@MainActivity,
+                        "${BuildConfig.APPLICATION_ID}.fileprovider",
+                        verifiedFile,
+                    )
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(contentUri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                }.onFailure { err ->
+                    viewModel.showError(err.message ?: "Не удалось запустить установщик Android.")
+                }
+            } finally {
+                installingApk.set(false)
             }
-            startActivity(intent)
-        }.onFailure { err ->
-            viewModel.showError(err.message ?: "Не удалось запустить установщик Android.")
         }
     }
 

@@ -17,10 +17,27 @@ sealed interface VpnStatus {
         val activeNote: String? = null,
         val appProxyPort: Int = 0,
         val profileIdentity: String = "",
+        val appProxyToken: String = "",
     ) : VpnStatus
-    data class Degraded(val message: String) : VpnStatus
+    data class Degraded(
+        val message: String,
+        val appProxyPort: Int = 0,
+        val appProxyToken: String = "",
+    ) : VpnStatus
     data class Paused(val appPackage: String, val appLabel: String) : VpnStatus
     data class Error(val message: String) : VpnStatus
+}
+
+internal fun VpnStatus.requestProxyAuth(): Pair<Int, String>? = when (this) {
+    is VpnStatus.Connected ->
+        appProxyPort.takeIf { it in 1..65535 }?.let { it to appProxyToken }
+    is VpnStatus.Degraded ->
+        appProxyPort.takeIf { it in 1..65535 }?.let { it to appProxyToken }
+    VpnStatus.Disconnected,
+    is VpnStatus.Connecting,
+    is VpnStatus.Paused,
+    is VpnStatus.Error,
+    -> null
 }
 
 // Служебные запросы работают через тот же прокси, что и текущий сеанс.

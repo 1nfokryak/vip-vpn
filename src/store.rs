@@ -27,6 +27,10 @@ impl Mode {
         }
     }
 }
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
@@ -44,6 +48,10 @@ pub struct Settings {
     pub tls_retry: bool,
     pub network_lock: bool,
     pub reserve: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_pause: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_pause_packages: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -62,6 +70,8 @@ impl Default for Settings {
             tls_retry: true,
             network_lock: false,
             reserve: None,
+            auto_pause: false,
+            auto_pause_packages: Vec::new(),
         }
     }
 }
@@ -172,10 +182,7 @@ impl State {
         Ok(added)
     }
     pub fn load() -> Result<Self> {
-        let mut s: Self = load_data("profiles")?.unwrap_or_default();
-        s.validate()?;
-        s.selected = s.selected.min(s.profiles.len().saturating_sub(1));
-        Ok(s)
+        load_state_with_backup(&data_path("profiles")?)
     }
     pub fn save(&self) -> Result<()> {
         self.validate()?;
@@ -274,7 +281,7 @@ impl Bundle {
     }
 }
 
-fn protect(data: &mut [u8], encrypt: bool) -> Result<Vec<u8>> {
+pub(crate) fn protect(data: &mut [u8], encrypt: bool) -> Result<Vec<u8>> {
     ensure!(
         data.len() < 16 * 1024 * 1024,
         "Слишком большой файл профилей."
@@ -353,23 +360,109 @@ fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
+pub(crate) fn backup_path(file: &Path) -> PathBuf {
+    let mut name = file.file_name().unwrap_or_default().to_os_string();
+    name.push(".bak");
+    file.with_file_name(name)
+}
+
+fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let id = getrandom::u64().map_err(|_| std::io::Error::other("random failed"))?;
+    let tmp = dst.with_extension(format!("{id:016x}.tmp"));
+    let mut f = fs::File::create_new(&tmp)?;
+    let written = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(error) = written.and_then(|_| rename_with_retry(&tmp, dst)) {
+        let _ = fs::remove_file(tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn backup_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if fs::metadata(src)?.len() >= 16 * 1024 * 1024 {
+        return Err(std::io::Error::other("backup source too large"));
+    }
+    let bytes = fs::read(src)?;
+    write_atomic(dst, &bytes)
+}
+
+pub(crate) fn recover_state(plain: &[u8]) -> Result<State> {
+    let mut s: State = serde_json::from_slice(plain)
+        .ok()
+        .context("Проверьте файл настроек. Содержимое не распознано.")?;
+    s.settings.validate()?;
+    ensure!(
+        s.profiles.len() <= MAX_PROFILES,
+        "Допускается до {MAX_PROFILES} профилей."
+    );
+    let old_selected = s.selected;
+    let mut new_selected = None;
+    let mut kept = Vec::with_capacity(s.profiles.len());
+    for (idx, p) in s.profiles.into_iter().enumerate() {
+        if Endpoint::parse(&p.key).is_ok() {
+            if idx == old_selected {
+                new_selected = Some(kept.len());
+            }
+            kept.push(p);
+        }
+    }
+    s.profiles = kept;
+    s.selected =
+        new_selected.unwrap_or_else(|| old_selected.min(s.profiles.len().saturating_sub(1)));
+    if s.reserve_index().is_none() {
+        s.settings.reserve = None;
+    }
+    s.validate()?;
+    Ok(s)
+}
+
+fn load_state_from_file(file: &Path) -> Result<State> {
+    ensure!(
+        fs::metadata(file)?.len() < 16 * 1024 * 1024,
+        "Неверный размер файла профилей."
+    );
+    let mut sealed = fs::read(file)?;
+    let plain = Zeroizing::new(protect(&mut sealed, false)?);
+    recover_state(&plain)
+}
+
+pub(crate) fn load_state_with_backup(primary: &Path) -> Result<State> {
+    let backup = backup_path(primary);
+    let primary_exists = primary.try_exists()?;
+    let backup_exists = backup.try_exists().unwrap_or(false);
+    if !primary_exists {
+        return if backup_exists {
+            load_state_from_file(&backup)
+        } else {
+            Ok(State::default())
+        };
+    }
+    match load_state_from_file(primary) {
+        Ok(s) => Ok(s),
+        Err(primary_err) => {
+            if backup_exists {
+                if let Ok(s) = load_state_from_file(&backup) {
+                    return Ok(s);
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
 pub fn save_data<T: Serialize>(name: &str, value: &T) -> Result<()> {
     let file = data_path(name)?;
-    let id = getrandom::u64().map_err(|_| anyhow::anyhow!("Не удалось создать временное имя."))?;
-    let tmp = file.with_extension(format!("{id:016x}.tmp"));
     let mut plain = Zeroizing::new(serde_json::to_vec(value)?);
     let sealed = protect(&mut plain, true)?;
     ensure!(
         sealed.len() < 16 * 1024 * 1024,
         "Слишком большой файл профилей."
     );
-    let mut f = fs::File::create_new(&tmp)?;
-    let written = f.write_all(&sealed).and_then(|_| f.sync_all());
-    drop(f);
-    if let Err(error) = written.and_then(|_| rename_with_retry(&tmp, &file)) {
-        let _ = fs::remove_file(tmp);
-        return Err(error.into());
+    if name == "profiles" && file.is_file() {
+        let _ = backup_file(&file, &backup_path(&file));
     }
+    write_atomic(&file, &sealed)?;
     Ok(())
 }
 pub fn load_data<T: serde::de::DeserializeOwned>(name: &str) -> Result<Option<T>> {

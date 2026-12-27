@@ -2,13 +2,18 @@ package com.mistmanager.vipvpn.engine
 
 import com.mistmanager.vipvpn.core.LogRedactor
 import com.mistmanager.vipvpn.ui.VpnStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 object VpnEngineBus {
     private const val MAX_LOG_LINES = 300
@@ -31,6 +36,39 @@ object VpnEngineBus {
     private val _trafficBytes = MutableStateFlow(0L to 0L)
     val trafficBytes: StateFlow<Pair<Long, Long>> = _trafficBytes.asStateFlow()
     val hasTrafficSubscribers: Boolean get() = _trafficBytes.subscriptionCount.value > 0
+
+    private val trafficWaitLock = Object()
+    private val trafficWatchScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    init {
+        trafficWatchScope.launch {
+            _trafficBytes.subscriptionCount.collect { count ->
+                if (count > 0) {
+                    notifyTrafficWaiters()
+                }
+            }
+        }
+    }
+
+    fun notifyTrafficWaiters() {
+        synchronized(trafficWaitLock) {
+            trafficWaitLock.notifyAll()
+        }
+    }
+
+    fun waitForTrafficSubscribers(stop: AtomicBoolean): Boolean {
+        synchronized(trafficWaitLock) {
+            while (!stop.get() && !hasTrafficSubscribers) {
+                try {
+                    trafficWaitLock.wait()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            return !stop.get() && hasTrafficSubscribers
+        }
+    }
 
     private val logTimeFormat = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue() = SimpleDateFormat("HH:mm:ss", Locale.US)

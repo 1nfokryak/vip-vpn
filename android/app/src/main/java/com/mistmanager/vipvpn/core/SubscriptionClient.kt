@@ -3,22 +3,80 @@ package com.mistmanager.vipvpn.core
 import com.mistmanager.vipvpn.BuildConfig
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.Authenticator
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.PasswordAuthentication
 import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.util.Arrays
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import kotlin.concurrent.withLock
 
 internal fun requestProxy(port: Int?): Proxy {
     if (port == null) return Proxy.NO_PROXY
     require(port in 1..65535) { "Недоступен порт VPN." }
     return Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
+}
+
+internal object AppProxyAuth {
+    private val lock = ReentrantLock()
+    private val activeEntries = ArrayList<Pair<Int, String>>()
+
+    @Volatile
+    private var activeByPort: Map<Int, String> = emptyMap()
+
+    private val authenticator = object : Authenticator() {
+        override fun getPasswordAuthentication(): PasswordAuthentication? {
+            if (requestorType != RequestorType.PROXY) return null
+            val host = requestingHost?.lowercase(Locale.ROOT) ?: return null
+            if (host != "127.0.0.1" && host != "localhost") return null
+            val token = activeByPort[requestingPort] ?: return null
+            return PasswordAuthentication("app", token.toCharArray())
+        }
+    }
+
+    init {
+        System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "")
+        System.setProperty("jdk.http.auth.proxying.disabledSchemes", "")
+    }
+
+    fun <T> withProxyAuth(proxyPort: Int?, proxyToken: String?, block: () -> T): T {
+        if (proxyPort == null || proxyPort !in 1..65535 || proxyToken.isNullOrEmpty()) {
+            return block()
+        }
+        val entry = proxyPort to proxyToken
+        lock.withLock {
+            val wasEmpty = activeEntries.isEmpty()
+            activeEntries.add(entry)
+            activeByPort = activeEntries.associate { it }
+            if (wasEmpty) {
+                Authenticator.setDefault(authenticator)
+            }
+        }
+        return try {
+            block()
+        } finally {
+            lock.withLock {
+                activeEntries.remove(entry)
+                activeByPort = if (activeEntries.isEmpty()) {
+                    emptyMap()
+                } else {
+                    activeEntries.associate { it }
+                }
+                if (activeEntries.isEmpty()) {
+                    Authenticator.setDefault(null)
+                }
+            }
+        }
+    }
 }
 
 object SubscriptionClient {
@@ -36,10 +94,22 @@ object SubscriptionClient {
     fun fetch(
         link: String,
         proxyPort: Int? = null,
+        proxyToken: String? = null,
         activeConnection: AtomicReference<HttpsURLConnection?>? = null,
         isCancelled: () -> Boolean = { false },
     ): List<Profile> {
         val proxy = requestProxy(proxyPort)
+        return AppProxyAuth.withProxyAuth(proxyPort, proxyToken) {
+            fetchWithProxy(link, proxy, activeConnection, isCancelled)
+        }
+    }
+
+    private fun fetchWithProxy(
+        link: String,
+        proxy: Proxy,
+        activeConnection: AtomicReference<HttpsURLConnection?>?,
+        isCancelled: () -> Boolean,
+    ): List<Profile> {
         var current = validateHttpsUrl(link.trim())
         var redirects = 0
 
@@ -124,9 +194,53 @@ object SubscriptionClient {
             parsed.scheme == "https" &&
                 parsed.host.isNotEmpty() &&
                 parsed.username.isEmpty() &&
-                parsed.password == null
+                parsed.password == null &&
+                (parsed.port == null || parsed.port in 1..65535)
         ) { "Подписка требует HTTPS." }
+        val host = parsed.host.lowercase(Locale.ROOT).removePrefix("[").removeSuffix("]").trimEnd('.')
+        require(
+            host.isNotEmpty() &&
+                host != "localhost" &&
+                !host.endsWith(".localhost") &&
+                !host.endsWith(".local")
+        ) { "Подписка не может обращаться к локальным адресам." }
+        val ip = IpLiteral.parse(host)
+        if (ip != null) {
+            require(!isBlockedSubscriptionIp(ip)) {
+                "Подписка не может обращаться к локальным или частным IP-адресам."
+            }
+        }
         return raw
+    }
+
+    private fun isBlockedSubscriptionIp(ip: ParsedIp): Boolean {
+        if (ip.isLoopback || ip.isUnspecified || ip.isMulticast) return true
+        val b = ip.bytes
+        return if (ip.isV4) {
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            val b2 = b[2].toInt() and 0xFF
+            val b3 = b[3].toInt() and 0xFF
+            b0 == 0 ||
+                b0 == 10 ||
+                (b0 == 100 && b1 in 64..127) ||
+                (b0 == 169 && b1 == 254) ||
+                (b0 == 172 && b1 in 16..31) ||
+                (b0 == 192 && b1 == 168) ||
+                (b0 == 255 && b1 == 255 && b2 == 255 && b3 == 255)
+        } else {
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            // IPv4-mapped IPv6 ::ffff:0:0/96
+            val isV4Mapped = (0..9).all { b[it] == 0.toByte() } &&
+                (b[10].toInt() and 0xFF) == 0xFF &&
+                (b[11].toInt() and 0xFF) == 0xFF
+            if (isV4Mapped) {
+                return isBlockedSubscriptionIp(ParsedIp(b.copyOfRange(12, 16)))
+            }
+            // Unique local fc00::/7 or link-local fe80::/10
+            (b0 and 0xFE) == 0xFC || (b0 == 0xFE && (b1 and 0xC0) == 0x80)
+        }
     }
 
     private fun readBounded(stream: java.io.InputStream, maxBytes: Int, isCancelled: () -> Boolean): ByteArray {

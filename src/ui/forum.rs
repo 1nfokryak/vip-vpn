@@ -64,9 +64,20 @@ impl Animation {
             duration,
         }
     }
-    fn at(&self, time: u64) -> &Frame {
+    pub fn frame_index(&self, time: u64) -> usize {
+        if self.frames.is_empty() || self.duration == 0 {
+            return 0;
+        }
         let t = time % self.duration;
-        &self.frames[self.frames.partition_point(|f| f.end <= t)]
+        self.frames
+            .partition_point(|f| f.end <= t)
+            .min(self.frames.len() - 1)
+    }
+    fn at(&self, time: u64) -> Option<&Frame> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        self.frames.get(self.frame_index(time))
     }
 }
 macro_rules! resources{
@@ -79,6 +90,16 @@ macro_rules! resources{
                 Self{start:Instant::now(),$($name:Animation::load(include_bytes!(concat!("../../assets/forum/",stringify!($name),".gif")))),*}
             }
             pub(super) fn time(&self)->u64{self.start.elapsed().as_millis()as u64}
+            pub fn frame_indices(&self, time: u64) -> [usize; 6] {
+                [
+                    self.cooltext521674226983126.frame_index(time),
+                    self.pc.frame_index(time),
+                    self.privacy.frame_index(time),
+                    self.coffee.frame_index(time),
+                    self.burn.frame_index(time),
+                    self.torch.frame_index(time),
+                ]
+            }
         }
         #[cfg(test)]
         #[test]
@@ -87,17 +108,40 @@ macro_rules! resources{
             $(let a=&forum.$name;
               assert!(a.frames.len()>1 && a.duration>0);
               assert!(a.frames.iter().any(|f|f.pixels!=a.frames[0].pixels),stringify!($name));
-              assert_eq!(a.at(0).pixels,a.at(a.duration).pixels);
+              assert_eq!(
+                  a.at(0).map(|f| f.pixels.as_slice()),
+                  a.at(a.duration).map(|f| f.pixels.as_slice())
+              );
             )*
         }
     }
 }
 resources!(cooltext521674226983126, pc, privacy, coffee, burn, torch);
 
+pub fn banner_rect() -> (i32, i32, i32, i32) {
+    (12, BANNER + 2, PANEL_W - 4, BANNER_H - 4)
+}
+pub fn pc_rect(empty: bool) -> (i32, i32, i32, i32) {
+    ((W - 67) / 2, PANEL + if empty { 84 } else { 203 }, 67, 50)
+}
+pub fn privacy_rect() -> (i32, i32, i32, i32) {
+    ((W - 183) / 2, PANEL + 278, 88, 31)
+}
+pub fn coffee_rect() -> (i32, i32, i32, i32) {
+    ((W - 183) / 2 + 95, PANEL + 278, 88, 31)
+}
+pub fn intersects(paint: &RECT, (x, y, w, h): (i32, i32, i32, i32)) -> bool {
+    let mut out = RECT::default();
+    let target = rc(x, y, w, h);
+    unsafe { IntersectRect(&mut out, paint, &target) != 0 }
+}
+
 impl Draw<'_> {
     pub(super) fn gif(&self, gif: &Animation, time: u64, x: i32, y: i32, w: i32, h: i32) {
         unsafe {
-            let fr = gif.at(time);
+            let Some(fr) = gif.at(time) else {
+                return;
+            };
             let info = &gif.header;
             let paint = |buf: &[u32], mode| {
                 StretchDIBits(
@@ -127,38 +171,27 @@ impl Draw<'_> {
     }
 }
 impl App {
-    pub(super) fn banner(&self, d: &Draw) {
-        let g = &self.forum;
-        d.fill(12, BANNER + 2, PANEL_W - 4, BANNER_H - 4, 0);
-        d.gif(
-            &g.cooltext521674226983126,
-            g.time(),
-            12,
-            BANNER + 2,
-            PANEL_W - 4,
-            BANNER_H - 4,
-        );
+    pub(super) fn banner(&self, d: &Draw, t: u64) {
+        let (x, y, w, h) = forum::banner_rect();
+        d.fill(x, y, w, h, 0);
+        d.gif(&self.forum.cooltext521674226983126, t, x, y, w, h);
     }
-    pub(super) fn left_gifs(&self, d: &Draw) {
+    pub(super) fn left_gifs(&self, d: &Draw, t: u64, clip: &RECT) {
         let g = &self.forum;
-        let t = g.time();
         if self.state.profiles.len() <= 4 {
-            d.gif(
-                &g.pc,
-                t,
-                (W - 67) / 2,
-                PANEL
-                    + if self.state.profiles.is_empty() {
-                        84
-                    } else {
-                        203
-                    },
-                67,
-                50,
-            );
+            let pr = forum::pc_rect(self.state.profiles.is_empty());
+            if forum::intersects(clip, pr) {
+                d.gif(&g.pc, t, pr.0, pr.1, pr.2, pr.3);
+            }
         }
-        d.gif(&g.privacy, t, (W - 183) / 2, PANEL + 278, 88, 31);
-        d.gif(&g.coffee, t, (W - 183) / 2 + 95, PANEL + 278, 88, 31);
+        let priv_r = forum::privacy_rect();
+        if forum::intersects(clip, priv_r) {
+            d.gif(&g.privacy, t, priv_r.0, priv_r.1, priv_r.2, priv_r.3);
+        }
+        let cof_r = forum::coffee_rect();
+        if forum::intersects(clip, cof_r) {
+            d.gif(&g.coffee, t, cof_r.0, cof_r.1, cof_r.2, cof_r.3);
+        }
     }
 }
 

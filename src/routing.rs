@@ -30,6 +30,28 @@ impl Path {
     }
 }
 
+pub fn is_valid_android_package(s: &str) -> bool {
+    if s.is_empty() || s.len() > 255 || s.chars().any(char::is_control) {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in s.split('.') {
+        if !(1..=63).contains(&seg.len()) {
+            return false;
+        }
+        let bytes = seg.as_bytes();
+        if !bytes[0].is_ascii_alphabetic()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Debug)]
 pub enum Target {
     Domain(String),
@@ -37,6 +59,7 @@ pub enum Target {
     Network(String, u8),
     Program(String),
     File(String),
+    App(String),
 }
 
 impl Target {
@@ -46,6 +69,17 @@ impl Target {
             !s.is_empty() && s.len() <= 2048 && !s.chars().any(char::is_control),
             "Введите сайт, IP, сеть или приложение .exe."
         );
+        if s.as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"app:"))
+        {
+            let pkg = s[4..].trim();
+            ensure!(
+                is_valid_android_package(pkg),
+                "Укажите корректный пакет Android, например app:com.example.app."
+            );
+            return Ok(Self::App(pkg.to_owned()));
+        }
         if !s.contains("://") && s.to_ascii_lowercase().ends_with(".exe") {
             let path = s.replace('/', "\\");
             let name = path.rsplit('\\').next().unwrap_or_default();
@@ -206,6 +240,7 @@ impl Target {
             Self::Network(..) => "IP / сеть",
             Self::Program(_) => "Процесс",
             Self::File(_) => "Файл",
+            Self::App(_) => "Приложение Android",
         }
     }
     pub fn display(&self) -> String {
@@ -213,18 +248,20 @@ impl Target {
             Self::Domain(s) | Self::Program(s) | Self::File(s) => s.clone(),
             Self::Exact(s) => format!("={s}"),
             Self::Network(ip, bits) => format!("{ip}/{bits}"),
+            Self::App(s) => format!("app:{s}"),
         }
     }
 
     // Сначала точный хост и самые узкие домены, затем самые узкие сети,
     // затем путь к файлу и только потом общее имя процесса.
-    fn group(&self) -> (u8, u8, &'static str) {
+    fn group(&self) -> Option<(u8, u8, &'static str)> {
         match self {
-            Self::Exact(_) => (0, 0, "domain"),
-            Self::Domain(s) => (1, 255 - s.matches('.').count() as u8, "domain_suffix"),
-            Self::Network(_, bits) => (2, 128 - bits, "ip_cidr"),
-            Self::File(_) => (3, 0, "process_path"),
-            Self::Program(_) => (4, 0, "process_name"),
+            Self::Exact(_) => Some((0, 0, "domain")),
+            Self::Domain(s) => Some((1, 255 - s.matches('.').count() as u8, "domain_suffix")),
+            Self::Network(_, bits) => Some((2, 128 - bits, "ip_cidr")),
+            Self::File(_) => Some((3, 0, "process_path")),
+            Self::Program(_) => Some((4, 0, "process_name")),
+            Self::App(_) => None,
         }
     }
 }
@@ -297,7 +334,9 @@ impl Policy {
         let mut proc_groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut domains = false;
         for r in &self.rules {
-            let (priority, depth, field) = r.target.group();
+            let Some((priority, depth, field)) = r.target.group() else {
+                continue;
+            };
             let value = match &r.target {
                 Target::Exact(domain) => domain.clone(),
                 _ => r.target.display(),
@@ -351,6 +390,11 @@ impl Policy {
         // Частные и локальные адреса идут напрямую ДО sniff, чтобы не ждать 150 мс
         // на LAN-запросах и не дать правилам процессов перехватить локальный трафик.
         rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
+        if tun {
+            // Loopback ::1 и явные IPv6-правила обработаны выше; весь остальной
+            // IPv6 отклоняем сразу, чтобы клиенты перешли на IPv4 внутри VPN без утечки.
+            rules.push(json!({"ip_cidr":["::/0"],"action":"reject"}));
+        }
         if domains {
             // Если прокси уже получил имя, ждать первых байтов не требуется.
             rules.push(
@@ -499,13 +543,15 @@ mod tests {
         assert!(many.insert("overflow.example", Path::Vpn).is_err());
         assert_eq!(many.rules.len(), 4096);
         let default_rules = Policy::default().compile(true, None);
-        assert_eq!(default_rules.len(), 4);
+        assert_eq!(default_rules.len(), 5);
         assert_eq!(default_rules[0]["action"], "hijack-dns");
         assert_eq!(default_rules[1]["port"], 853);
         assert_eq!(default_rules[1]["outbound"], "vip");
         assert_eq!(default_rules[2]["action"], "reject");
         assert_eq!(default_rules[3]["ip_is_private"], true);
         assert_eq!(default_rules[3]["outbound"], "direct");
+        assert_eq!(default_rules[4]["ip_cidr"], json!(["::/0"]));
+        assert_eq!(default_rules[4]["action"], "reject");
         let local_rules = Policy::default().compile(false, None);
         assert_eq!(local_rules.len(), 1);
         assert_eq!(local_rules[0]["ip_is_private"], true);
