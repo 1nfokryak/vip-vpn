@@ -1,0 +1,195 @@
+package com.mistmanager.vipvpn.engine
+
+import com.mistmanager.vipvpn.core.ProfileParser
+import com.mistmanager.vipvpn.core.RoutePath
+import com.mistmanager.vipvpn.core.RouteRule
+import com.mistmanager.vipvpn.core.RouteTarget
+import com.mistmanager.vipvpn.core.RoutingPolicy
+import com.mistmanager.vipvpn.core.Settings
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConfigPlannerTest {
+    private val testPorts = EnginePorts(
+        localPort = 20808,
+        healthPort = 20809,
+        apiPort = 20810,
+        apiSecret = "secret-hex",
+        probeToken = "probe-hex",
+    )
+
+    private val realityGrpcKey =
+        "vless://11111111-2222-3333-4444-555555555555@vpn.example.org:443" +
+            "?encryption=none&security=reality&sni=example.com&fp=chrome" +
+            "&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=01234567" +
+            "&type=grpc&serviceName=vip#Main"
+
+    private val tlsKey =
+        "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443" +
+            "?encryption=none&security=tls&sni=cdn.example.org&type=ws&path=/ws#TLS"
+
+    private val wireGuardKey = """
+        [Interface]
+        PrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+        Address = 10.66.66.2/32
+        MTU = 1380
+
+        [Peer]
+        PublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
+        Endpoint = 198.51.100.20:51820
+        AllowedIPs = 0.0.0.0/0
+    """.trimIndent()
+
+    @Test
+    fun buildsQuad9DohAndLocalHostsAndTunGvisor() {
+        val primary = ProfileParser.parse(tlsKey)
+        val settings = Settings(
+            dns = "9.9.9.9",
+            secureDns = true,
+            strict = true,
+            tlsRetry = false,
+            mtu = 1400,
+            routes = RoutingPolicy(
+                default = RoutePath.Vpn,
+                rules = listOf(RouteRule(RouteTarget.Domain("example.org"), RoutePath.Direct)),
+            ),
+        )
+        val plan = ConnectionPlan.build(primary, null, settings)
+        val cfg = ConfigPlanner.buildConfig(plan, settings, tun = true, ports = testPorts)
+
+        // Log disabled
+        assertEquals(true, cfg["log"]!!.jsonObject["disabled"]!!.jsonPrimitive.booleanOrNull)
+
+        // DNS servers
+        val dns = cfg["dns"]!!.jsonObject
+        assertEquals("ipv4_only", dns["strategy"]!!.jsonPrimitive.content)
+        assertEquals(true, dns["reverse_mapping"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals(4096, dns["cache_capacity"]!!.jsonPrimitive.intOrNull)
+        assertEquals("6s", dns["timeout"]!!.jsonPrimitive.content)
+        val servers = dns["servers"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        val bootstrap = servers["bootstrap"]!!.jsonObject
+        assertEquals("https", bootstrap["type"]!!.jsonPrimitive.content)
+        assertEquals("9.9.9.9", bootstrap["server"]!!.jsonPrimitive.content)
+        assertEquals("dns.quad9.net", bootstrap["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content)
+        assertEquals("1.2", bootstrap["tls"]!!.jsonObject["min_version"]!!.jsonPrimitive.content)
+        val viaVip = servers["via-vip"]!!.jsonObject
+        assertEquals("vip", viaVip["detour"]!!.jsonPrimitive.content)
+        val localHosts = servers["local-hosts"]!!.jsonObject
+        assertEquals("hosts", localHosts["type"]!!.jsonPrimitive.content)
+        assertEquals("127.0.0.1", localHosts["predefined"]!!.jsonObject["localhost"]!!.jsonPrimitive.content)
+
+        // TUN inbound
+        val inbounds = cfg["inbounds"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        val tun = inbounds["vpn-in"]!!.jsonObject
+        assertEquals("tun", tun["type"]!!.jsonPrimitive.content)
+        assertEquals("gvisor", tun["stack"]!!.jsonPrimitive.content)
+        assertEquals("hijack", tun["dns_mode"]!!.jsonPrimitive.content)
+        assertEquals(1400, tun["mtu"]!!.jsonPrimitive.intOrNull)
+        assertEquals(true, tun["auto_route"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals(true, tun["strict_route"]!!.jsonPrimitive.booleanOrNull)
+
+        // Health inbound auth + reject rule
+        val rules = cfg["route"]!!.jsonObject["rules"]!!.jsonArray
+        assertEquals("health", rules[0].jsonObject["inbound"]!!.jsonPrimitive.content)
+        assertEquals("link-0", rules[0].jsonObject["auth_user"]!!.jsonPrimitive.content)
+        assertEquals("link-0", rules[0].jsonObject["outbound"]!!.jsonPrimitive.content)
+        assertEquals("health", rules[1].jsonObject["inbound"]!!.jsonPrimitive.content)
+        assertEquals("reject", rules[1].jsonObject["action"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun addsTlsMinVersionAndRecordFragmentRetry() {
+        val primary = ProfileParser.parse(tlsKey)
+        val settings = Settings(strict = true, tlsRetry = true)
+        val plan = ConnectionPlan.build(primary, null, settings)
+
+        assertEquals(2, plan.links.size)
+        val first = plan.links[0]
+        val second = plan.links[1]
+        assertNull(first.retryNote)
+        assertEquals("1.2", first.outbound["tls"]!!.jsonObject["min_version"]!!.jsonPrimitive.content)
+        assertNull(first.outbound["tls"]!!.jsonObject["record_fragment"])
+        assertEquals(ConnectionPlan.NOTE_TLS_RECORD_FRAGMENT, second.retryNote)
+        assertEquals(true, second.outbound["tls"]!!.jsonObject["record_fragment"]!!.jsonPrimitive.booleanOrNull)
+    }
+
+    @Test
+    fun realityGrpcSwapsUtlsFingerprintAndEnablesInteractiveSplit() {
+        val primary = ProfileParser.parse(realityGrpcKey)
+        val settings = Settings(strict = true, tlsRetry = true, secureDns = true)
+        val plan = ConnectionPlan.build(primary, null, settings)
+
+        assertEquals(2, plan.links.size)
+        assertTrue(plan.sameServerGrpc())
+        assertTrue(plan.separateDns(settings))
+
+        // Domain server gets bootstrap domain_resolver
+        val resolver = plan.links[0].outbound["domain_resolver"]!!.jsonObject
+        assertEquals("bootstrap", resolver["server"]!!.jsonPrimitive.content)
+        assertEquals("prefer_ipv4", resolver["strategy"]!!.jsonPrimitive.content)
+
+        // Fingerprint swapped chrome -> firefox without record_fragment
+        assertEquals(
+            "chrome",
+            plan.links[0].outbound["tls"]!!.jsonObject["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content,
+        )
+        assertEquals(
+            "firefox",
+            plan.links[1].outbound["tls"]!!.jsonObject["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content,
+        )
+        assertNull(plan.links[1].outbound["tls"]!!.jsonObject["record_fragment"])
+        assertEquals(ConnectionPlan.NOTE_REALITY_UTLS_RETRY, plan.links[1].retryNote)
+
+        val cfg = ConfigPlanner.buildConfig(plan, settings, tun = true, ports = testPorts)
+        val outbounds = cfg["outbounds"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        val vip = outbounds["vip"]!!.jsonObject
+        assertEquals(false, vip["interrupt_exist_connections"]!!.jsonPrimitive.booleanOrNull)
+        assertNotNull(outbounds["vip-interactive"])
+        assertNotNull(outbounds["interactive-link-0"])
+        assertNotNull(outbounds["interactive-link-1"])
+
+        val dnsServers = cfg["dns"]!!.jsonObject["servers"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        assertEquals("vip-interactive", dnsServers["via-vip"]!!.jsonObject["detour"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun wireGuardGoesIntoEndpointsNotOutbounds() {
+        val primary = ProfileParser.parse(wireGuardKey)
+        val settings = Settings(tlsRetry = true)
+        val plan = ConnectionPlan.build(primary, null, settings)
+        val cfg = ConfigPlanner.buildConfig(plan, settings, tun = false, ports = testPorts)
+
+        val endpoints = cfg["endpoints"]!!.jsonArray
+        assertEquals(1, endpoints.size)
+        assertEquals("wireguard", endpoints[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("link-0", endpoints[0].jsonObject["tag"]!!.jsonPrimitive.content)
+
+        val outboundTags = cfg["outbounds"]!!.jsonArray.map {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        assertFalse(outboundTags.contains("link-0"))
+        assertTrue(outboundTags.contains("vip"))
+        assertTrue(outboundTags.contains("direct"))
+    }
+}

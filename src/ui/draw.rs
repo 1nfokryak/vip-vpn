@@ -154,17 +154,51 @@ impl<'a> Draw<'a> {
         art::pixels(s, |a, b, c| self.fill(x + a, y + b, 1, 1, c));
     }
     pub fn logo(&self, x: i32, y: i32, size: i32) {
-        art::logo(|a, b, c| {
-            let u = a * size / 32;
-            let v = b * size / 32;
-            self.fill(
-                x + u,
-                y + v,
-                (a + 1) * size / 32 - u,
-                (b + 1) * size / 32 - v,
-                c,
-            )
+        struct LogoBitmap {
+            pixels: Vec<u32>,
+            header: BITMAPINFO,
+        }
+        static LOGO: std::sync::OnceLock<LogoBitmap> = std::sync::OnceLock::new();
+        let img = LOGO.get_or_init(|| {
+            let rgba = image::load_from_memory(include_bytes!("../../assets/icon/logo-64.png"))
+                .expect("logo-64.png")
+                .to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let pixels = rgba
+                .pixels()
+                .map(|p| u32::from_be_bytes([255, p[0], p[1], p[2]]))
+                .collect();
+            let mut header = BITMAPINFO::default();
+            header.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            };
+            LogoBitmap { pixels, header }
         });
+        unsafe {
+            let prev = SetStretchBltMode(self.dc, HALFTONE);
+            StretchDIBits(
+                self.dc,
+                px(x),
+                px(y),
+                px(x + size) - px(x),
+                px(y + size) - px(y),
+                0,
+                0,
+                img.header.bmiHeader.biWidth,
+                -img.header.bmiHeader.biHeight,
+                img.pixels.as_ptr().cast(),
+                &img.header,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            SetStretchBltMode(self.dc, prev);
+        }
     }
     pub fn edge(&self, x: i32, y: i32, w: i32, h: i32, top: u32, bottom: u32) {
         self.fill(x, y, w - 1, 1, top);

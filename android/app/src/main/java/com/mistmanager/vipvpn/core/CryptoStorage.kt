@@ -1,0 +1,143 @@
+package com.mistmanager.vipvpn.core
+
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.security.KeyStore
+import java.util.Arrays
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+object AesGcmCipher {
+    const val IV_SIZE = 12
+    const val TAG_BITS = 128
+    const val KEY_BITS = 256
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+    fun encrypt(plaintext: ByteArray, key: SecretKey): ByteArray {
+        // AndroidKeyStore with randomizedEncryptionRequired forbids caller-provided IVs.
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+            ?: throw IllegalStateException("Шифр не вернул вектор инициализации (IV).")
+        require(iv.size == IV_SIZE) { "Неверная длина IV: ${iv.size}." }
+        val ciphertext = cipher.doFinal(plaintext)
+        val out = ByteArray(IV_SIZE + ciphertext.size)
+        System.arraycopy(iv, 0, out, 0, IV_SIZE)
+        System.arraycopy(ciphertext, 0, out, IV_SIZE, ciphertext.size)
+        return out
+    }
+
+    fun decrypt(sealed: ByteArray, key: SecretKey): ByteArray {
+        val minSize = IV_SIZE + (TAG_BITS / 8)
+        require(sealed.size >= minSize) { "Зашифрованный файл повреждён." }
+        val iv = sealed.copyOfRange(0, IV_SIZE)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+        return cipher.doFinal(sealed, IV_SIZE, sealed.size - IV_SIZE)
+    }
+}
+
+/**
+ * Хранилище профилей и настроек под AES-256-GCM (Android Keystore).
+ * Запись выполняется атомарно через временный файл и fsync.
+ * Для JVM-тестов ключ можно передать через [keyProvider].
+ */
+class EncryptedStore(
+    private val directory: File,
+    private val fileName: String = DEFAULT_FILE_NAME,
+    private val keyAlias: String = DEFAULT_KEY_ALIAS,
+    private val keyProvider: () -> SecretKey = { getOrCreateKeystoreKey(keyAlias) },
+) {
+    private val targetFile: File get() = File(directory, fileName)
+    private val tempFile: File get() = File(directory, "$fileName.tmp")
+
+    fun saveBytes(plaintext: ByteArray) {
+        require(plaintext.size < MAX_FILE_BYTES) { "Слишком большой файл профилей." }
+        if (!directory.exists() && !directory.mkdirs()) {
+            throw IOException("Не удалось создать папку данных приложения.")
+        }
+        val sealed = AesGcmCipher.encrypt(plaintext, keyProvider())
+        require(sealed.size < MAX_FILE_BYTES) { "Слишком большой файл профилей." }
+        val tmp = tempFile
+        FileOutputStream(tmp).use { out ->
+            out.write(sealed)
+            out.flush()
+            out.fd.sync()
+        }
+        val target = targetFile
+        if (!tmp.renameTo(target)) {
+            if (target.exists() && !target.delete()) {
+                tmp.delete()
+                throw IOException("Не удалось обновить файл профилей.")
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.delete()
+                throw IOException("Не удалось сохранить файл профилей.")
+            }
+        }
+    }
+
+    fun loadBytes(): ByteArray? {
+        val target = targetFile
+        if (!target.exists()) return null
+        require(target.length() in 1 until MAX_FILE_BYTES.toLong()) {
+            "Неверный размер файла профилей."
+        }
+        val sealed = target.readBytes()
+        return AesGcmCipher.decrypt(sealed, keyProvider())
+    }
+
+    fun saveState(state: AppState) {
+        state.validate()
+        val encoded = BundleCodec.encodeState(state).toByteArray(Charsets.UTF_8)
+        try {
+            saveBytes(encoded)
+        } finally {
+            Arrays.fill(encoded, 0.toByte())
+        }
+    }
+
+    fun loadState(): AppState {
+        val plain = loadBytes() ?: return AppState()
+        return try {
+            BundleCodec.decodeState(String(plain, Charsets.UTF_8))
+        } finally {
+            Arrays.fill(plain, 0.toByte())
+        }
+    }
+
+    fun delete(): Boolean {
+        tempFile.delete()
+        return !targetFile.exists() || targetFile.delete()
+    }
+
+    companion object {
+        const val DEFAULT_FILE_NAME = "profiles.enc"
+        const val DEFAULT_KEY_ALIAS = "vip_vpn_state_key"
+        const val MAX_FILE_BYTES = 16 * 1024 * 1024
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+
+        fun getOrCreateKeystoreKey(alias: String = DEFAULT_KEY_ALIAS): SecretKey {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = ks.getKey(alias, null) as? SecretKey
+            if (existing != null) return existing
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val spec = KeyGenParameterSpec.Builder(
+                alias,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(AesGcmCipher.KEY_BITS)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+            gen.init(spec)
+            return gen.generateKey()
+        }
+    }
+}

@@ -14,3 +14,11 @@ __pycache__/
 *.vipvpn
 *.old
 *.tmp
+.tools/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore/
+android/app/libs/*.aar
+*.jks

@@ -1,0 +1,366 @@
+package com.mistmanager.vipvpn.engine
+
+import com.mistmanager.vipvpn.core.Endpoint
+import com.mistmanager.vipvpn.core.IpLiteral
+import com.mistmanager.vipvpn.core.RouteTarget
+import com.mistmanager.vipvpn.core.Settings
+import com.mistmanager.vipvpn.core.parseUrl
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+
+data class PlanLink(
+    val tag: String,
+    val reserve: Boolean,
+    val retryNote: String?,
+    val outbound: JsonObject,
+)
+
+class ConnectionPlan(val links: List<PlanLink>) {
+    /**
+     * У gRPC все потоки одного выхода делят одно TCP-соединение.
+     * Мягкая смена допустима только между двумя проверенными вариантами
+     * одного профиля. Переход на другой сервер сохраняет прежнюю семантику.
+     */
+    fun sameServerGrpc(): Boolean =
+        links.size == 2 && links.all { link ->
+            !link.reserve &&
+                link.outbound.nestedString("transport", "type") == "grpc" &&
+                link.outbound.nestedBoolean("tls", "enabled") == true &&
+                link.outbound.nestedBoolean("tls", "insecure") != true
+        }
+
+    fun separateDns(settings: Settings): Boolean =
+        settings.secureDns && sameServerGrpc() && ConfigPlanner.probeHost(settings) != null
+
+    companion object {
+        const val NOTE_REALITY_UTLS_RETRY = "Подключено с резервным профилем uTLS для REALITY."
+        const val NOTE_TLS_RECORD_FRAGMENT = "Установлено соединение с разделением записей TLS."
+
+        fun build(
+            primary: Endpoint,
+            reserve: Endpoint?,
+            settings: Settings,
+        ): ConnectionPlan {
+            val links = ArrayList<PlanLink>(4)
+            val entries = listOf(false to primary, true to reserve)
+
+            for ((isReserve, endpoint) in entries) {
+                if (endpoint == null) continue
+                var outbound = endpoint.outbound
+
+                // До установки первого соединения требуется только адрес VPN-сервера.
+                // Разрешение назначения и DNS-клиентов не должны попасть в bootstrap.
+                if (IpLiteral.parse(endpoint.server) == null) {
+                    outbound = outbound.withField(
+                        "domain_resolver",
+                        buildJsonObject {
+                            put("server", "bootstrap")
+                            put("strategy", "prefer_ipv4")
+                        },
+                    )
+                }
+
+                val tlsEnabled = outbound.nestedBoolean("tls", "enabled") == true
+                val tlsInsecure = outbound.nestedBoolean("tls", "insecure") == true
+                val canRetry = settings.tlsRetry &&
+                    tlsEnabled &&
+                    endpoint.protocol !in setOf("Hysteria 2", "TUIC") &&
+                    !tlsInsecure
+
+                if (settings.strict && tlsEnabled) {
+                    outbound = outbound.updateObject("tls") { tls ->
+                        tls.withField("min_version", JsonPrimitive("1.2"))
+                    }
+                }
+
+                val attempts = if (canRetry) 2 else 1
+                for (attempt in 0 until attempts) {
+                    val tag = "link-${links.size}"
+                    var attemptOutbound = outbound.withField("tag", JsonPrimitive(tag))
+                    val retryNote: String?
+
+                    if (attempt == 0) {
+                        retryNote = null
+                    } else if (attemptOutbound.nestedBoolean("tls", "reality", "enabled") == true) {
+                        // REALITY в 1.14.11 не использует обёртку record_fragment.
+                        // Сохраняем ключи, SNI, short ID, поток и проверку сервера.
+                        val currentFp = attemptOutbound.nestedString("tls", "utls", "fingerprint")
+                        val nextFp = if (currentFp == "firefox") "chrome" else "firefox"
+                        attemptOutbound = attemptOutbound.updateObject("tls") { tls ->
+                            tls.updateObject("utls") { utls ->
+                                utls.withField("fingerprint", JsonPrimitive(nextFp))
+                            }
+                        }
+                        retryNote = NOTE_REALITY_UTLS_RETRY
+                    } else {
+                        attemptOutbound = attemptOutbound.updateObject("tls") { tls ->
+                            tls.withField("record_fragment", JsonPrimitive(true))
+                        }
+                        retryNote = NOTE_TLS_RECORD_FRAGMENT
+                    }
+
+                    outbound = attemptOutbound
+                    links.add(
+                        PlanLink(
+                            tag = tag,
+                            reserve = isReserve,
+                            retryNote = retryNote,
+                            outbound = attemptOutbound,
+                        ),
+                    )
+                }
+            }
+
+            return ConnectionPlan(links)
+        }
+    }
+}
+
+data class EnginePorts(
+    val localPort: Int,
+    val healthPort: Int,
+    val apiPort: Int,
+    val apiSecret: String,
+    val probeToken: String,
+)
+
+object ConfigPlanner {
+    fun probeHost(settings: Settings): String? {
+        val url = parseUrl(settings.probe) ?: return null
+        if (url.isIpv6 || IpLiteral.parse(url.host) != null) return null
+        return url.host.takeIf { it.isNotEmpty() }
+    }
+
+    fun dnsServer(ip: String, tag: String, secure: Boolean): JsonObject {
+        if (!secure) {
+            return if (tag == "bootstrap") {
+                buildJsonObject {
+                    put("type", "local")
+                    put("tag", tag)
+                }
+            } else {
+                buildJsonObject {
+                    put("type", "tcp")
+                    put("tag", tag)
+                    put("server", ip)
+                }
+            }
+        }
+
+        val serverName = when (ip) {
+            "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9" -> "dns.quad9.net"
+            "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001" -> "cloudflare-dns.com"
+            "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844" -> "dns.google"
+            else -> ip
+        }
+
+        return buildJsonObject {
+            put("type", "https")
+            put("tag", tag)
+            put("server", ip)
+            put("path", "/dns-query")
+            put("tls", buildJsonObject {
+                put("enabled", true)
+                put("server_name", serverName)
+                put("min_version", "1.2")
+            })
+        }
+    }
+
+    fun buildConfig(
+        plan: ConnectionPlan,
+        settings: Settings,
+        tun: Boolean,
+        ports: EnginePorts,
+    ): JsonObject {
+        require(plan.links.isNotEmpty()) { "План подключения пуст." }
+
+        val servers = ArrayList<JsonObject>()
+        val endpoints = ArrayList<JsonObject>()
+        val rules = ArrayList<JsonObject>()
+        val users = ArrayList<JsonObject>()
+        val tags = ArrayList<String>()
+
+        for (link in plan.links) {
+            if (link.outbound.stringField("type") == "wireguard") {
+                endpoints.add(link.outbound)
+            } else {
+                servers.add(link.outbound)
+            }
+            tags.add(link.tag)
+            users.add(buildJsonObject {
+                put("username", link.tag)
+                put("password", ports.probeToken)
+            })
+            rules.add(buildJsonObject {
+                put("inbound", "health")
+                put("auth_user", link.tag)
+                put("action", "route")
+                put("outbound", link.tag)
+            })
+        }
+
+        // Тестовый HTTP-вход недоступен без одноразового пароля. Его трафик никогда
+        // не совпадает с пользовательскими маршрутами, даже если default = direct.
+        rules.add(buildJsonObject {
+            put("inbound", "health")
+            put("action", "reject")
+        })
+
+        val interactive = if (tun && plan.separateDns(settings)) "vip-interactive" else null
+        rules.addAll(settings.routes.compile(tun = tun, interactiveTag = interactive))
+
+        servers.add(buildJsonObject {
+            put("type", "selector")
+            put("tag", "vip")
+            put("outbounds", buildJsonArray { tags.forEach { add(JsonPrimitive(it)) } })
+            put("default", tags.first())
+            put("interrupt_exist_connections", !plan.sameServerGrpc())
+        })
+        servers.add(buildJsonObject {
+            put("type", "direct")
+            put("tag", "direct")
+            put("domain_resolver", "via-vip")
+        })
+
+        val bootstrap = dnsServer(settings.dns, "bootstrap", settings.secureDns)
+        var remote = dnsServer(settings.dns, "via-vip", settings.secureDns)
+            .withField("detour", JsonPrimitive("vip"))
+
+        if (interactive != null) {
+            // Игровой UDP и DoH не ждут повторных передач веб-загрузок.
+            // Тот же сервер, TLS и ключ. Ни один выход не ведёт в direct.
+            val paths = ArrayList<String>(plan.links.size + 1)
+            paths.add("vip")
+            for (link in plan.links) {
+                val tag = "interactive-${link.tag}"
+                servers.add(link.outbound.withField("tag", JsonPrimitive(tag)))
+                paths.add(tag)
+            }
+            servers.add(buildJsonObject {
+                put("type", "selector")
+                put("tag", interactive)
+                put("outbounds", buildJsonArray { paths.forEach { add(JsonPrimitive(it)) } })
+                put("default", "vip")
+                put("interrupt_exist_connections", false)
+            })
+            remote = remote.withField("detour", JsonPrimitive(interactive))
+        }
+
+        val inbounds = ArrayList<JsonObject>(3)
+        inbounds.add(buildJsonObject {
+            put("type", "mixed")
+            put("tag", "local")
+            put("listen", "127.0.0.1")
+            put("listen_port", ports.localPort)
+        })
+        inbounds.add(buildJsonObject {
+            put("type", "http")
+            put("tag", "health")
+            put("listen", "127.0.0.1")
+            put("listen_port", ports.healthPort)
+            put("users", JsonArray(users))
+        })
+        if (tun) {
+            inbounds.add(buildJsonObject {
+                put("type", "tun")
+                put("tag", "vpn-in")
+                put("interface_name", "VIP-VPN")
+                put("address", buildJsonArray { add(JsonPrimitive("172.30.250.1/30")) })
+                put("mtu", settings.mtu)
+                put("auto_route", true)
+                put("strict_route", true)
+                put("dns_mode", "hijack")
+                put("stack", "gvisor")
+            })
+        }
+
+        val hasDomainRules = settings.routes.rules.any { r ->
+            r.target is RouteTarget.Domain || r.target is RouteTarget.Exact
+        }
+        val localHosts = buildJsonObject {
+            put("type", "hosts")
+            put("tag", "local-hosts")
+            put("predefined", buildJsonObject {
+                put("localhost", "127.0.0.1")
+            })
+        }
+
+        return buildJsonObject {
+            put("log", buildJsonObject {
+                put("disabled", true)
+            })
+            put("experimental", buildJsonObject {
+                put("clash_api", buildJsonObject {
+                    put("external_controller", "127.0.0.1:${ports.apiPort}")
+                    put("secret", ports.apiSecret)
+                })
+            })
+            put("inbounds", JsonArray(inbounds))
+            put("outbounds", JsonArray(servers))
+            put("endpoints", JsonArray(endpoints))
+            put("route", buildJsonObject {
+                put("auto_detect_interface", tun)
+                put("rules", JsonArray(rules))
+                put("final", settings.routes.default.tag)
+                put("default_domain_resolver", "via-vip")
+            })
+            put("dns", buildJsonObject {
+                put("servers", buildJsonArray {
+                    add(bootstrap)
+                    add(remote)
+                    add(localHosts)
+                })
+                put("rules", buildJsonArray {
+                    add(buildJsonObject {
+                        put("domain", buildJsonArray { add(JsonPrimitive("localhost")) })
+                        put("server", "local-hosts")
+                    })
+                })
+                put("final", "via-vip")
+                put("strategy", "ipv4_only")
+                put("reverse_mapping", tun && hasDomainRules)
+                put("cache_capacity", 4096)
+                put("timeout", "6s")
+            })
+        }
+    }
+}
+
+private fun JsonObject.withField(key: String, value: JsonElement): JsonObject {
+    val copy = LinkedHashMap<String, JsonElement>(this)
+    copy[key] = value
+    return JsonObject(copy)
+}
+
+private fun JsonObject.updateObject(key: String, transform: (JsonObject) -> JsonObject): JsonObject {
+    val existing = this[key] as? JsonObject ?: JsonObject(emptyMap())
+    return withField(key, transform(existing))
+}
+
+private fun JsonObject.stringField(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull
+
+private fun JsonObject.nestedString(vararg path: String): String? {
+    var cur: JsonElement = this
+    for (p in path) {
+        cur = (cur as? JsonObject)?.get(p) ?: return null
+    }
+    return (cur as? JsonPrimitive)?.contentOrNull
+}
+
+private fun JsonObject.nestedBoolean(vararg path: String): Boolean? {
+    var cur: JsonElement = this
+    for (p in path) {
+        cur = (cur as? JsonObject)?.get(p) ?: return null
+    }
+    return (cur as? JsonPrimitive)?.booleanOrNull
+}

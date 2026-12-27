@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Crisp monochrome shield + V mark for status bar notification and Quick Settings tile -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2L4,5.4v6.1c0,5.2 3.4,10 8,11.5c4.6,-1.5 8,-6.3 8,-11.5V5.4L12,2zM12,17.2L7.7,7.8h2.5L12,12.7l1.8,-4.9h2.5L12,17.2z" />
+</vector>

@@ -1,0 +1,244 @@
+package com.mistmanager.vipvpn.core
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+const val BUNDLE_FORMAT = "vip-vpn-config"
+const val BUNDLE_VERSION = 1
+
+@Serializable
+enum class VpnMode {
+    @SerialName("Tun")
+    Tun,
+
+    @SerialName("System")
+    System,
+
+    @SerialName("Local")
+    Local;
+
+    val label: String
+        get() = when (this) {
+            Tun -> "VPN (TUN)"
+            System -> "Прокси Windows"
+            Local -> "Локальный прокси"
+        }
+
+    fun effectiveAndroidMode(): VpnMode = if (this == System) Tun else this
+}
+
+@Serializable
+data class Settings(
+    val mode: VpnMode = VpnMode.Tun,
+    val port: Int = 20808,
+    val mtu: Int = 1400,
+    val dns: String = "9.9.9.9",
+    val probe: String = "https://www.gstatic.com/generate_204",
+    val tray: Boolean = true,
+    val retry: Boolean = true,
+    val auto: Boolean = false,
+    val routes: RoutingPolicy = RoutingPolicy(),
+    @SerialName("secure_dns")
+    val secureDns: Boolean = true,
+    val strict: Boolean = true,
+    @SerialName("tls_retry")
+    val tlsRetry: Boolean = true,
+    @SerialName("network_lock")
+    val networkLock: Boolean = false,
+    val reserve: List<Int>? = null,
+) {
+    fun validate() {
+        routes.validate()
+        require(port in 1024..65535) { "Укажите порт от 1024 до 65535." }
+        require(mtu in 1280..1500) { "Допустимый MTU от 1280 до 1500." }
+        val ip = IpLiteral.parse(dns)
+            ?: throw IllegalArgumentException("Укажите IP-адрес DNS-сервера.")
+        require(!ip.isLoopback && !ip.isUnspecified && !ip.isMulticast) {
+            "Укажите внешний DNS-сервер."
+        }
+        val url = parseUrl(probe)
+            ?: throw IllegalArgumentException("Введите HTTPS-адрес для проверки.")
+        require(
+            url.scheme == "https" &&
+                url.host.isNotEmpty() &&
+                url.username.isEmpty() &&
+                url.password == null
+        ) { "Нужен адрес HTTPS без логина и пароля." }
+        reserve?.let { id ->
+            require(id.size == 32 && id.all { it in 0..255 }) {
+                "Неверный формат резервного ключа."
+            }
+        }
+    }
+
+    internal fun reserveBytes(): ByteArray? =
+        reserve?.takeIf { it.size == 32 && it.all { b -> b in 0..255 } }
+            ?.let { list -> ByteArray(32) { i -> list[i].toByte() } }
+}
+
+@Serializable
+data class AppState(
+    val profiles: List<Profile> = emptyList(),
+    val selected: Int = 0,
+    val settings: Settings = Settings(),
+) {
+    fun reserveIndex(): Int? {
+        val target = settings.reserveBytes() ?: return null
+        return profiles.indexOfFirst { it.identity().contentEquals(target) }
+            .takeIf { it >= 0 }
+    }
+
+    fun reserveProfile(): Profile? = reserveIndex()?.let { profiles.getOrNull(it) }
+
+    fun current(): Profile? = profiles.getOrNull(selected)
+
+    fun validate() {
+        settings.validate()
+        require(profiles.size <= MAX_PROFILES) { "Допускается до $MAX_PROFILES профилей." }
+        for (p in profiles) {
+            ProfileParser.parse(p.key)
+        }
+    }
+
+    fun merge(incoming: List<Profile>): Pair<AppState, Int> {
+        val nextProfiles = ArrayList(profiles)
+        var nextSelected = selected
+        var added = 0
+        for ((i, p) in incoming.withIndex()) {
+            val existing = nextProfiles.indexOfFirst { it.key == p.key }
+            val idx = if (existing >= 0) {
+                existing
+            } else {
+                nextProfiles.add(p)
+                added++
+                nextProfiles.lastIndex
+            }
+            if (i == 0) {
+                nextSelected = idx
+            }
+        }
+        val next = copy(profiles = nextProfiles, selected = nextSelected)
+        next.validate()
+        return next to added
+    }
+
+    fun applyBundle(bundle: ConfigBundle): Pair<AppState, Int> {
+        bundle.settings.validate()
+        var next = copy(settings = bundle.settings)
+        val added = if (bundle.profiles.isEmpty()) {
+            0
+        } else {
+            val (merged, count) = next.merge(bundle.profiles)
+            next = merged
+            count
+        }
+        if (next.reserveIndex() == null) {
+            next = next.copy(settings = next.settings.copy(reserve = null))
+        }
+        next.validate()
+        return next to added
+    }
+
+    fun normalizedSelection(): AppState {
+        val clamped = if (profiles.isEmpty()) 0 else selected.coerceIn(0, profiles.lastIndex)
+        return if (clamped == selected) this else copy(selected = clamped)
+    }
+}
+
+@Serializable
+data class ConfigBundle(
+    val format: String = BUNDLE_FORMAT,
+    val version: Int = BUNDLE_VERSION,
+    val settings: Settings = Settings(),
+    val profiles: List<Profile> = emptyList(),
+)
+
+object BundleCodec {
+    internal val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        prettyPrint = true
+    }
+
+    internal val compactJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    fun isBundleText(raw: String): Boolean {
+        val trimmed = raw.trimStart('\uFEFF').trimStart()
+        return trimmed.startsWith('{') && trimmed.contains(BUNDLE_FORMAT)
+    }
+
+    fun exportSettings(settings: Settings): String {
+        val clean = settings.copy(reserve = null)
+        clean.validate()
+        val bundle = ConfigBundle(
+            format = BUNDLE_FORMAT,
+            version = BUNDLE_VERSION,
+            settings = clean,
+            profiles = emptyList(),
+        )
+        return json.encodeToString(bundle)
+    }
+
+    fun exportBundle(settings: Settings, profiles: List<Profile>): String {
+        settings.validate()
+        require(profiles.size <= MAX_PROFILES) { "Допускается до $MAX_PROFILES профилей." }
+        for (p in profiles) {
+            ProfileParser.parse(p.key)
+        }
+        val target = settings.reserveBytes()
+        val keepReserve = target != null && profiles.any { it.identity().contentEquals(target) }
+        val cleanSettings = if (keepReserve) settings else settings.copy(reserve = null)
+        val bundle = ConfigBundle(
+            format = BUNDLE_FORMAT,
+            version = BUNDLE_VERSION,
+            settings = cleanSettings,
+            profiles = profiles,
+        )
+        return json.encodeToString(bundle)
+    }
+
+    fun parse(raw: String): ConfigBundle {
+        val cleaned = raw.trimStart('\uFEFF')
+        require(cleaned.length <= 1024 * 1024) { "Файл конфигурации слишком большой." }
+        val bundle = try {
+            json.decodeFromString<ConfigBundle>(cleaned)
+        } catch (_: Exception) {
+            throw IllegalArgumentException("Неверный формат файла конфигурации VIP VPN.")
+        }
+        require(bundle.format == BUNDLE_FORMAT) { "Этот файл не является конфигурацией VIP VPN." }
+        require(bundle.version == BUNDLE_VERSION) {
+            "Неподдерживаемая версия файла конфигурации (${bundle.version})."
+        }
+        bundle.settings.validate()
+        require(bundle.profiles.size <= MAX_PROFILES) { "Допускается до $MAX_PROFILES профилей." }
+        for (p in bundle.profiles) {
+            val endpoint = ProfileParser.parse(p.key)
+            endpoint.checkSecurity(bundle.settings.strict)
+        }
+        val target = bundle.settings.reserveBytes()
+        val validReserve = target != null && bundle.profiles.any { it.identity().contentEquals(target) }
+        return if (target != null && !validReserve) {
+            bundle.copy(settings = bundle.settings.copy(reserve = null))
+        } else {
+            bundle
+        }
+    }
+
+    fun encodeState(state: AppState): String = compactJson.encodeToString(state)
+
+    fun decodeState(raw: String): AppState {
+        val state = try {
+            compactJson.decodeFromString<AppState>(raw)
+        } catch (_: Exception) {
+            throw IllegalArgumentException("Проверьте файл настроек. Содержимое не распознано.")
+        }
+        state.validate()
+        return state.normalizedSelection()
+    }
+}
