@@ -334,12 +334,40 @@ mod tests {
         ctl.api = port;
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = socket.read(&mut buf);
+            let _ = socket.set_read_timeout(Some(D::from_secs(3)));
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                let n = socket.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break None;
+                }
+                req.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            };
+            if let Some(end) = header_end {
+                let headers = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while req.len() < end + content_len {
+                    let n = socket.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&chunk[..n]);
+                }
+            }
             let _ = write!(
                 socket,
-                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
             );
+            let _ = socket.flush();
+            let _ = socket.shutdown(std::net::Shutdown::Write);
         });
         let plan = Plan(vec![]);
         let settings = Settings::default();
