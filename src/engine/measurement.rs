@@ -66,11 +66,11 @@ fn isolated_link_measurement() -> Result<()> {
     endpoint.check_security(true)?;
     ensure!(endpoint.protocol == "VLESS" && endpoint.server.parse::<std::net::Ipv4Addr>().is_ok());
     let plan = Plan::new(&endpoint, None, &state.settings);
-    ensure!(plan.same_server_grpc() && state.settings.strict && state.settings.reserve.is_none());
+    ensure!(plan.primary_grpc_pair() && state.settings.strict && state.settings.reserve.is_none());
     let (download_url, expected_bytes) = measure_url()?;
     let core = verify()?;
     let ctl = Control::new(0)?;
-    let mut cfg = ctl.config(&plan, &state.settings, true, 0);
+    let mut cfg = ctl.config(&plan, &state.settings, true, 0, None);
     cfg["inbounds"]
         .as_array_mut()
         .context("Нет входов")?

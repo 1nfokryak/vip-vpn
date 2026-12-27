@@ -2,6 +2,7 @@ package com.mistmanager.vipvpn.engine
 
 import android.Manifest
 import android.app.AppOpsManager
+import android.app.KeyguardManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
@@ -52,6 +53,8 @@ class UsageStatsMonitor(
     private val isOverlay: (String) -> Boolean,
     private val isAutoPaused: () -> Boolean = { false },
     private val onAccessLost: () -> Unit,
+    private val onScreenOff: () -> Unit = {},
+    private val onScreenUnlocked: () -> Unit = {},
 ) {
     private val stateLock = Any()
     private val screenLock = Object()
@@ -69,13 +72,33 @@ class UsageStatsMonitor(
     private var initialPoll = true
     private val seenAtLastTs = HashSet<String>()
 
+    private fun isKeyguardLocked(): Boolean = runCatching {
+        context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked ?: false
+    }.getOrDefault(false)
+
+    private fun wakeMonitorUnlocked() {
+        isInteractive = true
+        synchronized(stateLock) {
+            val minTs = (System.currentTimeMillis() - MAX_LOOKBACK_MS).coerceAtLeast(0L)
+            if (lastEventTs < minTs) {
+                lastEventTs = minTs
+                seenAtLastTs.clear()
+            }
+        }
+        synchronized(screenLock) {
+            screenLock.notifyAll()
+        }
+        onScreenUnlocked()
+    }
+
     fun start() {
         synchronized(stateLock) {
             if (running) return
             running = true
 
             val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            isInteractive = runCatching { powerManager?.isInteractive ?: true }.getOrDefault(true)
+            isInteractive = runCatching { powerManager?.isInteractive ?: true }.getOrDefault(true) &&
+                !isKeyguardLocked()
             lastEventTs = (System.currentTimeMillis() - START_LOOKBACK_MS).coerceAtLeast(0L)
             lastPollTs = 0L
             initialPoll = true
@@ -84,26 +107,24 @@ class UsageStatsMonitor(
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
                     when (intent?.action) {
-                        Intent.ACTION_SCREEN_OFF -> isInteractive = false
+                        Intent.ACTION_SCREEN_OFF -> {
+                            isInteractive = false
+                            onScreenOff()
+                        }
                         Intent.ACTION_SCREEN_ON -> {
-                            isInteractive = true
-                            synchronized(stateLock) {
-                                val minTs = (System.currentTimeMillis() - MAX_LOOKBACK_MS).coerceAtLeast(0L)
-                                if (lastEventTs < minTs) {
-                                    lastEventTs = minTs
-                                    seenAtLastTs.clear()
-                                }
-                            }
-                            synchronized(screenLock) {
-                                screenLock.notifyAll()
+                            // Не опрашиваем приложения и не снимаем паузу, пока экран на блокировке.
+                            if (!isKeyguardLocked()) {
+                                wakeMonitorUnlocked()
                             }
                         }
+                        Intent.ACTION_USER_PRESENT -> wakeMonitorUnlocked()
                     }
                 }
             }
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
             }
             val registered = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

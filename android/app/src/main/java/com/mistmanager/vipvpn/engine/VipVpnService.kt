@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.mistmanager.vipvpn.MainActivity
 import com.mistmanager.vipvpn.R
@@ -42,6 +43,8 @@ import java.net.ServerSocket
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -60,6 +63,10 @@ class VipVpnService : VpnService() {
     private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vip-vpn-lifecycle").apply { isDaemon = true }
     }
+    private val screenOffResumeExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "vip-vpn-screen-off-resume").apply { isDaemon = true }
+    }
+    private var screenOffResumeFuture: ScheduledFuture<*>? = null
 
     @Volatile
     private var usageMonitor: UsageStatsMonitor? = null
@@ -120,6 +127,7 @@ class VipVpnService : VpnService() {
                     }
                     return START_STICKY
                 }
+                cancelScreenOffResumeTimer()
                 synchronized(autoPauseLock) {
                     autoPauseSm.onManualResume()
                 }
@@ -185,6 +193,7 @@ class VipVpnService : VpnService() {
         startGeneration.incrementAndGet()
         main.removeCallbacksAndMessages(null)
         unregisterScreenReceiver()
+        cancelScreenOffResumeTimer()
         stopAutoPauseMonitor()
         synchronized(autoPauseLock) {
             autoPauseSm.onManualStop()
@@ -206,6 +215,7 @@ class VipVpnService : VpnService() {
             VpnEngineBus.setTraffic(0L, 0L)
             VpnEngineBus.setStatus(VpnStatus.Disconnected, "Отключено", null)
         }
+        screenOffResumeExecutor.shutdownNow()
         lifecycleExecutor.shutdown()
         super.onDestroy()
     }
@@ -965,6 +975,7 @@ class VipVpnService : VpnService() {
 
     private fun stopVpn(userInitiated: Boolean) {
         startGeneration.incrementAndGet()
+        cancelScreenOffResumeTimer()
         stopAutoPauseMonitor()
         synchronized(autoPauseLock) {
             autoPauseSm.onManualStop()
@@ -1062,13 +1073,68 @@ class VipVpnService : VpnService() {
                         handleAutoPauseDecision(decision)
                     }
                 },
+                onScreenOff = {
+                    synchronized(autoPauseLock) {
+                        if (usageMonitor === monitor &&
+                            autoPauseSm.mode == AutoPauseMode.AutoPaused &&
+                            !screenOffResumeExecutor.isShutdown
+                        ) {
+                            autoPauseSm.onScreenOff(SystemClock.elapsedRealtime())
+                            screenOffResumeFuture?.cancel(false)
+                            screenOffResumeFuture = runCatching {
+                                screenOffResumeExecutor.schedule(
+                                    {
+                                        val decision = synchronized(autoPauseLock) {
+                                            screenOffResumeFuture = null
+                                            if (usageMonitor !== monitor) {
+                                                AutoPauseDecision.None
+                                            } else {
+                                                autoPauseSm.onTick(SystemClock.elapsedRealtime())
+                                            }
+                                        }
+                                        if (decision is AutoPauseDecision.Resume) {
+                                            submitLifecycle {
+                                                val stillCurrent = synchronized(autoPauseLock) {
+                                                    usageMonitor === monitor
+                                                }
+                                                if (stillCurrent) {
+                                                    handleAutoPauseDecision(decision)
+                                                }
+                                            }
+                                        }
+                                    },
+                                    autoPauseSm.screenOffResumeDelayMs,
+                                    TimeUnit.MILLISECONDS,
+                                )
+                            }.getOrNull()
+                        }
+                    }
+                },
+                onScreenUnlocked = {
+                    synchronized(autoPauseLock) {
+                        cancelScreenOffResumeTimer()
+                        if (usageMonitor === monitor) {
+                            autoPauseSm.onScreenUnlocked()
+                        }
+                    }
+                },
             )
             usageMonitor = monitor
             monitor.start()
         }
     }
 
+    private fun cancelScreenOffResumeTimer() {
+        val future = synchronized(autoPauseLock) {
+            val current = screenOffResumeFuture
+            screenOffResumeFuture = null
+            current
+        }
+        future?.cancel(false)
+    }
+
     private fun stopAutoPauseMonitor() {
+        cancelScreenOffResumeTimer()
         val monitor = synchronized(autoPauseLock) {
             val current = usageMonitor
             usageMonitor = null
@@ -1120,6 +1186,7 @@ class VipVpnService : VpnService() {
                 updatePausedNotification(label)
             }
             AutoPauseDecision.Resume -> {
+                cancelScreenOffResumeTimer()
                 val shouldResume = synchronized(autoPauseLock) {
                     autoPauseSm.mode == AutoPauseMode.ActiveVpn
                 }

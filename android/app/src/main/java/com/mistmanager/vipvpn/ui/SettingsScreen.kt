@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mistmanager.vipvpn.MainViewModel
 import com.mistmanager.vipvpn.core.RoutePath
 import com.mistmanager.vipvpn.core.RussianAppsPreset
 import com.mistmanager.vipvpn.core.Settings
@@ -76,12 +77,6 @@ fun SettingsScreen(
         }
         if (state.installedApps.isEmpty()) {
             actions.onLoadInstalledApps()
-        }
-    }
-
-    LaunchedEffect(state.settings.autoPausePackages) {
-        if (draft.autoPausePackages != state.settings.autoPausePackages) {
-            updateHolder(holder.copy(draft = draft.copy(autoPausePackages = state.settings.autoPausePackages)))
         }
     }
 
@@ -228,6 +223,12 @@ fun SettingsScreen(
                     onCheckedChange = { updateHolder(holder.copy(draft = draft.copy(secureDns = it))) },
                     enabled = !busy,
                     label = "Шифровать DNS через HTTPS (DoH), в том числе для поиска сервера",
+                )
+                RetroCheckbox(
+                    checked = draft.blockQuic,
+                    onCheckedChange = { updateHolder(holder.copy(draft = draft.copy(blockQuic = it))) },
+                    enabled = !busy,
+                    label = "Отключать QUIC в браузере (быстрее через VPN)",
                 )
             }
 
@@ -424,13 +425,32 @@ fun SettingsScreen(
                 isDefault = true,
                 enabled = !busy ||
                     draft.autoPause != state.settings.autoPause ||
-                    draft.autoPausePackages != state.settings.autoPausePackages,
+                    draft.autoPausePackages != state.settings.autoPausePackages ||
+                    holder.autoDetectPending,
                 onClick = {
+                    val needsAutoDetect = holder.autoDetectPending &&
+                        draft.autoPause &&
+                        draft.autoPausePackages.isEmpty()
+                    val resolvedPackages = if (needsAutoDetect && state.installedApps.isNotEmpty()) {
+                        RussianAppsPreset.detectInstalledRussianApps(
+                            state.installedApps.map { it.packageName },
+                        )
+                    } else {
+                        draft.autoPausePackages
+                    }
+                    val autoDetectIfEmpty = needsAutoDetect && state.installedApps.isEmpty()
+                    fun saveCandidate(candidate: Settings): String? = if (actions is MainViewModel) {
+                        actions.onSaveSettings(candidate, autoDetectIfEmpty)
+                    } else {
+                        actions.onSaveSettings(candidate)
+                    }
                     if (busy) {
-                        val err = actions.onSaveSettings(state.settings.copy(
-                            autoPause = draft.autoPause,
-                            autoPausePackages = draft.autoPausePackages,
-                        ))
+                        val err = saveCandidate(
+                            state.settings.copy(
+                                autoPause = draft.autoPause,
+                                autoPausePackages = resolvedPackages,
+                            ),
+                        )
                         if (err == null) actions.onDismissDialog() else localError = err
                         return@RetroButton
                     }
@@ -449,8 +469,9 @@ fun SettingsScreen(
                         mtu = parsedMtu,
                         dns = draft.dns.trim(),
                         probe = draft.probe.trim(),
+                        autoPausePackages = resolvedPackages,
                     )
-                    val err = actions.onSaveSettings(candidate)
+                    val err = saveCandidate(candidate)
                     if (err != null) {
                         localError = err
                     } else {

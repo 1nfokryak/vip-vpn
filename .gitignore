@@ -25,3 +25,4 @@ android/app/libs/*.jar
 android/tools/android-routes-preset.json
 *.jks
 /docs/android-qa/
+/keys/

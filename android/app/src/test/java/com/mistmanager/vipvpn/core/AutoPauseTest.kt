@@ -18,6 +18,11 @@ class AutoPauseTest {
             "ru.yandex.taxi",
             "com.idamob.tinkoff.android",
             "com.tinkoff.mvno",
+            "com.tbank.app",
+            "ru.ozon.fintech.finance",
+            "com.ozon.fintech.finance",
+            "logo.com.mbanking",
+            "com.openbank",
             "com.sberbank.sberbankid",
             "com.sberbank.online",
             "com.alfabank.app",
@@ -38,6 +43,8 @@ class AutoPauseTest {
             "com.yandex.yamb",
             "com.yandex.bluecollars",
             "com.yandex.go",
+            "com.yandex.searchapp",
+            "com.yandex.pay",
             "com.yandex.eda",
             "com.yandex.market",
             "com.yandex.music",
@@ -78,6 +85,7 @@ class AutoPauseTest {
             "com.yandex.browser",
             "com.yandex.browser.alpha",
             "com.yandex.browser.lite",
+            "com.yandex.android.keyboard",
             "org.mozilla.firefox",
             "org.mozilla.focus",
             "com.opera.browser",
@@ -240,6 +248,11 @@ class AutoPauseTest {
             "com.android.permissioncontroller",
             "com.google.android.packageinstaller",
             "com.android.packageinstaller",
+            "com.miui.aod",
+            "com.samsung.android.app.aodservice",
+            "com.oneplus.aod",
+            "com.oplus.aod",
+            "com.transsion.aod",
             "com.android.inputmethod.latin",
             "com.custom.mykeyboard.app",
             "com.vendor.ime.service",
@@ -353,5 +366,137 @@ class AutoPauseTest {
         assertEquals(AutoPauseDecision.None, sm.onTick(799L))
         assertEquals(AutoPauseDecision.Resume, sm.onTick(800L))
         assertEquals(AutoPauseMode.ActiveVpn, sm.mode)
+    }
+
+    @Test
+    fun stateMachineScreenOffResumesAfter15SecondsAndCancelsOnUnlock() {
+        val sm = AutoPauseStateMachine()
+        assertEquals(15_000L, sm.screenOffResumeDelayMs)
+        val paused = setOf("ru.sberbankmobile")
+
+        // В неактивном состоянии и при активном VPN выключение экрана игнорируется.
+        sm.onScreenOff(1_000L)
+        assertEquals(AutoPauseDecision.None, sm.onTick(20_000L))
+        sm.onVpnConnected()
+        sm.onScreenOff(2_000L)
+        assertEquals(AutoPauseMode.ActiveVpn, sm.mode)
+
+        // Пауза в русском приложении -> экран погас в t=10000.
+        assertEquals(
+            AutoPauseDecision.Pause("ru.sberbankmobile"),
+            sm.onForegroundPackage("ru.sberbankmobile", paused, 5_000L),
+        )
+        sm.onScreenOff(10_000L)
+        // Повторное событие выключения экрана не должно сдвигать исходный таймер.
+        sm.onScreenOff(14_000L)
+        assertEquals(AutoPauseDecision.None, sm.onTick(24_999L))
+        assertEquals(AutoPauseMode.AutoPaused, sm.mode)
+        assertEquals(AutoPauseDecision.Resume, sm.onTick(25_000L))
+        assertEquals(AutoPauseMode.ActiveVpn, sm.mode)
+        assertNull(sm.pausedByPackage)
+
+        // Разблокировка до истечения 15 секунд отменяет автовозобновление.
+        assertEquals(
+            AutoPauseDecision.Pause("ru.sberbankmobile"),
+            sm.onForegroundPackage("ru.sberbankmobile", paused, 30_000L),
+        )
+        sm.onScreenOff(31_000L)
+        assertEquals(AutoPauseDecision.None, sm.onTick(45_999L))
+        sm.onScreenUnlocked()
+        assertEquals(AutoPauseDecision.None, sm.onTick(46_000L))
+        assertEquals(AutoPauseDecision.None, sm.onTick(100_000L))
+        assertEquals(AutoPauseMode.AutoPaused, sm.mode)
+    }
+
+    @Test
+    fun stateMachineManualResumeSuppressesSamePackageUntilLeftOrCleared() {
+        val sm = AutoPauseStateMachine()
+        val paused = setOf("ru.sberbankmobile", "com.ozon.app")
+
+        sm.onVpnConnected()
+        assertEquals(
+            AutoPauseDecision.Pause("ru.sberbankmobile"),
+            sm.onForegroundPackage("ru.sberbankmobile", paused, 1_000L),
+        )
+
+        // Ручное возобновление подавляет повторную паузу для текущего русского приложения.
+        sm.onManualResume()
+        assertEquals(AutoPauseMode.ActiveVpn, sm.mode)
+        assertNull(sm.pausedByPackage)
+        assertEquals("ru.sberbankmobile", sm.suppressedPackage)
+
+        // Повторное onVpnConnected() сохраняет suppressedPackage.
+        sm.onVpnConnected()
+        assertEquals("ru.sberbankmobile", sm.suppressedPackage)
+
+        // Повторные события того же приложения и системные оверлеи не ставят VPN снова на паузу.
+        assertEquals(AutoPauseDecision.None, sm.onForegroundPackage("ru.sberbankmobile", paused, 2_000L))
+        assertEquals(AutoPauseDecision.None, sm.onForegroundPackage("com.miui.aod", paused, 2_500L))
+        assertEquals(AutoPauseDecision.None, sm.onForegroundPackage("ru.sberbankmobile", paused, 3_000L))
+        assertEquals(AutoPauseMode.ActiveVpn, sm.mode)
+        assertEquals("ru.sberbankmobile", sm.suppressedPackage)
+
+        // Переход в другое приложение (не из списка) сбрасывает подавление, и возврат снова включает автопаузу.
+        assertEquals(AutoPauseDecision.None, sm.onForegroundPackage("com.discord", paused, 4_000L))
+        assertNull(sm.suppressedPackage)
+        assertEquals(
+            AutoPauseDecision.Pause("ru.sberbankmobile"),
+            sm.onForegroundPackage("ru.sberbankmobile", paused, 5_000L),
+        )
+        assertEquals(AutoPauseMode.AutoPaused, sm.mode)
+
+        // Переход на другое русское приложение при активном подавлении тоже снимает подавление и ставит паузу.
+        sm.onManualResume()
+        sm.onVpnConnected()
+        assertEquals("ru.sberbankmobile", sm.suppressedPackage)
+        assertEquals(
+            AutoPauseDecision.Pause("com.ozon.app"),
+            sm.onForegroundPackage("com.ozon.app", paused, 6_000L),
+        )
+        assertNull(sm.suppressedPackage)
+
+        // Удаление подавленного пакета из списка и ручная остановка сбрасывают suppressedPackage.
+        sm.onManualResume()
+        assertEquals("com.ozon.app", sm.suppressedPackage)
+        sm.onPackagesChanged(setOf("ru.sberbankmobile"))
+        assertNull(sm.suppressedPackage)
+
+        assertEquals(
+            AutoPauseDecision.Pause("ru.sberbankmobile"),
+            sm.onForegroundPackage("ru.sberbankmobile", setOf("ru.sberbankmobile"), 7_000L),
+        )
+        sm.onManualResume()
+        assertEquals("ru.sberbankmobile", sm.suppressedPackage)
+        sm.onManualStop()
+        assertNull(sm.suppressedPackage)
+    }
+
+    @Test
+    fun russianAppsPresetExcludesYandexKeyboardAndIncludesNewServices() {
+        val requiredIncluded = listOf(
+            "com.idamob.tinkoff.android",
+            "com.tbank.app",
+            "ru.ozon.fintech.finance",
+            "com.ozon.fintech.finance",
+            "com.yandex.go",
+            "com.yandex.searchapp",
+            "com.yandex.bank",
+            "com.yandex.pay",
+            "logo.com.mbanking",
+            "com.openbank",
+        )
+        for (pkg in requiredIncluded) {
+            assertTrue("Ожидалось русское приложение: $pkg", RussianAppsPreset.isRussianApp(pkg))
+        }
+
+        val requiredExcluded = listOf(
+            "com.yandex.browser",
+            "com.yandex.browser.alpha",
+            "com.yandex.browser.lite",
+            "com.yandex.android.keyboard",
+        )
+        for (pkg in requiredExcluded) {
+            assertFalse("Ожидалось исключение приложения: $pkg", RussianAppsPreset.isRussianApp(pkg))
+        }
     }
 }

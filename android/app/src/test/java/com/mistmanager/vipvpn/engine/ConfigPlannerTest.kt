@@ -372,4 +372,130 @@ class ConfigPlannerTest {
             .first { it.jsonObject["tag"]!!.jsonPrimitive.content == "vip" }.jsonObject
         assertEquals("link-1", vipSecond["default"]!!.jsonPrimitive.content)
     }
+
+    @Test
+    fun bootstrapAndDirectDnsUtlsAndSpecificityRulesAndNoIndependentCache() {
+        val primary = ProfileParser.parse(tlsKey)
+        val settings = Settings(
+            dns = "9.9.9.9",
+            secureDns = true,
+            strict = true,
+            tlsRetry = false,
+            blockQuic = false,
+            routes = RoutingPolicy(
+                default = RoutePath.Direct,
+                rules = listOf(
+                    RouteRule(RouteTarget.Domain("example.org"), RoutePath.Vpn),
+                    RouteRule(RouteTarget.Domain("direct.example.org"), RoutePath.Direct),
+                    RouteRule(RouteTarget.Exact("exact.example.org"), RoutePath.Vpn),
+                ),
+            ),
+        )
+        val plan = ConnectionPlan.build(primary, null, settings)
+        val cfg = ConfigPlanner.buildConfig(plan, settings, tun = true, ports = testPorts)
+
+        val dns = cfg["dns"]!!.jsonObject
+        assertNull(dns["independent_cache"])
+
+        val servers = dns["servers"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        val bootstrapUtls = servers["bootstrap"]!!.jsonObject["tls"]!!.jsonObject["utls"]!!.jsonObject
+        assertEquals(true, bootstrapUtls["enabled"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals("chrome", bootstrapUtls["fingerprint"]!!.jsonPrimitive.content)
+
+        val directDns = servers["direct-dns"]!!.jsonObject
+        assertEquals("https", directDns["type"]!!.jsonPrimitive.content)
+        assertEquals("77.88.8.8", directDns["server"]!!.jsonPrimitive.content)
+        assertEquals("common.dot.dns.yandex.net", directDns["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content)
+        assertEquals("chrome", directDns["tls"]!!.jsonObject["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content)
+
+        // Вторичный IP Яндекс DNS тоже получает правильный server_name.
+        val yandexAlt = ConfigPlanner.dnsServer("77.88.8.1", "direct-alt", secure = true, useUtls = true)
+        assertEquals("common.dot.dns.yandex.net", yandexAlt["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content)
+
+        // direct outbound использует direct-dns.
+        val outbounds = cfg["outbounds"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        assertEquals("direct-dns", outbounds["direct"]!!.jsonObject["domain_resolver"]!!.jsonPrimitive.content)
+
+        // Порядок DNS-правил: localhost -> exact -> более глубокий суффикс -> широкий суффикс -> .ru/.xn--p1ai/.su
+        val dnsRules = dns["rules"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(5, dnsRules.size)
+        assertEquals("local-hosts", dnsRules[0]["server"]!!.jsonPrimitive.content)
+        assertEquals(listOf("localhost"), dnsRules[0]["domain"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("via-vip", dnsRules[1]["server"]!!.jsonPrimitive.content)
+        assertEquals(listOf("exact.example.org"), dnsRules[1]["domain"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("direct-dns", dnsRules[2]["server"]!!.jsonPrimitive.content)
+        assertEquals(listOf("direct.example.org"), dnsRules[2]["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("via-vip", dnsRules[3]["server"]!!.jsonPrimitive.content)
+        assertEquals(listOf("example.org"), dnsRules[3]["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("direct-dns", dnsRules[4]["server"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf(".ru", ".xn--p1ai", ".su"),
+            dnsRules[4]["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+
+        // При default = Vpn правило .ru/.xn--p1ai/.su не добавляется.
+        val vpnDefaultSettings = settings.copy(routes = settings.routes.copy(default = RoutePath.Vpn))
+        val vpnCfg = ConfigPlanner.buildConfig(plan, vpnDefaultSettings, tun = true, ports = testPorts)
+        val vpnDnsRules = vpnCfg["dns"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(4, vpnDnsRules.size)
+
+        // При secureDns = false direct-dns имеет type = local.
+        val insecureSettings = settings.copy(secureDns = false)
+        val insecureCfg = ConfigPlanner.buildConfig(plan, insecureSettings, tun = true, ports = testPorts)
+        val insecureDirectDns = insecureCfg["dns"]!!.jsonObject["servers"]!!.jsonArray
+            .first { it.jsonObject["tag"]!!.jsonPrimitive.content == "direct-dns" }.jsonObject
+        assertEquals("local", insecureDirectDns["type"]!!.jsonPrimitive.content)
+        assertEquals("direct-dns", insecureDirectDns["tag"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun nestedVipPrimarySelectorCreatedWhenBackupVpsPresent() {
+        val primary = ProfileParser.parse(realityGrpcKey)
+        val reserve = ProfileParser.parse(wireGuardKey)
+        val settings = Settings(strict = true, tlsRetry = true, secureDns = true)
+        val plan = ConnectionPlan.build(primary, reserve, settings)
+
+        assertEquals(3, plan.links.size)
+        assertTrue(plan.primaryGrpcPair())
+        assertTrue(plan.hasNestedPrimary())
+        assertTrue(plan.isPrimaryGrpcIndex(0))
+        assertTrue(plan.isPrimaryGrpcIndex(1))
+        assertFalse(plan.isPrimaryGrpcIndex(2))
+        assertEquals(1, plan.primarySibling(0))
+        assertEquals(0, plan.primarySibling(1))
+        assertNull(plan.primarySibling(2))
+
+        val cfg = ConfigPlanner.buildConfig(plan, settings, tun = true, ports = testPorts, initialLinkIndex = 1)
+        val outbounds = cfg["outbounds"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        val vipPrimary = outbounds["vip-primary"]!!.jsonObject
+        assertEquals("selector", vipPrimary["type"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("link-0", "link-1"),
+            vipPrimary["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals("link-1", vipPrimary["default"]!!.jsonPrimitive.content)
+        assertEquals(false, vipPrimary["interrupt_exist_connections"]!!.jsonPrimitive.booleanOrNull)
+
+        val vip = outbounds["vip"]!!.jsonObject
+        assertEquals(
+            listOf("vip-primary", "link-2"),
+            vip["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals("vip-primary", vip["default"]!!.jsonPrimitive.content)
+        assertEquals(true, vip["interrupt_exist_connections"]!!.jsonPrimitive.booleanOrNull)
+
+        // При старте сразу на резервном VPS vip выбирает link-2.
+        val cfgReserve = ConfigPlanner.buildConfig(plan, settings, tun = true, ports = testPorts, initialLinkIndex = 2)
+        val outReserve = cfgReserve["outbounds"]!!.jsonArray.associateBy {
+            it.jsonObject["tag"]!!.jsonPrimitive.content
+        }
+        assertEquals("link-0", outReserve["vip-primary"]!!.jsonObject["default"]!!.jsonPrimitive.content)
+        assertEquals("link-2", outReserve["vip"]!!.jsonObject["default"]!!.jsonPrimitive.content)
+    }
 }

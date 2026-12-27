@@ -3,13 +3,16 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -17,8 +20,19 @@ use url::Url;
 pub const REPO: &str = "1nfokryak/vip-vpn";
 pub const ASSET_EXE: &str = "VIP.VPN.by.mistmanager.exe";
 pub const ASSET_SHA: &str = "VIP.VPN.by.mistmanager.exe.sha256";
+pub const ASSET_SIG: &str = "VIP.VPN.by.mistmanager.exe.sig";
 const ASSET_EXE_SPACED: &str = "VIP VPN by mistmanager.exe";
 const ASSET_SHA_SPACED: &str = "VIP VPN by mistmanager.exe.sha256";
+
+// Публичный ключ подписи обновлений Windows (Ed25519).
+// Закрытый ключ хранится локально в keys/windows-update-ed25519.pk8 (не в git).
+pub const UPDATE_SIGNING_PUBKEY: [u8; 32] = [
+    0xad, 0xda, 0xad, 0x52, 0x7e, 0xc2, 0xef, 0xed, 0xf1, 0x5e, 0x1b, 0x95, 0xee, 0x9f, 0xb0, 0x2e,
+    0x66, 0x8c, 0x05, 0x8b, 0x1d, 0xcb, 0xf9, 0xfb, 0x01, 0x16, 0xbe, 0xcf, 0x98, 0xb5, 0xce, 0x17,
+];
+
+const SIG_PREFIX: &str = "vip-vpn-sig-v1";
+const SIG_CANONICAL_HEADER: &str = "vip-vpn-windows-update-v1";
 
 const TRUSTED_HOSTS: &[&str] = &[
     "api.github.com",
@@ -33,18 +47,35 @@ const MAX_REDIRECTS: usize = 5;
 
 const MAX_API_BYTES: u64 = 512 * 1024;
 const MAX_SHA_BYTES: u64 = 4096;
+const MAX_SIG_BYTES: u64 = 1024;
 const MAX_EXE_BYTES: u64 = 128 * 1024 * 1024;
 const MIN_EXE_BYTES: u64 = 1024 * 1024;
 
 const API_TIMEOUT_SECS: u64 = 20;
 const SHA_TIMEOUT_SECS: u64 = 20;
-const EXE_TIMEOUT_SECS: u64 = 90;
+const SIG_TIMEOUT_SECS: u64 = 20;
+const CONNECT_TIMEOUT_SECS: u64 = 25;
+const EXE_READ_TIMEOUT_SECS: u64 = 45;
+const EXE_WRITE_TIMEOUT_SECS: u64 = 30;
+const LAUNCH_HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug)]
+enum TimeoutMode {
+    Total(Duration),
+    Idle {
+        connect: Duration,
+        read: Duration,
+        write: Duration,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
+    pub tag: String,
     exe_url: String,
     sha_url: String,
+    sig_url: String,
     size: u64,
     digest: String,
 }
@@ -118,8 +149,10 @@ impl DownloadControl {
 
 pub struct StagedUpdate {
     path: PathBuf,
+    pub tag: String,
     digest: String,
     size: u64,
+    pub signature: [u8; 64],
 }
 
 impl StagedUpdate {
@@ -226,7 +259,11 @@ fn cleanup_stale_tmp(dir: &Path) {
         let Some(s) = name.to_str() else {
             continue;
         };
-        if !s.starts_with(".vip-vpn-update-") || !s.ends_with(".tmp") {
+        let is_update_tmp = (s.starts_with(".vip-vpn-update-")
+            || s.starts_with(".vip-vpn-ready-")
+            || s.starts_with(".vip-vpn-failed-"))
+            && s.ends_with(".tmp");
+        if !is_update_tmp {
             continue;
         }
         let path = entry.path();
@@ -238,6 +275,26 @@ fn cleanup_stale_tmp(dir: &Path) {
                 let _ = fs::remove_file(path);
             }
         }
+    }
+}
+
+pub fn signal_update_ready(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !meta.is_file()
+        {
+            return;
+        }
+    }
+    if let Ok(mut file) = File::options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+    {
+        let _ = file.write_all(b"ok");
+        let _ = file.sync_all();
     }
 }
 
@@ -355,17 +412,17 @@ fn get_checked_to_writer<W: Write>(
     url: &str,
     proxy: Option<&str>,
     max_bytes: u64,
-    timeout_secs: u64,
+    timeout: TimeoutMode,
     out: &mut W,
 ) -> Result<u64> {
-    get_checked_to_writer_with_progress(url, proxy, max_bytes, timeout_secs, out, None, false)
+    get_checked_to_writer_with_progress(url, proxy, max_bytes, timeout, out, None, false)
 }
 
 fn get_checked_to_writer_with_progress<W: Write>(
     url: &str,
     proxy: Option<&str>,
     max_bytes: u64,
-    timeout_secs: u64,
+    timeout: TimeoutMode,
     out: &mut W,
     progress: Option<&DownloadControl>,
     track_bytes: bool,
@@ -380,8 +437,18 @@ fn get_checked_to_writer_with_progress<W: Write>(
     let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
         .try_proxy_from_env(false)
-        .https_only(true)
-        .timeout(Duration::from_secs(timeout_secs));
+        .https_only(true);
+    builder = match timeout {
+        TimeoutMode::Total(total) => builder.timeout(total),
+        TimeoutMode::Idle {
+            connect,
+            read,
+            write,
+        } => builder
+            .timeout_connect(connect)
+            .timeout_read(read)
+            .timeout_write(write),
+    };
 
     if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy_cfg = ureq::Proxy::new(p).context("Некорректный адрес прокси для обновлений")?;
@@ -471,10 +538,71 @@ pub fn parse_sha256(text: &str) -> Result<String> {
     Ok(token.to_ascii_lowercase())
 }
 
+pub fn canonical_signature_payload(tag: &str, size: u64, sha256: &str) -> Vec<u8> {
+    format!(
+        "{SIG_CANONICAL_HEADER}\ntag={tag}\nasset={ASSET_EXE}\nsize={size}\nsha256={}\n",
+        sha256.to_ascii_lowercase()
+    )
+    .into_bytes()
+}
+
+pub fn parse_signature(text: &str) -> Result<[u8; 64]> {
+    let mut non_empty = text
+        .lines()
+        .map(|l| l.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace()))
+        .filter(|l| !l.is_empty());
+    let line = non_empty
+        .next()
+        .ok_or_else(|| anyhow!("Файл подписи обновления пуст."))?;
+    ensure!(
+        non_empty.next().is_none(),
+        "Файл подписи обновления содержит лишние строки."
+    );
+    let mut parts = line.split_whitespace();
+    let prefix = parts.next().unwrap_or_default();
+    let encoded = parts
+        .next()
+        .ok_or_else(|| anyhow!("В файле подписи отсутствует значение подписи."))?;
+    if prefix != SIG_PREFIX || parts.next().is_some() {
+        bail!("Некорректный формат файла подписи обновления.");
+    }
+    let decoded = BASE64_STANDARD
+        .decode(encoded)
+        .context("Подпись обновления не является корректной строкой Base64.")?;
+    let sig: [u8; 64] = decoded
+        .try_into()
+        .map_err(|_| anyhow!("Некорректная длина подписи Ed25519 (ожидалось 64 байта)."))?;
+    Ok(sig)
+}
+
+pub fn verify_signature(
+    pubkey: &[u8; 32],
+    tag: &str,
+    size: u64,
+    sha256: &str,
+    sig: &[u8; 64],
+) -> Result<()> {
+    ensure!(
+        pubkey.iter().any(|&b| b != 0),
+        "Публичный ключ проверки обновлений не настроен (нулевая заглушка)."
+    );
+    let payload = canonical_signature_payload(tag, size, sha256);
+    UnparsedPublicKey::new(&ED25519, pubkey)
+        .verify(&payload, sig)
+        .map_err(|_| anyhow!("Цифровая подпись обновления недействительна."))?;
+    Ok(())
+}
+
 pub fn check(proxy: Option<&str>) -> Result<CheckResult> {
     let api_url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let mut body = Vec::new();
-    get_checked_to_writer(&api_url, proxy, MAX_API_BYTES, API_TIMEOUT_SECS, &mut body)?;
+    get_checked_to_writer(
+        &api_url,
+        proxy,
+        MAX_API_BYTES,
+        TimeoutMode::Total(Duration::from_secs(API_TIMEOUT_SECS)),
+        &mut body,
+    )?;
 
     let payload: ReleasePayload =
         serde_json::from_slice(&body).context("Не удалось разобрать ответ GitHub API о релизе")?;
@@ -516,6 +644,11 @@ fn check_payload(payload: ReleasePayload, current: &str) -> Result<CheckResult> 
     };
     let exe = asset(ASSET_EXE, ASSET_EXE_SPACED)?;
     let sha = asset(ASSET_SHA, ASSET_SHA_SPACED)?;
+    let sig = asset(ASSET_SIG, ASSET_SIG)?;
+    ensure!(
+        sig.size <= MAX_SIG_BYTES,
+        "Размер файла подписи превышает допустимый предел."
+    );
     ensure!(
         (MIN_EXE_BYTES..=MAX_EXE_BYTES).contains(&exe.size),
         "Размер обновления вне допустимого диапазона."
@@ -530,8 +663,10 @@ fn check_payload(payload: ReleasePayload, current: &str) -> Result<CheckResult> 
 
     Ok(CheckResult::Available(Release {
         version,
+        tag: payload.tag_name,
         exe_url: exe.browser_download_url.clone(),
         sha_url: sha.browser_download_url.clone(),
+        sig_url: sig.browser_download_url.clone(),
         size: exe.size,
         digest,
     }))
@@ -553,6 +688,9 @@ pub fn download_verified_with_progress(
     if !is_trusted_url(&release.sha_url) {
         bail!("Ссылка на файл SHA-256 релиза ведёт на недоверенный адрес");
     }
+    if !is_trusted_url(&release.sig_url) {
+        bail!("Ссылка на файл подписи релиза ведёт на недоверенный адрес");
+    }
 
     if let Some(p) = progress {
         p.set_stage(DownloadStage::CheckingSha);
@@ -565,7 +703,7 @@ pub fn download_verified_with_progress(
         &release.sha_url,
         proxy,
         MAX_SHA_BYTES,
-        SHA_TIMEOUT_SECS,
+        TimeoutMode::Total(Duration::from_secs(SHA_TIMEOUT_SECS)),
         &mut sha_bytes,
         progress,
         false,
@@ -582,6 +720,31 @@ pub fn download_verified_with_progress(
         bail!("Загрузка обновления отменена.");
     }
 
+    let mut sig_bytes = Vec::new();
+    get_checked_to_writer_with_progress(
+        &release.sig_url,
+        proxy,
+        MAX_SIG_BYTES,
+        TimeoutMode::Total(Duration::from_secs(SIG_TIMEOUT_SECS)),
+        &mut sig_bytes,
+        progress,
+        false,
+    )?;
+    let sig_text = String::from_utf8(sig_bytes)
+        .context("Файл подписи обновления не является текстом UTF-8")?;
+    let signature = parse_signature(&sig_text)?;
+    verify_signature(
+        &UPDATE_SIGNING_PUBKEY,
+        &release.tag,
+        release.size,
+        &expected_sha,
+        &signature,
+    )?;
+
+    if progress.is_some_and(|p| p.is_cancelled()) {
+        bail!("Загрузка обновления отменена.");
+    }
+
     let current =
         std::env::current_exe().context("Не удалось определить путь к текущему файлу VIP VPN")?;
     let dir = current
@@ -592,8 +755,10 @@ pub fn download_verified_with_progress(
     let file = File::create_new(&path).context("Не удалось создать временный файл обновления")?;
     let staged = StagedUpdate {
         path,
+        tag: release.tag.clone(),
         digest: expected_sha,
         size: release.size,
+        signature,
     };
     {
         if let Some(p) = progress {
@@ -606,7 +771,11 @@ pub fn download_verified_with_progress(
             &release.exe_url,
             proxy,
             release.size,
-            EXE_TIMEOUT_SECS,
+            TimeoutMode::Idle {
+                connect: Duration::from_secs(CONNECT_TIMEOUT_SECS),
+                read: Duration::from_secs(EXE_READ_TIMEOUT_SECS),
+                write: Duration::from_secs(EXE_WRITE_TIMEOUT_SECS),
+            },
             &mut writer,
             progress,
             true,
@@ -627,6 +796,13 @@ pub fn download_verified_with_progress(
         if actual_sha != staged.digest {
             bail!("Контрольная сумма SHA-256 загруженного обновления не совпадает");
         }
+        verify_signature(
+            &UPDATE_SIGNING_PUBKEY,
+            &staged.tag,
+            staged.size,
+            &actual_sha,
+            &staged.signature,
+        )?;
     }
     Ok(staged)
 }
@@ -658,10 +834,18 @@ fn is_retryable_spawn_error(err: &io::Error) -> bool {
         || err.kind() == io::ErrorKind::PermissionDenied
 }
 
-fn spawn_with_retry(current: &Path) -> io::Result<std::process::Child> {
+const ROLLBACK_ERROR_MSG: &str =
+    "Новая версия не запустилась и была автоматически возвращена прежняя.";
+
+fn spawn_with_retry(current: &Path, ready_path: &Path) -> io::Result<Child> {
     let mut last_err = None;
     for attempt in 0..16 {
-        match Command::new(current).arg("--relaunch").spawn() {
+        match Command::new(current)
+            .arg("--relaunch")
+            .arg("--update-ready")
+            .arg(ready_path)
+            .spawn()
+        {
             Ok(child) => return Ok(child),
             Err(err) if attempt < 15 && is_retryable_spawn_error(&err) => {
                 last_err = Some(err);
@@ -671,6 +855,96 @@ fn spawn_with_retry(current: &Path) -> io::Result<std::process::Child> {
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::other("spawn failed")))
+}
+
+fn is_ready_marker(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        && meta.is_file()
+        && meta.len() > 0
+}
+
+fn wait_for_ready(child: &mut Child, ready_path: &Path, health_timeout: Duration) -> bool {
+    let deadline = Instant::now() + health_timeout;
+    loop {
+        if is_ready_marker(ready_path) {
+            return true;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return is_ready_marker(ready_path);
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return is_ready_marker(ready_path);
+        }
+        let sleep_for = (deadline - now).min(Duration::from_millis(50));
+        std::thread::sleep(sleep_for);
+    }
+}
+
+fn rollback_broken_binary(current: &Path, backup: &Path) -> Result<()> {
+    let dir = current
+        .parent()
+        .ok_or_else(|| anyhow!("Не удалось определить папку программы для отката."))?;
+    let id = getrandom::u64().unwrap_or(0);
+    let failed_tmp = dir.join(format!(".vip-vpn-failed-{id:016x}.tmp"));
+
+    let mut moved_broken = false;
+    if current.symlink_metadata().is_ok() {
+        for attempt in 0..20 {
+            match fs::rename(current, &failed_tmp) {
+                Ok(()) => {
+                    moved_broken = true;
+                    break;
+                }
+                Err(err) if attempt < 19 && is_retryable_spawn_error(&err) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => break,
+            }
+        }
+        if !moved_broken {
+            let _ = fs::remove_file(current);
+        }
+    }
+
+    let mut last_err = None;
+    let mut restored = false;
+    for attempt in 0..20 {
+        match fs::rename(backup, current) {
+            Ok(()) => {
+                restored = true;
+                break;
+            }
+            Err(err) if attempt < 19 && is_retryable_spawn_error(&err) => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    if moved_broken {
+        let _ = fs::remove_file(&failed_tmp);
+    }
+
+    if restored {
+        Ok(())
+    } else {
+        Err(last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow!("Не удалось восстановить резервную копию exe")))
+    }
 }
 
 fn verify_file_locked(path: &Path, size: u64, digest: &str, label: &str) -> Result<File> {
@@ -701,13 +975,23 @@ fn check_installed_binary(current: &Path, staged: &StagedUpdate) -> Result<File>
     )
 }
 
-pub fn swap_and_relaunch(staged: &StagedUpdate) -> Result<()> {
-    let current =
-        std::env::current_exe().context("Не удалось определить путь к текущему файлу VIP VPN")?;
+fn swap_and_relaunch_with(
+    current: &Path,
+    staged: &StagedUpdate,
+    pubkey: &[u8; 32],
+    health_timeout: Duration,
+) -> Result<()> {
     ensure_regular_file(&staged.path, "временного файла обновления")?;
-    ensure_regular_file(&current, "текущего файла VIP VPN")?;
+    ensure_regular_file(current, "текущего файла VIP VPN")?;
 
-    // Проверяем staged до подмены текущего EXE, удерживая FILE_SHARE_READ на время чтения.
+    // Проверяем подпись и файл до подмены текущего EXE, удерживая FILE_SHARE_READ.
+    verify_signature(
+        pubkey,
+        &staged.tag,
+        staged.size,
+        &staged.digest,
+        &staged.signature,
+    )?;
     {
         let _verified = verify_file_locked(
             &staged.path,
@@ -717,14 +1001,20 @@ pub fn swap_and_relaunch(staged: &StagedUpdate) -> Result<()> {
         )?;
     }
 
-    let backup = swap_files(&current, &staged.path)?;
+    let dir = current
+        .parent()
+        .ok_or_else(|| anyhow!("Не удалось определить папку с текущим файлом VIP VPN"))?;
+    let ready_id =
+        getrandom::u64().map_err(|_| anyhow!("Не удалось создать имя файла готовности"))?;
+    let ready_path = dir.join(format!(".vip-vpn-ready-{ready_id:016x}.tmp"));
+    let _ = fs::remove_file(&ready_path);
 
-    let guard = match check_installed_binary(&current, staged) {
+    let backup = swap_files(current, &staged.path)?;
+
+    let guard = match check_installed_binary(current, staged) {
         Ok(g) => g,
         Err(err) => {
-            // Не возвращаем не прошедший проверку файл в staged.path.
-            let _ = fs::remove_file(&current);
-            if let Err(rb_err) = fs::rename(&backup, &current) {
+            if let Err(rb_err) = rollback_broken_binary(current, &backup) {
                 bail!(
                     "Проверка установленного обновления не пройдена: {err:#}. Ошибка отката (предыдущий EXE сохранён в .old): {rb_err:#}"
                 );
@@ -734,23 +1024,48 @@ pub fn swap_and_relaunch(staged: &StagedUpdate) -> Result<()> {
         }
     };
 
-    if let Err(err) = spawn_with_retry(&current).context("Не удалось запустить обновление.")
-    {
-        drop(guard);
-        let kept = fs::rename(&current, &staged.path).is_ok();
-        if let Err(rb_err) = fs::rename(&backup, &current) {
-            bail!(
-                "Не удалось перезапустить обновлённый VIP VPN: {err:#}. Ошибка отката (предыдущий EXE сохранён в .old): {rb_err:#}"
-            );
+    let mut child = match spawn_with_retry(current, &ready_path) {
+        Ok(child) => child,
+        Err(err) => {
+            drop(guard);
+            let _ = fs::remove_file(&ready_path);
+            if let Err(rb_err) = rollback_broken_binary(current, &backup) {
+                bail!(
+                    "Не удалось перезапустить обновлённый VIP VPN: {err:#}. Ошибка отката (предыдущий EXE сохранён в .old): {rb_err:#}"
+                );
+            }
+            bail!("{ROLLBACK_ERROR_MSG}");
         }
-        return Err(err).context(if kept {
-            "Не удалось перезапустить обновлённый VIP VPN (выполнен откат, файл обновления сохранён)"
-        } else {
-            "Не удалось перезапустить обновлённый VIP VPN (выполнен откат)"
-        });
+    };
+
+    let healthy = wait_for_ready(&mut child, &ready_path, health_timeout);
+    if healthy {
+        let _ = fs::remove_file(&ready_path);
+        drop(guard);
+        return Ok(());
     }
 
-    Ok(())
+    // Новая версия завершилась слишком рано или зависла — останавливаем и откатываем.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_file(&ready_path);
+    drop(guard);
+
+    if let Err(rb_err) = rollback_broken_binary(current, &backup) {
+        bail!("{ROLLBACK_ERROR_MSG} Ошибка отката (предыдущий EXE сохранён в .old): {rb_err:#}");
+    }
+    bail!("{ROLLBACK_ERROR_MSG}");
+}
+
+pub fn swap_and_relaunch(staged: &StagedUpdate) -> Result<()> {
+    let current =
+        std::env::current_exe().context("Не удалось определить путь к текущему файлу VIP VPN")?;
+    swap_and_relaunch_with(
+        &current,
+        staged,
+        &UPDATE_SIGNING_PUBKEY,
+        LAUNCH_HEALTH_TIMEOUT,
+    )
 }
 
 #[cfg(test)]
@@ -828,7 +1143,8 @@ mod tests {
             let payload = serde_json::from_value(serde_json::json!({
                 "tag_name":"v3.0.1", "assets":[
                     {"name":ASSET_EXE, "browser_download_url":url(ASSET_EXE),"size":MIN_EXE_BYTES,"digest":digest},
-                    {"name":ASSET_SHA, "browser_download_url":url(ASSET_SHA)}
+                    {"name":ASSET_SHA, "browser_download_url":url(ASSET_SHA)},
+                    {"name":ASSET_SIG, "browser_download_url":url(ASSET_SIG),"size":104}
                 ]
             })).unwrap();
             check_payload(payload, "3.0.0")
@@ -842,6 +1158,25 @@ mod tests {
         assert!(release("v3.0.1", "other/project", Some(&digest)).is_err());
         assert!(release("v3.0.1", REPO, Some("sha256:bad")).is_err());
         assert!(release("v3.0.1", REPO, None).is_err());
+
+        // Отсутствующий файл подписи или недоверенная ссылка на подпись должны отклоняться.
+        let url = |file: &str| format!("https://github.com/{REPO}/releases/download/v3.0.1/{file}");
+        let missing_sig = serde_json::from_value(serde_json::json!({
+            "tag_name":"v3.0.1", "assets":[
+                {"name":ASSET_EXE, "browser_download_url":url(ASSET_EXE),"size":MIN_EXE_BYTES,"digest":&digest},
+                {"name":ASSET_SHA, "browser_download_url":url(ASSET_SHA)}
+            ]
+        })).unwrap();
+        assert!(check_payload(missing_sig, "3.0.0").is_err());
+
+        let untrusted_sig = serde_json::from_value(serde_json::json!({
+            "tag_name":"v3.0.1", "assets":[
+                {"name":ASSET_EXE, "browser_download_url":url(ASSET_EXE),"size":MIN_EXE_BYTES,"digest":&digest},
+                {"name":ASSET_SHA, "browser_download_url":url(ASSET_SHA)},
+                {"name":ASSET_SIG, "browser_download_url":"https://evil.example/app.exe.sig","size":104}
+            ]
+        })).unwrap();
+        assert!(check_payload(untrusted_sig, "3.0.0").is_err());
     }
 
     #[test]
@@ -854,8 +1189,10 @@ mod tests {
             .unwrap();
         let staged = StagedUpdate {
             path: path.clone(),
+            tag: "v1.3.6".to_owned(),
             size: 5,
             digest: format!("{:x}", Sha256::digest(b"first")),
+            signature: [0u8; 64],
         };
         let guard = check_installed_binary(&path, &staged).unwrap();
         assert!(fs::write(&path, b"other").is_err());
@@ -937,14 +1274,20 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let stale = dir.join(".vip-vpn-update-0123456789abcdef.tmp");
+        let stale_ready = dir.join(".vip-vpn-ready-0123456789abcdef.tmp");
+        let stale_failed = dir.join(".vip-vpn-failed-0123456789abcdef.tmp");
         let keep_exe = dir.join("VIP VPN by mistmanager.exe");
         let keep_other = dir.join("other.tmp");
         fs::write(&stale, b"temp").unwrap();
+        fs::write(&stale_ready, b"ok").unwrap();
+        fs::write(&stale_failed, b"bad").unwrap();
         fs::write(&keep_exe, b"exe").unwrap();
         fs::write(&keep_other, b"other").unwrap();
 
         cleanup_stale_tmp(&dir);
         assert!(!stale.exists());
+        assert!(!stale_ready.exists());
+        assert!(!stale_failed.exists());
         assert!(keep_exe.exists());
         assert!(keep_other.exists());
 
@@ -1078,5 +1421,172 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("отменена"));
         assert!(aborted.is_empty());
+    }
+
+    fn test_ed25519_keypair() -> (ring::signature::Ed25519KeyPair, [u8; 32]) {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pubkey: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        (kp, pubkey)
+    }
+
+    fn sign_bytes(
+        kp: &ring::signature::Ed25519KeyPair,
+        tag: &str,
+        bytes: &[u8],
+    ) -> (String, [u8; 64]) {
+        let sha = format!("{:x}", Sha256::digest(bytes));
+        let payload = canonical_signature_payload(tag, bytes.len() as u64, &sha);
+        let sig: [u8; 64] = kp.sign(&payload).as_ref().try_into().unwrap();
+        (sha, sig)
+    }
+
+    #[test]
+    fn ed25519_sign_verify_and_tamper_checks() {
+        let (kp, pubkey) = test_ed25519_keypair();
+        let (_other_kp, other_pubkey) = test_ed25519_keypair();
+        let data = b"vip-vpn-release-binary";
+        let tag = "v1.3.6";
+        let (sha, sig) = sign_bytes(&kp, tag, data);
+
+        // Корректная подпись проходит проверку.
+        assert!(verify_signature(&pubkey, tag, data.len() as u64, &sha, &sig).is_ok());
+
+        // Формат файла подписи.
+        let sig_file = format!("{SIG_PREFIX} {}\n", BASE64_STANDARD.encode(sig));
+        assert_eq!(parse_signature(&sig_file).unwrap(), sig);
+        assert!(parse_signature(&format!("\u{feff} {sig_file}\r\n")).is_ok());
+
+        // Неверные форматы .sig отклоняются.
+        for bad in [
+            "",
+            "   \n",
+            "wrong-prefix AAAA",
+            &format!("{SIG_PREFIX} not-valid-base64!!!"),
+            &format!("{SIG_PREFIX} {}", BASE64_STANDARD.encode([1u8; 32])),
+            &format!("{SIG_PREFIX} {} extra", BASE64_STANDARD.encode(sig)),
+            &format!("{SIG_PREFIX} {}\nextra-line", BASE64_STANDARD.encode(sig)),
+        ] {
+            assert!(parse_signature(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        // Подмена sha, размера, тега, ключа и нулевой ключ отклоняются.
+        let tampered_sha = format!("{:x}", Sha256::digest(b"tampered"));
+        assert!(verify_signature(&pubkey, tag, data.len() as u64, &tampered_sha, &sig).is_err());
+        assert!(verify_signature(&pubkey, tag, data.len() as u64 + 1, &sha, &sig).is_err());
+        assert!(verify_signature(&pubkey, "v1.3.7", data.len() as u64, &sha, &sig).is_err());
+        assert!(verify_signature(&other_pubkey, tag, data.len() as u64, &sha, &sig).is_err());
+        assert!(verify_signature(&[0u8; 32], tag, data.len() as u64, &sha, &sig).is_err());
+    }
+
+    fn make_watchdog_temp_dir(label: &str) -> PathBuf {
+        let id = getrandom::u64().unwrap();
+        let dir = std::env::temp_dir().join(format!("vip-vpn-watchdog-{label}-{id:016x}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn watchdog_rolls_back_on_immediate_crash() {
+        let dir = make_watchdog_temp_dir("crash");
+        let current = dir.join("app.cmd");
+        let staged_path = dir.join(".vip-vpn-update-crash.tmp");
+        let old_body = b"@echo off\r\nrem old-version\r\n";
+        let new_body = b"@echo off\r\nexit /b 1\r\n";
+        fs::write(&current, old_body).unwrap();
+        fs::write(&staged_path, new_body).unwrap();
+
+        let (kp, pubkey) = test_ed25519_keypair();
+        let (digest, signature) = sign_bytes(&kp, "v1.3.6", new_body);
+        let staged = StagedUpdate {
+            path: staged_path,
+            tag: "v1.3.6".to_owned(),
+            digest,
+            size: new_body.len() as u64,
+            signature,
+        };
+
+        let err =
+            swap_and_relaunch_with(&current, &staged, &pubkey, Duration::from_secs(3)).unwrap_err();
+        assert_eq!(err.to_string(), ROLLBACK_ERROR_MSG);
+        assert_eq!(fs::read(&current).unwrap(), old_body);
+        assert!(!backup_path(&current).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchdog_kills_hanging_process_and_rolls_back() {
+        let dir = make_watchdog_temp_dir("hang");
+        let current = dir.join("app.cmd");
+        let staged_path = dir.join(".vip-vpn-update-hang.tmp");
+        let old_body = b"@echo off\r\nrem old-version\r\n";
+        let new_body = b"@echo off\r\nping -n 6 127.0.0.1 >nul\r\n";
+        fs::write(&current, old_body).unwrap();
+        fs::write(&staged_path, new_body).unwrap();
+
+        let (kp, pubkey) = test_ed25519_keypair();
+        let (digest, signature) = sign_bytes(&kp, "v1.3.6", new_body);
+        let staged = StagedUpdate {
+            path: staged_path,
+            tag: "v1.3.6".to_owned(),
+            digest,
+            size: new_body.len() as u64,
+            signature,
+        };
+
+        let started = Instant::now();
+        let err = swap_and_relaunch_with(&current, &staged, &pubkey, Duration::from_millis(500))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(450),
+            "too fast: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "did not kill hang: {elapsed:?}"
+        );
+        assert_eq!(err.to_string(), ROLLBACK_ERROR_MSG);
+        assert_eq!(fs::read(&current).unwrap(), old_body);
+        assert!(!backup_path(&current).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchdog_succeeds_when_new_process_signals_ready() {
+        let dir = make_watchdog_temp_dir("ok");
+        let current = dir.join("app.cmd");
+        let staged_path = dir.join(".vip-vpn-update-ok.tmp");
+        let old_body = b"@echo off\r\nrem old-version\r\n";
+        let new_body = b"@echo off\r\n:loop\r\nif \"%~1\"==\"\" exit /b 1\r\nif /i \"%~1\"==\"--update-ready\" (\r\n  echo ok>\"%~2\"\r\n  exit /b 0\r\n)\r\nshift\r\ngoto loop\r\n";
+        fs::write(&current, old_body).unwrap();
+        fs::write(&staged_path, new_body).unwrap();
+
+        let (kp, pubkey) = test_ed25519_keypair();
+        let (digest, signature) = sign_bytes(&kp, "v1.3.6", new_body);
+        let staged = StagedUpdate {
+            path: staged_path,
+            tag: "v1.3.6".to_owned(),
+            digest,
+            size: new_body.len() as u64,
+            signature,
+        };
+
+        swap_and_relaunch_with(&current, &staged, &pubkey, Duration::from_secs(5)).unwrap();
+        assert_eq!(fs::read(&current).unwrap(), new_body);
+        assert!(backup_path(&current).exists());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".vip-vpn-ready-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "ready marker should be removed");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -466,6 +466,236 @@ class HealthMonitorTest {
         }
     }
 
+    private fun grpcLink(tag: String, reserve: Boolean = false): PlanLink = PlanLink(
+        tag = tag,
+        reserve = reserve,
+        retryNote = null,
+        outbound = Json.parseToJsonElement(
+            """{"type":"vless","transport":{"type":"grpc"},"tls":{"enabled":true,"insecure":false}}""",
+        ).jsonObject,
+    )
+
+    @Test
+    fun softPrimarySwitchoverWithBackupNeverTouchesVipGroup() {
+        val requests = CopyOnWriteArrayList<String>()
+        val apiServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val proxyServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+
+        val apiThread = thread(isDaemon = true) {
+            while (running.get()) {
+                val sock = try { apiServer.accept() } catch (_: Exception) { break }
+                sock.use { s ->
+                    val r = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+                    val reqLine = r.readLine() ?: return@use
+                    var len = 0
+                    while (true) {
+                        val line = r.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            len = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    val body = if (len > 0) {
+                        val buf = CharArray(len)
+                        var read = 0
+                        while (read < len) {
+                            val n = r.read(buf, read, len - read)
+                            if (n <= 0) break
+                            read += n
+                        }
+                        String(buf, 0, read)
+                    } else ""
+                    requests.add("$reqLine|$body")
+                    val resp = when {
+                        reqLine.startsWith("PUT /proxies/") ->
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        reqLine.startsWith("GET /version") -> {
+                            val json = """{"version":"sing-box 1.14.11"}"""
+                            "HTTP/1.1 200 OK\r\nContent-Length: ${json.length}\r\nConnection: close\r\n\r\n$json"
+                        }
+                        else -> "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                    s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                    s.getOutputStream().flush()
+                }
+            }
+        }
+
+        val proxyUsers = CopyOnWriteArrayList<String>()
+        val proxyResponses = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentLinkedQueue<Pair<Int, Long>>>()
+        fun enqueue(tag: String, status: Int, delayMs: Long = 0L) {
+            proxyResponses.getOrPut(tag) { java.util.concurrent.ConcurrentLinkedQueue() }.add(status to delayMs)
+        }
+        val proxyThread = thread(isDaemon = true) {
+            while (running.get()) {
+                val sock = try { proxyServer.accept() } catch (_: Exception) { break }
+                sock.use { s ->
+                    val r = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.US_ASCII))
+                    var authHeader = ""
+                    while (true) {
+                        val line = r.readLine() ?: return@use
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Proxy-Authorization:", ignoreCase = true)) {
+                            authHeader = line.substringAfter(':').trim()
+                        }
+                    }
+                    val decoded = if (authHeader.startsWith("Basic ", ignoreCase = true)) {
+                        String(java.util.Base64.getDecoder().decode(authHeader.substring(6).trim()), Charsets.UTF_8)
+                    } else ""
+                    val user = decoded.substringBefore(':')
+                    proxyUsers.add(user)
+                    val (code, delayMs) = proxyResponses[user]?.poll() ?: (204 to 0L)
+                    if (delayMs > 0L) {
+                        Thread.sleep(delayMs)
+                    }
+                    if (code != 204) {
+                        s.getOutputStream().write(
+                            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .toByteArray(Charsets.US_ASCII),
+                        )
+                        s.getOutputStream().flush()
+                        return@use
+                    }
+                    s.getOutputStream().write(
+                        "HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII),
+                    )
+                    s.getOutputStream().flush()
+                    while (true) {
+                        val line = r.readLine() ?: return@use
+                        if (line.isEmpty()) break
+                    }
+                    s.getOutputStream().write(
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .toByteArray(Charsets.US_ASCII),
+                    )
+                    s.getOutputStream().flush()
+                }
+            }
+        }
+
+        try {
+            val plan = ConnectionPlan(
+                listOf(
+                    grpcLink("link-0", reserve = false),
+                    grpcLink("link-1", reserve = false),
+                    PlanLink("link-2", reserve = true, retryNote = null, outbound = JsonObject(emptyMap())),
+                ),
+            )
+            assertTrue(plan.hasNestedPrimary())
+            val ports = EnginePorts(20808, proxyServer.localPort, apiServer.localPort, "sec", "tok")
+            val api = ClashApiClient(
+                sslSocketFactory = PassthroughSslSocketFactory,
+                hostnameVerifier = HostnameVerifier { _, _ -> true },
+            )
+
+            // 1. Прямая проверка selectLink: 0 -> 1 не трогает /proxies/vip, null/2 -> 0 трогает оба.
+            api.selectLink(ports.apiPort, ports.apiSecret, plan, index = 1, previousIndex = 0)
+            assertEquals(1, requests.size)
+            assertTrue(requests[0].startsWith("PUT /proxies/vip-primary "))
+            assertTrue(requests[0].contains("link-1"))
+
+            requests.clear()
+            api.selectLink(ports.apiPort, ports.apiSecret, plan, index = 0, previousIndex = 2)
+            assertEquals(2, requests.size)
+            assertTrue(requests[0].startsWith("PUT /proxies/vip-primary "))
+            assertTrue(requests[0].contains("link-0"))
+            assertTrue(requests[1].startsWith("PUT /proxies/vip "))
+            assertTrue(requests[1].contains("vip-primary"))
+
+            // 2. setDnsPath защищает вызов проверкой isInteractive.
+            requests.clear()
+            api.setDnsPath(ports.apiPort, ports.apiSecret, plan.links[2])
+            assertTrue(requests.single().startsWith("PUT /proxies/vip-interactive "))
+            assertTrue(requests.single().contains(""""name":"vip""""))
+
+            requests.clear()
+            api.setDnsPath(ports.apiPort, ports.apiSecret, plan.links[0])
+            assertTrue(requests.single().startsWith("PUT /proxies/vip-interactive "))
+            assertTrue(requests.single().contains(""""name":"interactive-link-0""""))
+
+            // 3. Отказ link-0, рабочий link-1: переключение на link-1 только через vip-primary, link-2 не опрашивается.
+            requests.clear()
+            proxyUsers.clear()
+            enqueue("link-0", 502)
+            enqueue("link-0", 502)
+            enqueue("link-1", 204)
+            var fakeNow = HealthMonitor.REGULAR_INTERVAL_MS
+            val monitor1 = HealthMonitor(
+                api = api,
+                plan = plan,
+                settings = Settings(),
+                ports = ports,
+                tun = false,
+                isCancelled = { false },
+                clockMs = { fakeNow },
+                onEvent = {},
+            )
+            assertNull(monitor1.poll(0, force = true))
+            val switched1 = monitor1.poll(0, force = true)
+            assertEquals(1, switched1?.first)
+            assertTrue(requests.any { it.startsWith("PUT /proxies/vip-primary ") && it.contains("link-1") })
+            assertTrue(requests.none { it.startsWith("PUT /proxies/vip ") })
+            assertFalse(proxyUsers.contains("link-2"))
+
+            // 4. Медленный link-0 (>= 1200 мс) + отказ link-1: slow-path никогда не переключается на резерв link-2.
+            requests.clear()
+            proxyUsers.clear()
+            enqueue("link-0", 204, delayMs = 1_300L)
+            enqueue("link-0", 204, delayMs = 1_300L)
+            enqueue("link-1", 502)
+            val realClockStart = System.nanoTime()
+            val monitor2 = HealthMonitor(
+                api = api,
+                plan = plan,
+                settings = Settings(),
+                ports = ports,
+                tun = false,
+                isCancelled = { false },
+                clockMs = { (System.nanoTime() - realClockStart) / 1_000_000L },
+                onEvent = {},
+            )
+            assertNull(monitor2.poll(0, force = true))
+            assertNull(monitor2.poll(0, force = true))
+            assertTrue("Expected slow-path to probe sibling link-1", proxyUsers.contains("link-1"))
+            assertFalse(proxyUsers.contains("link-2"))
+            assertTrue(requests.none { it.startsWith("PUT /proxies/vip ") })
+
+            // 5. Отказ link-0 и link-1: переход на резерв link-2 без повторной проверки link-0 и link-1.
+            requests.clear()
+            proxyUsers.clear()
+            enqueue("link-0", 502)
+            enqueue("link-0", 502)
+            enqueue("link-1", 502)
+            enqueue("link-2", 204)
+            var failNow = HealthMonitor.REGULAR_INTERVAL_MS
+            val monitor3 = HealthMonitor(
+                api = api,
+                plan = plan,
+                settings = Settings(),
+                ports = ports,
+                tun = false,
+                isCancelled = { false },
+                clockMs = { failNow },
+                onEvent = {},
+            )
+            assertNull(monitor3.poll(0, force = true))
+            val switchedReserve = monitor3.poll(0, force = true)
+            assertEquals(2, switchedReserve?.first)
+            // Проверяем, что link-0 проверялся только 2 раза (poll 1 + poll 2), link-1 — ровно 1 раз.
+            assertEquals(2, proxyUsers.count { it == "link-0" })
+            assertEquals(1, proxyUsers.count { it == "link-1" })
+            assertEquals(1, proxyUsers.count { it == "link-2" })
+            assertTrue(requests.any { it.startsWith("PUT /proxies/vip ") && it.contains("link-2") })
+        } finally {
+            running.set(false)
+            apiServer.close()
+            proxyServer.close()
+            apiThread.join(2_000)
+            proxyThread.join(2_000)
+        }
+    }
+
     private object PassthroughSslSocketFactory : SSLSocketFactory() {
         override fun getDefaultCipherSuites(): Array<String> = emptyArray()
         override fun getSupportedCipherSuites(): Array<String> = emptyArray()

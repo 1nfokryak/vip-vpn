@@ -44,8 +44,8 @@ android {
         applicationId = "com.mistmanager.vipvpn"
         minSdk = 24
         targetSdk = 35
-        versionCode = 135
-        versionName = "1.3.5"
+        versionCode = 136
+        versionName = "1.3.6"
     }
 
     signingConfigs {

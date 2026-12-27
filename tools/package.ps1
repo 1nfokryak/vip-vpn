@@ -103,7 +103,20 @@ try {
     Write-Sha256File (Join-Path $root $releaseExe) (Join-Path $root "$releaseExe.sha256")
     Write-Sha256File (Join-Path $root $releaseZip) (Join-Path $root "$releaseZip.sha256")
 
-    Get-Item -LiteralPath $exe,$zip,$releaseExe,$releaseZip | Select-Object FullName,Length
+    $signingKey = 'keys\windows-update-ed25519.pk8'
+    if (!(Test-Path -LiteralPath $signingKey)) {
+        throw "Signing key not found: $signingKey. Run 'cargo run --bin sign-release -- keygen $signingKey' first."
+    }
+    $releaseSig = "$releaseExe.sig"
+    & cargo run --locked --offline --bin sign-release -- sign $signingKey "v$ver" $releaseExe $releaseSig
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Failed to sign release EXE with sign-release'
+    }
+    if (!(Test-Path -LiteralPath $releaseSig)) {
+        throw "Signature file was not created: $releaseSig"
+    }
+
+    Get-Item -LiteralPath $exe,$zip,$releaseExe,$releaseSig,$releaseZip | Select-Object FullName,Length
 } finally {
     Pop-Location
 }

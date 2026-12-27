@@ -717,9 +717,10 @@ impl Control {
         tun: bool,
         run_check: bool,
         initial: usize,
+        cache_file: Option<&Path>,
         cancel: &AtomicBool,
     ) -> Result<Process> {
-        let cfg = self.config(plan, settings, tun, initial);
+        let cfg = self.config(plan, settings, tun, initial, cache_file);
         if run_check {
             let mut check = Process::spawn(path, "check", &cfg)?;
             let deadline = Instant::now() + D::from_secs(8);
@@ -947,6 +948,27 @@ fn with_recovery(
     }
 }
 
+fn cache_file_path() -> Result<PathBuf> {
+    let dir = crate::store::app_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let name = match std::env::var("VIP_VPN_INSTANCE_SUFFIX") {
+        Ok(raw) => {
+            let sanitized: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(24)
+                .collect();
+            if sanitized.is_empty() {
+                "cache.db".to_owned()
+            } else {
+                format!("cache-{sanitized}.db")
+            }
+        }
+        Err(_) => "cache.db".to_owned(),
+    };
+    Ok(dir.join(name))
+}
+
 fn run(
     profile: Profile,
     reserve: Option<Profile>,
@@ -985,6 +1007,7 @@ fn run(
     };
     let stopped = || cancel.load(Ordering::Acquire);
     let tun = !test && settings.mode == Mode::Tun;
+    let cache_path = (!test).then(cache_file_path).transpose()?;
     if tun {
         ensure!(
             unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0,
@@ -1003,7 +1026,17 @@ fn run(
         let verified = verify()?;
         stage("Проверка сервера…");
         let control = Control::new(if test { 0 } else { settings.port })?;
-        let mut proc = control.start(&verified.path, &plan, &settings, false, true, 0, cancel)?;
+        let probe_cache = (!test && !tun).then_some(cache_path.as_deref()).flatten();
+        let mut proc = control.start(
+            &verified.path,
+            &plan,
+            &settings,
+            false,
+            true,
+            0,
+            probe_cache,
+            cancel,
+        )?;
         let (mut current, mut delay) = control.choose(&plan, &settings.probe, 0, false, cancel)?;
         if stopped() {
             return Ok(None);
@@ -1024,6 +1057,7 @@ fn run(
                 true,
                 false,
                 current,
+                cache_path.as_deref(),
                 cancel,
             )?;
             if settings.network_lock {

@@ -21,6 +21,10 @@ object RussianAppsPreset {
         "com.yandex.browser.",
     )
 
+    private val excludedKeyboards = setOf(
+        "com.yandex.android.keyboard",
+    )
+
     private val excludedVpnApps = setOf(
         "com.mistmanager.vipvpn",
         "dev.hexasoftware.v2box",
@@ -70,16 +74,58 @@ object RussianAppsPreset {
         "com.sovcombank.halva",
         "com.raiffeisen.mobile",
         "com.pochtabank.mobile",
+        "logo.com.mbanking",
+        "com.openbank",
     )
 
     private val knownRussianPrefixes = listOf(
         "com.sberbank.",
+        "com.sber.",
+        "com.sberdevices.",
+        "com.sbermarket.",
         "com.tinkoff.",
+        "com.idamob.tinkoff.",
+        "com.tbank.",
         "com.alfabank.",
         "com.vtb.",
         "com.gazprombank.",
         "com.wildberries.",
         "com.gosuslugi.",
+        "com.ozon.",
+        "com.yandex.",
+        "com.vk.",
+        "com.vkontakte.",
+        "com.raiffeisen.",
+        "com.sovcombank.",
+        "com.pochtabank.",
+        "com.psbank.",
+        "com.mtsbank.",
+        "com.mts.",
+        "com.rshb.",
+        "com.mkb.",
+        "com.akbars.",
+        "com.uralsib.",
+        "com.homecredit.",
+        "com.rencredit.",
+        "com.bspb.",
+        "com.ubrr.",
+        "com.yoomoney.",
+        "com.magnit.",
+        "com.samokat.",
+        "com.dodopizza.",
+        "com.lamoda.",
+        "com.mvideo.",
+        "com.eldorado.",
+        "com.citilink.",
+        "com.cdek.",
+        "com.kinopoisk.",
+        "com.okko.",
+        "com.wink.",
+        "com.ivi.",
+        "com.kion.",
+        "com.premier.",
+        "com.rutube.",
+        "com.dublgis.",
     )
 
     fun isRussianApp(packageName: String): Boolean {
@@ -88,6 +134,7 @@ object RussianAppsPreset {
         if (excludedSystemPrefixes.any { pkg.startsWith(it) }) return false
         if (pkg in excludedBrowsers) return false
         if (excludedBrowserPrefixes.any { pkg.startsWith(it) }) return false
+        if (pkg in excludedKeyboards) return false
         if (pkg in excludedVpnApps) return false
         if (excludedVpnPrefixes.any { pkg.startsWith(it) }) return false
         if (pkg.startsWith("ru.")) return true

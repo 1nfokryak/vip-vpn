@@ -450,6 +450,7 @@ impl App {
             APPLY,
             STRICT,
             SECURE_DNS,
+            BLOCK_QUIC,
             TLS_RETRY,
             NETWORK_LOCK,
             RESERVE,

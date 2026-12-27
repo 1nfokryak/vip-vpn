@@ -13,6 +13,7 @@ import com.mistmanager.vipvpn.core.IncomingImport
 import com.mistmanager.vipvpn.core.LogRedactor
 import com.mistmanager.vipvpn.core.Profile
 import com.mistmanager.vipvpn.core.ProfileParser
+import com.mistmanager.vipvpn.core.RussianAppsPreset
 import com.mistmanager.vipvpn.core.Settings
 import com.mistmanager.vipvpn.core.SubscriptionClient
 import com.mistmanager.vipvpn.core.UpdateManager
@@ -958,7 +959,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         }
     }
 
-    override fun onSaveSettings(settings: Settings): String? {
+    override fun onSaveSettings(settings: Settings): String? =
+        saveSettingsInternal(settings, autoDetectIfEmpty = false)
+
+    fun onSaveSettings(settings: Settings, autoDetectIfEmpty: Boolean): String? =
+        saveSettingsInternal(settings, autoDetectIfEmpty)
+
+    private fun saveSettingsInternal(settings: Settings, autoDetectIfEmpty: Boolean): String? {
         return try {
             settings.validate()
             val profiles = _appState.value.profiles
@@ -966,6 +973,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
                 profiles.any { p -> p.identity().map { it.toInt() and 0xFF } == res }
             }
             val normalized = settings.copy(reserve = keptReserve)
+            if (autoDetectIfEmpty && normalized.autoPause && normalized.autoPausePackages.isEmpty()) {
+                val deferredRef = savedStateLoaded
+                val readyWhenEdited = deferredRef.isCompleted
+                lastSave = viewModelScope.launch {
+                    val apps = withContext(Dispatchers.IO) { loadInstalledAppsInternal() }
+                    val detected = RussianAppsPreset.detectInstalledRussianApps(
+                        apps.map { it.packageName },
+                    ).take(512)
+                    _transient.update { cur ->
+                        if (cur.installedApps.isEmpty() && apps.isNotEmpty()) {
+                            cur.copy(installedApps = apps)
+                        } else {
+                            cur
+                        }
+                    }
+                    val withDetected = normalized.copy(autoPausePackages = detected)
+                    try {
+                        withDetected.validate()
+                    } catch (e: Exception) {
+                        showError(e.message ?: "Некорректный список приложений для автопаузы.")
+                        return@launch
+                    }
+                    saveLock.withLock {
+                        if (!readyWhenEdited || !deferredRef.await()) {
+                            saveSucceeded = false
+                            showError("Сохранённые профили не загружены. Файл оставлен без изменений.")
+                            return@withLock
+                        }
+                        val previous = _appState.value
+                        val next = previous.copy(settings = withDetected).normalizedSelection()
+                        _appState.value = next
+                        try {
+                            withContext(Dispatchers.IO) { store.saveState(next) }
+                            saveSucceeded = true
+                            notifyServiceReloadAutoPause()
+                            VpnEngineBus.appendLog("Настройки сохранены (автопауза: ${detected.size}).")
+                            showNotice("Настройки сохранены.")
+                        } catch (e: Exception) {
+                            saveSucceeded = false
+                            if (_appState.value == next) {
+                                _appState.value = previous
+                            }
+                            val msg = LogRedactor.redact(e.message ?: "Не удалось сохранить настройки.")
+                            VpnEngineBus.appendLog("Ошибка сохранения: $msg")
+                            _transient.update { it.copy(errorDialog = msg) }
+                        }
+                    }
+                }
+                return null
+            }
             updateAppState(onSaved = { notifyServiceReloadAutoPause() }) { it.copy(settings = normalized) }
             VpnEngineBus.appendLog("Настройки сохранены.")
             showNotice("Настройки сохранены.")
@@ -1012,30 +1069,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application), U
         }
     }
 
+    private fun loadInstalledAppsInternal(): List<InstalledAppInfo> {
+        val pm = app.packageManager
+        val selfPkg = app.packageName
+        return runCatching {
+            pm.getInstalledApplications(0)
+                .asSequence()
+                .filter { it.packageName != selfPkg }
+                .map { info ->
+                    val label = runCatching {
+                        pm.getApplicationLabel(info).toString()
+                    }.getOrDefault(info.packageName)
+                    val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    InstalledAppInfo(
+                        packageName = info.packageName,
+                        label = label,
+                        isSystem = isSystem,
+                    )
+                }
+                .sortedWith(compareBy<InstalledAppInfo> { it.isSystem }.thenBy { it.label.lowercase() })
+                .toList()
+        }.getOrDefault(emptyList())
+    }
+
     override fun onLoadInstalledApps() {
         viewModelScope.launch {
-            val apps = withContext(Dispatchers.IO) {
-                val pm = app.packageManager
-                val selfPkg = app.packageName
-                runCatching {
-                    pm.getInstalledApplications(0)
-                        .asSequence()
-                        .filter { it.packageName != selfPkg }
-                        .map { info ->
-                            val label = runCatching {
-                                pm.getApplicationLabel(info).toString()
-                            }.getOrDefault(info.packageName)
-                            val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                            InstalledAppInfo(
-                                packageName = info.packageName,
-                                label = label,
-                                isSystem = isSystem,
-                            )
-                        }
-                        .sortedWith(compareBy<InstalledAppInfo> { it.isSystem }.thenBy { it.label.lowercase() })
-                        .toList()
-                }.getOrDefault(emptyList())
-            }
+            val apps = withContext(Dispatchers.IO) { loadInstalledAppsInternal() }
             _transient.update { it.copy(installedApps = apps) }
         }
     }

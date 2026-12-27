@@ -94,7 +94,7 @@ class RoutingPolicyTest {
             RoutePath.Vpn,
         ).first
 
-        val rules = policy.compile(tun = true, interactiveTag = null)
+        val rules = policy.compile(tun = true, interactiveTag = null, blockQuic = false)
         val order = rules.mapNotNull { it["outbound"]?.jsonPrimitive?.contentOrNull }
         // port 853(vip), 10.0.1.0/24(vip), 10.0.0.0/8(direct), ip_is_private(direct),
         // Exact(vip), sub.example.org(vip), example.org(direct), app:com.example.app(direct)
@@ -130,7 +130,7 @@ class RoutingPolicyTest {
         assertEquals("150ms", rules[privateIdx + 3]["timeout"]!!.jsonPrimitive.content)
 
         // tun == false omits ::/0 reject, keeps Network rules before ip_is_private -> direct
-        val noTunRules = policy.compile(tun = false, interactiveTag = null)
+        val noTunRules = policy.compile(tun = false, interactiveTag = null, blockQuic = false)
         val noTunPrivateIdx = noTunRules.indexOfFirst { it["ip_is_private"]?.jsonPrimitive?.boolean == true }
         val noTunCidrIdx = noTunRules.indexOfFirst {
             it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("10.0.1.0/24")
@@ -147,7 +147,7 @@ class RoutingPolicyTest {
         assertTrue(rendered.contains("package_name"))
 
         // Interactive UDP split check
-        val split = policy.compile(tun = true, interactiveTag = "interactive")
+        val split = policy.compile(tun = true, interactiveTag = "interactive", blockQuic = false)
         val original = split.filter { it["outbound"]?.jsonPrimitive?.contentOrNull != "interactive" }
         assertEquals(rules, original)
 
@@ -173,23 +173,152 @@ class RoutingPolicyTest {
         many = many.insert(sites, RoutePath.Direct).first
         assertEquals(
             1,
-            many.compile(tun = false, interactiveTag = null).count { it.containsKey("domain_suffix") },
+            many.compile(tun = false, interactiveTag = null, blockQuic = false).count { it.containsKey("domain_suffix") },
         )
         assertThrows(IllegalArgumentException::class.java) {
             many.insert("overflow.example", RoutePath.Vpn)
         }
         assertEquals(4096, many.rules.size)
 
-        // Default empty policy
-        val defaultRules = RoutingPolicy().compile(tun = true, interactiveTag = null)
-        assertEquals(5, defaultRules.size)
-        assertEquals("hijack-dns", defaultRules[0]["action"]!!.jsonPrimitive.content)
-        assertEquals(853, defaultRules[1]["port"]!!.jsonPrimitive.content.toInt())
-        assertEquals("vip", defaultRules[1]["outbound"]!!.jsonPrimitive.content)
-        assertEquals("reject", defaultRules[2]["action"]!!.jsonPrimitive.content)
-        assertTrue(defaultRules[3]["ip_is_private"]!!.jsonPrimitive.boolean)
-        assertEquals("direct", defaultRules[3]["outbound"]!!.jsonPrimitive.content)
-        assertEquals(listOf("::/0"), defaultRules[4]["ip_cidr"]!!.jsonArray.map { it.jsonPrimitive.content })
-        assertEquals("reject", defaultRules[4]["action"]!!.jsonPrimitive.content)
+        // Default empty policy (blockQuic = false -> 5 rules, default blockQuic = true -> 6 rules with UDP/443 reject)
+        val defaultNoQuic = RoutingPolicy().compile(tun = true, interactiveTag = null, blockQuic = false)
+        assertEquals(5, defaultNoQuic.size)
+        assertEquals("hijack-dns", defaultNoQuic[0]["action"]!!.jsonPrimitive.content)
+        assertEquals(853, defaultNoQuic[1]["port"]!!.jsonPrimitive.content.toInt())
+        assertEquals("vip", defaultNoQuic[1]["outbound"]!!.jsonPrimitive.content)
+        assertEquals("reject", defaultNoQuic[2]["action"]!!.jsonPrimitive.content)
+        assertTrue(defaultNoQuic[3]["ip_is_private"]!!.jsonPrimitive.boolean)
+        assertEquals("direct", defaultNoQuic[3]["outbound"]!!.jsonPrimitive.content)
+        assertEquals(listOf("::/0"), defaultNoQuic[4]["ip_cidr"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("reject", defaultNoQuic[4]["action"]!!.jsonPrimitive.content)
+
+        val defaultWithQuic = RoutingPolicy().compile(tun = true, interactiveTag = null)
+        assertEquals(6, defaultWithQuic.size)
+        assertEquals("udp", defaultWithQuic[5]["network"]!!.jsonPrimitive.content)
+        assertEquals(443, defaultWithQuic[5]["port"]!!.jsonPrimitive.content.toInt())
+        assertEquals("reject", defaultWithQuic[5]["action"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun domainBeforePublicIpAndPrivateIpBeforeAutoPrivateAndV6BeforeReject() {
+        var policy = RoutingPolicy(default = RoutePath.Vpn)
+        policy = policy.insert("10.0.1.0/24\n2001:db8::/32\n198.51.100.0/24", RoutePath.Vpn).first
+        policy = policy.insert("example.org", RoutePath.Direct).first
+
+        val tunRules = policy.compile(tun = true, interactiveTag = null, blockQuic = false)
+        val privUserIdx = tunRules.indexOfFirst {
+            it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("10.0.1.0/24")
+        }
+        val autoPrivIdx = tunRules.indexOfFirst { it["ip_is_private"]?.jsonPrimitive?.boolean == true }
+        val v6UserIdx = tunRules.indexOfFirst {
+            it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("2001:db8::/32")
+        }
+        val v6RejectIdx = tunRules.indexOfFirst {
+            it["action"]?.jsonPrimitive?.contentOrNull == "reject" &&
+                it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("::/0")
+        }
+        val sniffIdx = tunRules.indexOfFirst { it["action"]?.jsonPrimitive?.contentOrNull == "sniff" }
+        val domainIdx = tunRules.indexOfFirst {
+            it["domain_suffix"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("example.org")
+        }
+        val pubV4Idx = tunRules.indexOfFirst {
+            it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("198.51.100.0/24")
+        }
+
+        assertTrue("private user CIDR before ip_is_private", privUserIdx in 0 until autoPrivIdx)
+        assertTrue("explicit IPv6 before ::/0 reject", v6UserIdx in (autoPrivIdx + 1) until v6RejectIdx)
+        assertTrue("sniff after ::/0 reject", sniffIdx > v6RejectIdx)
+        assertTrue("domain before public IPv4", domainIdx in (sniffIdx + 1) until pubV4Idx)
+
+        // В TUN-режиме sniff не включает ::/0.
+        assertFalse(
+            tunRules[sniffIdx]["ip_cidr"]!!.jsonArray.map { it.jsonPrimitive.content }.contains("::/0"),
+        )
+
+        // В не-TUN режиме публичный IPv6 идёт после доменов и ::/0 reject отсутствует.
+        val noTunRules = policy.compile(tun = false, interactiveTag = null, blockQuic = false)
+        val noTunDomainIdx = noTunRules.indexOfFirst {
+            it["domain_suffix"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("example.org")
+        }
+        val noTunV6Idx = noTunRules.indexOfFirst {
+            it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("2001:db8::/32")
+        }
+        assertTrue(noTunV6Idx > noTunDomainIdx)
+        assertTrue(
+            noTunRules.none {
+                it["action"]?.jsonPrimitive?.contentOrNull == "reject" &&
+                    it["ip_cidr"]?.jsonArray?.map { el -> el.jsonPrimitive.content } == listOf("::/0")
+            },
+        )
+    }
+
+    @Test
+    fun blockQuicRejectsOnlyVpnTrafficAndCanBeDisabled() {
+        var policy = RoutingPolicy(default = RoutePath.Vpn)
+        policy = policy.insert("vpn.example.org\napp:com.example.vpnapp", RoutePath.Vpn).first
+        policy = policy.insert("direct.example.org", RoutePath.Direct).first
+
+        val blocked = policy.compile(tun = true, interactiveTag = "vip-interactive", blockQuic = true)
+        val quicRejects = blocked.filter {
+            it["network"]?.jsonPrimitive?.contentOrNull == "udp" &&
+                it["port"]?.jsonPrimitive?.contentOrNull == "443" &&
+                it["action"]?.jsonPrimitive?.contentOrNull == "reject"
+        }
+        assertEquals(3, quicRejects.size)
+        assertEquals(
+            listOf("vpn.example.org"),
+            quicRejects[0]["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals(
+            listOf("com.example.vpnapp"),
+            quicRejects[1]["package_name"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        // Хвостовое правило блокирует QUIC для default = Vpn.
+        assertFalse(quicRejects[2].containsKey("domain_suffix"))
+        assertFalse(quicRejects[2].containsKey("package_name"))
+
+        // Для direct-доменов QUIC (UDP/443) не блокируется.
+        assertTrue(
+            quicRejects.none {
+                it["domain_suffix"]?.jsonArray?.map { el -> el.jsonPrimitive.content }?.contains("direct.example.org") == true
+            },
+        )
+
+        // При blockQuic = false правила отклонения UDP/443 отсутствуют.
+        val allowed = policy.compile(tun = true, interactiveTag = "vip-interactive", blockQuic = false)
+        assertTrue(
+            allowed.none {
+                it["network"]?.jsonPrimitive?.contentOrNull == "udp" &&
+                    it["port"]?.jsonPrimitive?.contentOrNull == "443" &&
+                    it["action"]?.jsonPrimitive?.contentOrNull == "reject"
+            },
+        )
+
+        // При default = Direct и только direct-правилах QUIC не блокируется вообще.
+        val directPolicy = RoutingPolicy(default = RoutePath.Direct)
+            .insert("direct.example.org", RoutePath.Direct).first
+        val directCompiled = directPolicy.compile(tun = true, interactiveTag = null, blockQuic = true)
+        assertTrue(
+            directCompiled.none {
+                it["network"]?.jsonPrimitive?.contentOrNull == "udp" &&
+                    it["port"]?.jsonPrimitive?.contentOrNull == "443" &&
+                    it["action"]?.jsonPrimitive?.contentOrNull == "reject"
+            },
+        )
+    }
+
+    @Test
+    fun isPrivateCidrClassification() {
+        fun addr(s: String) = java.net.InetAddress.getByName(s)
+        assertTrue(RoutingPolicy.isPrivateCidr(addr("10.0.1.0"), 24))
+        assertFalse(RoutingPolicy.isPrivateCidr(addr("10.0.0.0"), 7))
+        assertTrue(RoutingPolicy.isPrivateCidr(addr("172.16.0.0"), 12))
+        assertFalse(RoutingPolicy.isPrivateCidr(addr("172.32.0.0"), 16))
+        assertTrue(RoutingPolicy.isPrivateCidr(addr("192.168.1.0"), 24))
+        assertTrue(RoutingPolicy.isPrivateCidr(addr("100.64.0.0"), 10))
+        assertFalse(RoutingPolicy.isPrivateCidr(addr("198.51.100.0"), 24))
+        assertTrue(RoutingPolicy.isPrivateCidr(addr("fc00::"), 7))
+        assertTrue(RoutingPolicy.isPrivateCidr(addr("fe80::"), 10))
+        assertFalse(RoutingPolicy.isPrivateCidr(addr("2001:db8::"), 32))
     }
 }

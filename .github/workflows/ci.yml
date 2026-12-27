@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-rust:
+    name: Сборка и проверки Windows (Rust)
+    runs-on: windows-latest
+    steps:
+      - name: Клонирование репозитория
+        uses: actions/checkout@v4
+
+      - name: Проверка совпадения версий Cargo и Android
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoText = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+          if ($cargoText -notmatch '(?ms)^\[package\]\s*(.*?)(?=^\[|\z)') {
+            throw 'Не найдена секция [package] в Cargo.toml'
+          }
+          $packageBlock = $Matches[1]
+          if ($packageBlock -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw 'Не найдено поле version в секции [package] файла Cargo.toml'
+          }
+          $cargoVersion = $Matches[1].Trim()
+
+          $gradleText = Get-Content -LiteralPath 'android/app/build.gradle.kts' -Raw -Encoding UTF8
+          if ($gradleText -notmatch '(?m)^\s*versionName\s*=\s*"([^"]+)"') {
+            throw 'Не найдено поле versionName в android/app/build.gradle.kts'
+          }
+          $androidVersionName = $Matches[1].Trim()
+
+          if ($gradleText -notmatch '(?m)^\s*versionCode\s*=\s*(\d+)') {
+            throw 'Не найдено поле versionCode в android/app/build.gradle.kts'
+          }
+          $androidVersionCode = [int]$Matches[1]
+
+          if ($cargoVersion -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+            throw "Некорректный формат версии в Cargo.toml: $cargoVersion (ожидается major.minor.patch)"
+          }
+          $major = [int]$Matches[1]
+          $minor = [int]$Matches[2]
+          $patch = [int]$Matches[3]
+          $expectedVersionCode = $major * 100 + $minor * 10 + $patch
+
+          if ($cargoVersion -ne $androidVersionName) {
+            throw "Версии не совпадают: Cargo.toml=$cargoVersion, android versionName=$androidVersionName"
+          }
+          if ($androidVersionCode -ne $expectedVersionCode) {
+            throw "Неверный versionCode: получено $androidVersionCode, ожидалось $expectedVersionCode для версии $cargoVersion"
+          }
+          Write-Host "Версии синхронизированы: $cargoVersion (versionCode=$androidVersionCode)"
+
+      - name: Установка Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Кэширование зависимостей Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Загрузка и проверка sing-box 1.14.11
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-windows-amd64.zip'
+          $expectedZipHash = '8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405'
+          $expectedExeHash = '221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6'
+
+          $zipPath = Join-Path $env:RUNNER_TEMP 'sing-box-1.14.11-windows-amd64.zip'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'sing-box-unpack'
+          $coreDir = 'core'
+          $exeTarget = Join-Path $coreDir 'sing-box.exe'
+
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+
+          $actualZipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualZipHash -ne $expectedZipHash) {
+            throw "Несовпадение SHA-256 архива sing-box: ожидалось $expectedZipHash, получено $actualZipHash"
+          }
+
+          if (Test-Path -LiteralPath $extractDir) {
+            Remove-Item -LiteralPath $extractDir -Recurse -Force
+          }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+
+          $extractedExe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'sing-box.exe' | Select-Object -First 1
+          if (-not $extractedExe) {
+            throw 'Файл sing-box.exe не найден в распакованном архиве'
+          }
+
+          New-Item -ItemType Directory -Path $coreDir -Force | Out-Null
+          Copy-Item -LiteralPath $extractedExe.FullName -Destination $exeTarget -Force
+
+          $actualExeHash = (Get-FileHash -LiteralPath $exeTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualExeHash -ne $expectedExeHash) {
+            throw "Несовпадение SHA-256 для core/sing-box.exe: ожидалось $expectedExeHash, получено $actualExeHash"
+          }
+
+          Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "sing-box.exe проверен: $actualExeHash"
+
+      - name: Проверка форматирования (cargo fmt)
+        run: cargo fmt --check
+
+      - name: Проверка линтером (cargo clippy)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Запуск тестов (cargo test)
+        run: cargo test --locked --all-features
+
+      - name: Сборка release (standalone)
+        run: cargo build --locked --release --features standalone
+
+  android:
+    name: Сборка и тесты Android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Клонирование репозитория
+        uses: actions/checkout@v4
+
+      - name: Установка JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Настройка Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Загрузка и проверка libbox.aar
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="https://github.com/1nfokryak/vip-vpn/releases/download/deps-libbox-1.14.11/libbox.aar"
+          EXPECTED_SHA256="28fbeeaa07ce3dbf0f4a9280171717974ae6bff8ad6c462cdccdecff0a3993d4"
+          DEST="android/app/libs/libbox.aar"
+          mkdir -p android/app/libs
+          curl -fsSL -o "$DEST" "$URL"
+          echo "${EXPECTED_SHA256}  ${DEST}" | sha256sum -c -
+
+      - name: Проверка libbox, тесты и debug-сборка
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          cd android
+          ./gradlew verifyLibboxHash testDebugUnitTest assembleDebug --no-daemon

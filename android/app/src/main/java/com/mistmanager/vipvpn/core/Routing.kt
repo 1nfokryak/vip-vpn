@@ -19,6 +19,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import java.net.IDN
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.util.Locale
 
 @Serializable
@@ -350,8 +353,14 @@ data class RoutingPolicy(
         }
     }
 
-    fun compile(tun: Boolean, interactiveTag: String? = null): List<JsonObject> {
-        val ipGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
+    fun compile(
+        tun: Boolean,
+        interactiveTag: String? = null,
+        blockQuic: Boolean = true,
+    ): List<JsonObject> {
+        val privateIpGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
+        val publicV6IpGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
+        val publicV4IpGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
         val domainGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
         val appGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
         var domains = false
@@ -363,12 +372,20 @@ data class RoutingPolicy(
                 else -> t.display
             }
             val key = GroupKey(info.priority, info.depth, info.field, r.path)
-            val targetGroups = when {
-                info.priority < 2 -> {
+            val targetGroups = when (val t = r.target) {
+                is RouteTarget.Exact, is RouteTarget.Domain -> {
                     domains = true
                     domainGroups
                 }
-                info.priority == 2 -> ipGroups
+                is RouteTarget.Network -> {
+                    val parsed = IpLiteral.parse(t.ip)
+                    val addr = parsed?.let { InetAddress.getByAddress(it.bytes) }
+                    when {
+                        addr != null && isPrivateCidr(addr, t.prefix) -> privateIpGroups
+                        addr is Inet6Address -> publicV6IpGroups
+                        else -> publicV4IpGroups
+                    }
+                }
                 else -> appGroups
             }
             targetGroups.getOrPut(key) { ArrayList() }.add(value)
@@ -391,6 +408,14 @@ data class RoutingPolicy(
         val out = ArrayList<JsonObject>()
         fun pushGroups(groups: Map<GroupKey, List<String>>) {
             for ((key, values) in groups) {
+                if (blockQuic && key.path == RoutePath.Vpn) {
+                    out.add(buildJsonObject {
+                        put("network", "udp")
+                        put("port", 443)
+                        put(key.field, buildJsonArray { values.forEach { add(JsonPrimitive(it)) } })
+                        put("action", "reject")
+                    })
+                }
                 if (interactiveTag != null && key.path == RoutePath.Vpn) {
                     out.add(udpRule(interactiveTag, key.field, values))
                 }
@@ -421,14 +446,16 @@ data class RoutingPolicy(
                 put("action", "reject")
             })
         }
-        // Явные пользовательские сети важнее автоправила ip_is_private.
-        pushGroups(ipGroups)
+        // Явные пользовательские частные сети важнее автоправила ip_is_private.
+        pushGroups(privateIpGroups)
         out.add(buildJsonObject {
             put("ip_is_private", true)
             put("action", "route")
             put("outbound", "direct")
         })
         if (tun) {
+            // В TUN-режиме явные публичные IPv6-правила проверяются до блокировки ::/0.
+            pushGroups(publicV6IpGroups)
             // Закрываем внешний IPv6 в TUN-режиме (::1 и явные правила выше сохраняются).
             out.add(buildJsonObject {
                 put("ip_cidr", buildJsonArray { add(JsonPrimitive("::/0")) })
@@ -439,7 +466,7 @@ data class RoutingPolicy(
             out.add(buildJsonObject {
                 put("ip_cidr", buildJsonArray {
                     add(JsonPrimitive("0.0.0.0/0"))
-                    add(JsonPrimitive("::/0"))
+                    if (!tun) add(JsonPrimitive("::/0"))
                 })
                 put("network", "tcp")
                 put("port", buildJsonArray {
@@ -458,7 +485,7 @@ data class RoutingPolicy(
             out.add(buildJsonObject {
                 put("ip_cidr", buildJsonArray {
                     add(JsonPrimitive("0.0.0.0/0"))
-                    add(JsonPrimitive("::/0"))
+                    if (!tun) add(JsonPrimitive("::/0"))
                 })
                 put("network", "udp")
                 put("port", 443)
@@ -467,15 +494,59 @@ data class RoutingPolicy(
                 put("timeout", "150ms")
             })
         }
+        // Сайт важнее публичного IP.
         pushGroups(domainGroups)
+        pushGroups(publicV4IpGroups)
+        if (!tun) {
+            pushGroups(publicV6IpGroups)
+        }
         pushGroups(appGroups)
-        if (interactiveTag != null && default == RoutePath.Vpn) {
-            out.add(udpRule(interactiveTag))
+        if (default == RoutePath.Vpn) {
+            if (blockQuic) {
+                out.add(buildJsonObject {
+                    put("network", "udp")
+                    put("port", 443)
+                    put("action", "reject")
+                })
+            }
+            if (interactiveTag != null) {
+                out.add(udpRule(interactiveTag))
+            }
         }
         return out
     }
 
     companion object {
         const val MAX_RULES = 4096
+
+        fun isPrivateCidr(ip: InetAddress, prefix: Int): Boolean {
+            val bytes = ip.address
+            return when (ip) {
+                is Inet4Address -> {
+                    val b0 = bytes[0].toInt() and 0xFF
+                    val b1 = bytes[1].toInt() and 0xFF
+                    when {
+                        b0 == 10 && prefix in 8..32 -> true
+                        b0 == 172 && b1 in 16..31 && prefix in 12..32 -> true
+                        b0 == 192 && b1 == 168 && prefix in 16..32 -> true
+                        b0 == 127 && prefix in 8..32 -> true
+                        b0 == 169 && b1 == 254 && prefix in 16..32 -> true
+                        b0 == 100 && b1 in 64..127 && prefix in 10..32 -> true
+                        else -> false
+                    }
+                }
+                is Inet6Address -> {
+                    val b0 = bytes[0].toInt() and 0xFF
+                    val b1 = bytes[1].toInt() and 0xFF
+                    when {
+                        (0..14).all { bytes[it] == 0.toByte() } && bytes[15] == 1.toByte() && prefix == 128 -> true
+                        b0 == 0xFE && (b1 and 0xC0) == 0x80 && prefix in 10..128 -> true
+                        (b0 and 0xFE) == 0xFC && prefix in 7..128 -> true
+                        else -> false
+                    }
+                }
+                else -> false
+            }
+        }
     }
 }

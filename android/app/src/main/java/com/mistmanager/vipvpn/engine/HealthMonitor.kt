@@ -184,8 +184,10 @@ class HealthMonitor(
         slowMs: Long?,
         pending: PendingProbe? = null,
     ): Pair<Int, Long>? {
-        if (!plan.sameServerGrpc()) {
+        val sibling = plan.primarySibling(current)
+        if (sibling == null) {
             // На назначенный владельцем резерв переходим только при отказе.
+            if (slowMs != null || isCancelled()) return null
             return try {
                 api.choose(
                     plan = plan,
@@ -199,17 +201,34 @@ class HealthMonitor(
                 null
             }
         }
-        val nextIndex = 1 - current
-        val nextLink = plan.links[nextIndex]
+        val nextLink = plan.links[sibling]
         val ms = (pending ?: startProbe(nextLink, ClashApiClient.FAST_GRPC_TIMEOUT_MS))
             .waitResult(isCancelled)
-            ?: return null
-        if (isCancelled() || (slowMs != null && !worthSwitching(slowMs, ms))) {
+        if (ms != null && !isCancelled()) {
+            if (slowMs != null && !worthSwitching(slowMs, ms)) {
+                return null
+            }
+            return try {
+                api.selectLink(ports.apiPort, ports.apiSecret, plan, sibling, previousIndex = current)
+                sibling to ms
+            } catch (_: Exception) {
+                null
+            }
+        }
+        // На резервный VPS переходим только при отказе, не при замедлении.
+        if (slowMs != null || isCancelled() || plan.links.size <= 2) {
             return null
         }
         return try {
-            api.select(ports.apiPort, ports.apiSecret, nextLink.tag)
-            nextIndex to ms
+            api.choose(
+                plan = plan,
+                settings = settings,
+                ports = ports,
+                preferred = 2,
+                skipCurrent = false,
+                isCancelled = isCancelled,
+                skipIndices = setOf(current, sibling),
+            )
         } catch (_: Exception) {
             null
         }
@@ -224,15 +243,16 @@ class HealthMonitor(
         if (!force && now < nextCheckMs) return null
         if (isCancelled()) return null
 
-        val grpc = plan.sameServerGrpc()
-        val timeoutMs = if (grpc) ClashApiClient.FAST_GRPC_TIMEOUT_MS else ClashApiClient.DEFAULT_PROBE_TIMEOUT_MS
+        val onPrimaryGrpc = plan.isPrimaryGrpcIndex(current)
+        val timeoutMs = if (onPrimaryGrpc) ClashApiClient.FAST_GRPC_TIMEOUT_MS else ClashApiClient.DEFAULT_PROBE_TIMEOUT_MS
         var pending: PendingProbe? = null
-        val ms = if (grpc && (slow || failures > 0)) {
+        val ms = if (onPrimaryGrpc && (slow || failures > 0)) {
             // Только при повторной затяжной проверке: пока ждём основной путь,
             // лениво запускаем параллельный замер второго соединения с тем же сервером.
+            val sibling = plan.primarySibling(current)!!
             val active = startProbe(plan.links[current], timeoutMs)
             active.waitWith(isCancelled, SLOW_MS) {
-                pending = startProbe(plan.links[1 - current], timeoutMs)
+                pending = startProbe(plan.links[sibling], timeoutMs)
             }
         } else {
             try {
@@ -262,7 +282,7 @@ class HealthMonitor(
                 onEvent(HealthEvent.Latency(ms))
             }
 
-            val isSlow = grpc && ms >= SLOW_MS && afterProbeMs >= compareAfterMs
+            val isSlow = onPrimaryGrpc && ms >= SLOW_MS && afterProbeMs >= compareAfterMs
             if (isSlow && slow) {
                 val switched = candidate(current, ms, pending)
                 if (switched != null) {

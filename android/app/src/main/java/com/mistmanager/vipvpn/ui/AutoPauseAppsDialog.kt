@@ -36,8 +36,10 @@ import com.mistmanager.vipvpn.core.RussianAppsPreset
 fun AutoPauseAppsDialog(
     state: UiState,
     actions: UiActions,
+    initialPackages: List<String> = state.settings.autoPausePackages,
+    onConfirmPackages: (List<String>) -> Unit = {},
 ) {
-    var selected by remember { mutableStateOf(state.settings.autoPausePackages.toSet()) }
+    var selected by remember(initialPackages) { mutableStateOf(initialPackages.toSet()) }
     var query by remember { mutableStateOf("") }
     var showSystem by remember { mutableStateOf(false) }
 
@@ -214,7 +216,11 @@ fun AutoPauseAppsDialog(
                 text = "Готово",
                 icon = RetroArt.ON,
                 isDefault = true,
-                onClick = { actions.onSaveAutoPausePackages(selected.sorted()) },
+                onClick = {
+                    val sorted = selected.sorted()
+                    onConfirmPackages(sorted)
+                    actions.onSaveAutoPausePackages(sorted)
+                },
                 modifier = Modifier.width(106.dp),
             )
             RetroButton(

@@ -115,7 +115,19 @@ fun VipVpnApp(
                 savedDraft = settingsDraft,
                 onDraftChange = { settingsDraft = it },
             )
-            ActiveDialog.AutoPauseApps -> AutoPauseAppsDialog(state = state, actions = actions)
+            ActiveDialog.AutoPauseApps -> AutoPauseAppsDialog(
+                state = state,
+                actions = actions,
+                initialPackages = settingsDraft?.draft?.autoPausePackages ?: state.settings.autoPausePackages,
+                onConfirmPackages = { sorted ->
+                    settingsDraft = settingsDraft?.let { cur ->
+                        cur.copy(
+                            draft = cur.draft.copy(autoPausePackages = sorted),
+                            autoDetectPending = false,
+                        )
+                    }
+                },
+            )
             ActiveDialog.Routes -> RoutesScreen(state = state, actions = actions)
             ActiveDialog.Log -> LogScreen(state = state, actions = actions)
             ActiveDialog.About -> AboutScreen(state = state, actions = actions)

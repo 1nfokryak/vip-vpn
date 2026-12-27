@@ -185,6 +185,7 @@ const RULE_DELETE: usize = 195;
 const RULE_CLEAR: usize = 196;
 const UPDATE: usize = 197;
 const EXPORT_CFG: usize = 198;
+const BLOCK_QUIC: usize = 199;
 static DPI: OnceLock<i32> = OnceLock::new();
 fn px(n: i32) -> i32 {
     (n * DPI.get().copied().unwrap_or(96) + 48) / 96
@@ -445,6 +446,7 @@ struct App {
     modal_open: bool,
     modals: VecDeque<Modal>,
     last_poll: Instant,
+    delayed_cleanup: Option<Instant>,
 }
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 impl App {
@@ -496,6 +498,7 @@ impl App {
             modal_open: false,
             modals: VecDeque::new(),
             last_poll: Instant::now(),
+            delayed_cleanup: None,
         }
     }
     fn current(&self) -> Option<Endpoint> {
@@ -1080,15 +1083,71 @@ fn w_signed(n: isize) -> i32 {
     n as i16 as i32
 }
 
-struct Lock(HANDLE);
-impl Drop for Lock {
-    fn drop(&mut self) {
+static INSTANCE_LOCK: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+pub(crate) fn release_instance_lock() {
+    let handle = INSTANCE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(raw) = handle {
+        let h = raw as HANDLE;
         unsafe {
-            ReleaseMutex(self.0);
-            CloseHandle(self.0);
+            ReleaseMutex(h);
+            CloseHandle(h);
         }
     }
 }
+
+pub(crate) fn reacquire_instance_lock() -> bool {
+    let mut slot = INSTANCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return true;
+    }
+    unsafe {
+        let lock = CreateMutexW(null(), 0, wide(&mutex_name()).as_ptr());
+        if lock.is_null() {
+            return false;
+        }
+        if !matches!(WaitForSingleObject(lock, 0), WAIT_OBJECT_0 | WAIT_ABANDONED) {
+            CloseHandle(lock);
+            return false;
+        }
+        *slot = Some(lock as usize);
+        true
+    }
+}
+
+struct LockGuard;
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        release_instance_lock();
+    }
+}
+
+fn parse_launch_args() -> (Option<std::ffi::OsString>, bool, bool, Option<PathBuf>) {
+    let mut args = std::env::args_os().skip(1);
+    let mut first = None;
+    let mut start_tun = false;
+    let mut relaunch = false;
+    let mut update_ready = None;
+    while let Some(arg) = args.next() {
+        if first.is_none() {
+            first = Some(arg.clone());
+        }
+        if arg == "--start-tun" {
+            start_tun = true;
+        } else if arg == "--relaunch" {
+            relaunch = true;
+        } else if arg == "--update-ready" {
+            if let Some(p) = args.next() {
+                update_ready = Some(PathBuf::from(p));
+            }
+        }
+    }
+    (first, start_tun, relaunch, update_ready)
+}
+
 unsafe fn focus_existing(class_name: &str) {
     let existing = FindWindowW(wide(class_name).as_ptr(), null());
     if !existing.is_null() {
@@ -1100,10 +1159,8 @@ unsafe fn focus_existing(class_name: &str) {
 pub fn run() -> Result<()> {
     unsafe {
         DPI.set(GetDpiForSystem().max(96) as i32).ok();
-        let arg = std::env::args_os().nth(1);
-        let start_tun = arg.as_ref().is_some_and(|s| s == "--start-tun");
+        let (arg, start_tun, relaunch, update_ready) = parse_launch_args();
         let elevated = start_tun && admin();
-        let relaunch = arg.as_ref().is_some_and(|s| s == "--relaunch");
         let win_class = window_class();
         let dlg_class = dialog_class();
         let lock = CreateMutexW(null(), 0, wide(&mutex_name()).as_ptr());
@@ -1122,11 +1179,11 @@ pub fn run() -> Result<()> {
             CloseHandle(lock);
             return Ok(());
         }
-        let _lock = Lock(lock);
-        crate::update::cleanup_old();
+        *INSTANCE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(lock as usize);
+        let _lock = LockGuard;
         let proxy_warn = crate::proxy::restore_with_warning()?;
         let state = State::load()?;
-        let pending_bundle = if start_tun || relaunch {
+        let pending_bundle = if start_tun || relaunch || update_ready.is_some() {
             None
         } else if let Some(p) = arg.as_ref().map(PathBuf::from).filter(|p| p.is_file()) {
             Some(p)
@@ -1202,8 +1259,17 @@ pub fn run() -> Result<()> {
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
+        if let Some(ready_path) = update_ready.as_deref() {
+            crate::update::signal_update_ready(ready_path);
+        }
+        if !relaunch {
+            crate::update::cleanup_old();
+        }
         APP.with(|cell| {
             if let Some(a) = cell.borrow_mut().as_mut() {
+                if relaunch {
+                    a.delayed_cleanup = Some(Instant::now() + std::time::Duration::from_secs(3));
+                }
                 a.sync_timer();
             }
         });

@@ -265,4 +265,33 @@ class BundleCodecTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun blockQuicBundleRoundTripAndPreview() {
+        val defaultSettings = Settings()
+        assertTrue(defaultSettings.blockQuic)
+
+        val disabled = Settings(blockQuic = false)
+        val exported = BundleCodec.exportSettings(disabled)
+        assertTrue(exported.contains(""""block_quic": false"""))
+
+        val parsed = BundleCodec.parse(exported)
+        assertFalse(parsed.settings.blockQuic)
+
+        val (applied, _) = AppState().applyBundle(parsed)
+        assertFalse(applied.settings.blockQuic)
+
+        val previewDisabled = IncomingImport.preview(exported, strict = true).summary
+        assertTrue(previewDisabled.contains("Блокировка QUIC (UDP/443): выкл"))
+
+        val exportedEnabled = BundleCodec.exportSettings(defaultSettings)
+        assertTrue(exportedEnabled.contains(""""block_quic": true"""))
+        val previewEnabled = IncomingImport.preview(exportedEnabled, strict = true).summary
+        assertFalse(previewEnabled.contains("Блокировка QUIC"))
+
+        // Старый bundle без поля block_quic получает значение по умолчанию true.
+        val legacyJson = """{"format":"vip-vpn-config","version":1,"settings":{},"profiles":[]}"""
+        val legacyParsed = BundleCodec.parse(legacyJson)
+        assertTrue(legacyParsed.settings.blockQuic)
+    }
 }

@@ -109,24 +109,44 @@ impl<'a> Monitor<'a> {
         pending: Option<PendingProbe>,
     ) -> Option<(usize, u64)> {
         let url = &self.settings.probe;
-        if !self.plan.same_server_grpc() {
+        let Some(sibling) = self.plan.primary_sibling(current) else {
             // На назначенный владельцем резерв переходим только при отказе.
             return self
                 .ctl
                 .choose(self.plan, url, current, true, self.cancel)
                 .ok();
-        }
-        let index = 1 - current;
-        let link = &self.plan.0[index];
-        let ms = pending
+        };
+        let link = &self.plan.0[sibling];
+        let probe_res = pending
             .unwrap_or_else(|| self.ctl.start_probe(link, url, GRPC_TIMEOUT))
-            .wait(self.cancel)
-            .ok()?;
-        if self.stopped() || slow_ms.is_some_and(|old| !worth_switching(old, ms)) {
+            .wait(self.cancel);
+        if self.stopped() {
             return None;
         }
-        self.ctl.select(&link.tag).ok()?;
-        Some((index, ms))
+        if let Ok(ms) = probe_res {
+            if slow_ms.is_some_and(|old| !worth_switching(old, ms)) {
+                return None;
+            }
+            self.ctl
+                .select_link(self.plan, sibling, Some(current))
+                .ok()?;
+            return Some((sibling, ms));
+        }
+        // На медленный ответ никогда не уводим трафик на резервный сервер.
+        if slow_ms.is_some() {
+            return None;
+        }
+        // Обе линии основного gRPC-сервера не ответили — пробуем резервный сервер.
+        self.ctl
+            .choose_excluding(
+                self.plan,
+                url,
+                current,
+                true,
+                &[current, sibling],
+                self.cancel,
+            )
+            .ok()
     }
 
     // Возвращаем событие подключения только при восстановлении или смене пути.
@@ -135,7 +155,8 @@ impl<'a> Monitor<'a> {
         if Instant::now() < self.next || self.stopped() {
             return None;
         }
-        let grpc = self.plan.same_server_grpc();
+        let sibling = self.plan.primary_sibling(current);
+        let grpc = sibling.is_some();
         let timeout = if grpc { GRPC_TIMEOUT } else { D::from_secs(10) };
         let start = |index: usize| {
             self.ctl
@@ -145,12 +166,12 @@ impl<'a> Monitor<'a> {
         let active = start(current);
         let can_speculate =
             grpc && ((self.slow && Instant::now() >= self.compare_after) || self.failures > 0);
-        let result = if can_speculate {
+        let result = if let (true, Some(alt)) = (can_speculate, sibling) {
             // Только при повторной затяжной проверке. Пока ждём основной путь,
             // проверяем второе соединение с тем же сервером. Маршрут не меняем
             // до подтверждения обеих проб. Отдельный резерв здесь не участвует.
             active.wait_with(self.cancel, D::from_millis(SLOW_MS), || {
-                pending = Some(start(1 - current));
+                pending = Some(start(alt));
             })
         } else {
             active.wait(self.cancel)

@@ -12,9 +12,15 @@ sealed interface AutoPauseDecision {
     data object Resume : AutoPauseDecision
 }
 
-class AutoPauseStateMachine(val resumeDebounceMs: Long = 600L) {
+class AutoPauseStateMachine(
+    val resumeDebounceMs: Long = 600L,
+    val screenOffResumeDelayMs: Long = 15_000L,
+) {
     init {
         require(resumeDebounceMs >= 0L) { "Задержка возобновления не может быть отрицательной." }
+        require(screenOffResumeDelayMs >= 0L) {
+            "Задержка возобновления при выключенном экране не может быть отрицательной."
+        }
     }
 
     var mode: AutoPauseMode = AutoPauseMode.Inactive
@@ -23,7 +29,11 @@ class AutoPauseStateMachine(val resumeDebounceMs: Long = 600L) {
     var pausedByPackage: String? = null
         private set
 
+    var suppressedPackage: String? = null
+        private set
+
     private var leftPausedAtMs: Long? = null
+    private var screenOffAtMs: Long? = null
 
     private fun containsNormalized(packages: Set<String>, normalized: String): Boolean {
         if (normalized in packages) return true
@@ -43,21 +53,40 @@ class AutoPauseStateMachine(val resumeDebounceMs: Long = 600L) {
         mode = AutoPauseMode.ActiveVpn
         pausedByPackage = null
         leftPausedAtMs = null
+        screenOffAtMs = null
     }
 
     fun onManualStop() {
         mode = AutoPauseMode.Inactive
         pausedByPackage = null
+        suppressedPackage = null
         leftPausedAtMs = null
+        screenOffAtMs = null
     }
 
     fun onManualResume() {
+        suppressedPackage = pausedByPackage
         mode = AutoPauseMode.ActiveVpn
         pausedByPackage = null
         leftPausedAtMs = null
+        screenOffAtMs = null
+    }
+
+    fun onScreenOff(nowMs: Long) {
+        if (mode == AutoPauseMode.AutoPaused && screenOffAtMs == null) {
+            screenOffAtMs = nowMs
+        }
+    }
+
+    fun onScreenUnlocked() {
+        screenOffAtMs = null
     }
 
     fun onPackagesChanged(pausedPackages: Set<String>): AutoPauseDecision {
+        val suppressed = suppressedPackage
+        if (suppressed != null && !containsNormalized(pausedPackages, suppressed)) {
+            suppressedPackage = null
+        }
         val trigger = pausedByPackage ?: return AutoPauseDecision.None
         if (mode != AutoPauseMode.AutoPaused || containsNormalized(pausedPackages, trigger.lowercase())) {
             return AutoPauseDecision.None
@@ -73,6 +102,9 @@ class AutoPauseStateMachine(val resumeDebounceMs: Long = 600L) {
         if (mode == AutoPauseMode.Inactive) return AutoPauseDecision.None
         val normalized = pkg.trim().lowercase()
         if (normalized.isEmpty() || isTransientOverlay(normalized)) return AutoPauseDecision.None
+        if (normalized == suppressedPackage) return AutoPauseDecision.None
+        suppressedPackage = null
+        screenOffAtMs = null
 
         val isPausedTarget = containsNormalized(pausedPackages, normalized)
 
@@ -99,6 +131,10 @@ class AutoPauseStateMachine(val resumeDebounceMs: Long = 600L) {
 
     fun onTick(nowMs: Long): AutoPauseDecision {
         if (mode != AutoPauseMode.AutoPaused) return AutoPauseDecision.None
+        val screenOffAt = screenOffAtMs
+        if (screenOffAt != null && nowMs - screenOffAt >= screenOffResumeDelayMs) {
+            return resumeFromAutoPause()
+        }
         val leftAt = leftPausedAtMs ?: return AutoPauseDecision.None
         return if (nowMs - leftAt >= resumeDebounceMs) {
             resumeFromAutoPause()
@@ -111,6 +147,7 @@ class AutoPauseStateMachine(val resumeDebounceMs: Long = 600L) {
         mode = AutoPauseMode.ActiveVpn
         pausedByPackage = null
         leftPausedAtMs = null
+        screenOffAtMs = null
         return AutoPauseDecision.Resume
     }
 
@@ -129,6 +166,11 @@ class AutoPauseStateMachine(val resumeDebounceMs: Long = 600L) {
             "com.android.permissioncontroller",
             "com.google.android.packageinstaller",
             "com.android.packageinstaller",
+            "com.miui.aod",
+            "com.samsung.android.app.aodservice",
+            "com.oneplus.aod",
+            "com.oplus.aod",
+            "com.transsion.aod",
         )
 
         val TRANSIENT_SUBSTRINGS = listOf(

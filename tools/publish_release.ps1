@@ -57,7 +57,7 @@ try {
         Fail "Android versionCode ($androidCode) does not match expected ($expectedCode) for version $Version"
     }
 
-    # 3. Verify all 6 release artifacts and SHA-256 checksums.
+    # 3. Verify all 7 release artifacts, SHA-256 checksums, and Ed25519 signature.
     $releaseDir = Join-Path $RepoRoot "dist\release-$Version"
     if (-not (Test-Path $releaseDir)) {
         Fail "Release directory not found: $releaseDir"
@@ -89,7 +89,35 @@ try {
         $assetPaths += $binPath
         $assetPaths += $shaPath
     }
-    Write-Host "Artifacts and SHA-256 verified for v$Version in $releaseDir"
+
+    $releaseExe = Join-Path $releaseDir "VIP.VPN.by.mistmanager.exe"
+    $releaseSig = "$releaseExe.sig"
+    if (-not (Test-Path $releaseSig)) {
+        Fail "Missing release signature file: $releaseSig"
+    }
+    $updateRsPath = Join-Path $RepoRoot "src\update.rs"
+    if (-not (Test-Path $updateRsPath)) {
+        Fail "src/update.rs not found at $updateRsPath"
+    }
+    $updateRsText = [System.IO.File]::ReadAllText($updateRsPath, [System.Text.Encoding]::UTF8)
+    $pubkeyMatch = [regex]::Match($updateRsText, '(?s)pub\s+const\s+UPDATE_SIGNING_PUBKEY\s*:\s*\[u8;\s*32\]\s*=\s*\[(.*?)\];')
+    if (-not $pubkeyMatch.Success) {
+        Fail "Could not parse UPDATE_SIGNING_PUBKEY from src/update.rs"
+    }
+    $hexMatches = [regex]::Matches($pubkeyMatch.Groups[1].Value, '0x([0-9a-fA-F]{2})')
+    if ($hexMatches.Count -ne 32) {
+        Fail "Expected 32 hex bytes in UPDATE_SIGNING_PUBKEY, found $($hexMatches.Count)"
+    }
+    $pubkeyHex = ($hexMatches | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() }) -join ''
+    if ($pubkeyHex -match '^0{64}$') {
+        Fail "UPDATE_SIGNING_PUBKEY is all zeros (placeholder)."
+    }
+    & cargo run --locked --offline --bin sign-release -- verify $pubkeyHex "v$Version" $releaseExe $releaseSig
+    if ($LASTEXITCODE -ne 0) {
+        Fail "Ed25519 signature verification failed for $releaseExe"
+    }
+    $assetPaths += $releaseSig
+    Write-Host "Artifacts, SHA-256 and Ed25519 signature verified for v$Version in $releaseDir ($($assetPaths.Count) files)"
 
     # 4. Verify GitHub CLI auth and clean working tree.
     gh auth status | Out-Null
@@ -143,7 +171,7 @@ try {
 
 ### Файлы релиза
 - ``VIP-VPN-Android-$Version.apk`` (+ ``.sha256``) — Android APK
-- ``VIP.VPN.by.mistmanager.exe`` (+ ``.sha256``) — портативный клиент Windows x64
+- ``VIP.VPN.by.mistmanager.exe`` (+ ``.sha256``, ``.sig``) — портативный клиент Windows x64
 - ``VIP-VPN-by-mistmanager-win64.zip`` (+ ``.sha256``) — архив для Windows x64
 "@
         [System.IO.File]::WriteAllText($tempNotes, $defaultNotes, (New-Object System.Text.UTF8Encoding($false)))

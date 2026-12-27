@@ -108,6 +108,11 @@ fn format_bundle_confirmation(
     } else {
         "выключено"
     };
+    let quic_txt = if next.settings.block_quic {
+        "включена"
+    } else {
+        "выключена"
+    };
     let strict_txt = if next.settings.strict {
         "строгая"
     } else {
@@ -117,7 +122,7 @@ fn format_bundle_confirmation(
     let probe = sanitize_display_text(&next.settings.probe, 80);
     let port = next.settings.port;
     format!(
-        "Применить конфигурацию «{safe_name}»?\n\n• Режим — {mode}\n• Порт — {port}\n• DNS — {dns}\n• Проверка HTTPS — {probe}\n• Основной маршрут — {default_path}\n• Новых правил взамен текущих — {rules_count}, из них напрямую — {direct}{direct_preview}\n• Шифрование DNS (DoH) — {doh_txt}\n• Блокировка при обрыве — {lock_txt}\n• Проверка ключей — {strict_txt}\n• Автоподключение при запуске — {auto}\n• Профилей в файле — {profiles_count}{profiles_preview}"
+        "Применить конфигурацию «{safe_name}»?\n\n• Режим — {mode}\n• Порт — {port}\n• DNS — {dns}\n• Проверка HTTPS — {probe}\n• Основной маршрут — {default_path}\n• Новых правил взамен текущих — {rules_count}, из них напрямую — {direct}{direct_preview}\n• Шифрование DNS (DoH) — {doh_txt}\n• Блокировка QUIC (UDP 443) — {quic_txt}\n• Блокировка при обрыве — {lock_txt}\n• Проверка ключей — {strict_txt}\n• Автоподключение при запуске — {auto}\n• Профилей в файле — {profiles_count}{profiles_preview}"
     )
 }
 
@@ -228,6 +233,7 @@ impl App {
             self.warn("Установка возможна только после отключения VPN.");
             return;
         }
+        super::release_instance_lock();
         match crate::update::swap_and_relaunch(&staged) {
             Ok(()) => unsafe {
                 if self.tray {
@@ -237,11 +243,16 @@ impl App {
                 DestroyWindow(self.hwnd);
             },
             Err(err) => {
+                if !super::reacquire_instance_lock() {
+                    self.log("Не удалось повторно захватить блокировку экземпляра приложения.");
+                }
                 if staged.exists() {
                     self.staged_update = Some((version, staged));
                 }
                 self.sync_update_button();
-                self.warn(&format!("Не удалось установить обновление: {err:#}"));
+                let msg = format!("Не удалось установить обновление: {err:#}");
+                self.log(&msg);
+                self.warn(&msg);
             }
         }
     }
@@ -722,6 +733,7 @@ impl App {
             reserve: reserve.map(Profile::identity),
             strict: self.checked(STRICT),
             secure_dns: self.checked(SECURE_DNS),
+            block_quic: self.checked(BLOCK_QUIC),
             tls_retry: self.checked(TLS_RETRY),
             network_lock: self.checked(NETWORK_LOCK),
             routes: self
@@ -751,6 +763,7 @@ impl App {
         self.check(AUTO, s.auto);
         self.check(STRICT, s.strict);
         self.check(SECURE_DNS, s.secure_dns);
+        self.check(BLOCK_QUIC, s.block_quic);
         self.check(TLS_RETRY, s.tls_retry);
         self.check(NETWORK_LOCK, s.network_lock);
         self.send(RESERVE, CB_SETCURSEL, 0, 0);
@@ -1326,6 +1339,10 @@ impl App {
     }
     pub(super) fn tick(&mut self) {
         self.sync_timer();
+        if self.delayed_cleanup.is_some_and(|at| Instant::now() >= at) {
+            self.delayed_cleanup = None;
+            crate::update::cleanup_old();
+        }
         self.drain_worker_events();
         if !self.busy() && self.loading.is_none() && !self.has_modals() {
             if let Some(path) = self.pending_bundle.take() {

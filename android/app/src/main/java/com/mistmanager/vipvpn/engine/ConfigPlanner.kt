@@ -2,6 +2,7 @@ package com.mistmanager.vipvpn.engine
 
 import com.mistmanager.vipvpn.core.Endpoint
 import com.mistmanager.vipvpn.core.IpLiteral
+import com.mistmanager.vipvpn.core.RoutePath
 import com.mistmanager.vipvpn.core.RouteTarget
 import com.mistmanager.vipvpn.core.Settings
 import com.mistmanager.vipvpn.core.parseUrl
@@ -27,15 +28,25 @@ class ConnectionPlan(val links: List<PlanLink>) {
     /**
      * У gRPC все потоки одного выхода делят одно TCP-соединение.
      * Мягкая смена допустима только между двумя проверенными вариантами
-     * одного профиля. Переход на другой сервер сохраняет прежнюю семантику.
+     * основного профиля. При наличии резервного VPS основная пара выделяется
+     * вложенным селектором vip-primary без прерывания соединений.
      */
-    fun sameServerGrpc(): Boolean =
-        links.size == 2 && links.all { link ->
+    fun primaryGrpcPair(): Boolean =
+        links.size >= 2 && (0..1).all { idx ->
+            val link = links[idx]
             !link.reserve &&
                 link.outbound.nestedString("transport", "type") == "grpc" &&
                 link.outbound.nestedBoolean("tls", "enabled") == true &&
                 link.outbound.nestedBoolean("tls", "insecure") != true
         }
+
+    fun hasNestedPrimary(): Boolean = primaryGrpcPair() && links.size > 2
+
+    fun isPrimaryGrpcIndex(index: Int): Boolean = primaryGrpcPair() && index in 0..1
+
+    fun primarySibling(index: Int): Int? = if (isPrimaryGrpcIndex(index)) 1 - index else null
+
+    fun sameServerGrpc(): Boolean = primaryGrpcPair()
 
     fun supportsInteractiveSplit(): Boolean =
         links.any(::isInteractive)
@@ -149,7 +160,7 @@ object ConfigPlanner {
         return url.host.takeIf { it.isNotEmpty() }
     }
 
-    fun dnsServer(ip: String, tag: String, secure: Boolean): JsonObject {
+    fun dnsServer(ip: String, tag: String, secure: Boolean, useUtls: Boolean = false): JsonObject {
         if (!secure) {
             return if (tag == "bootstrap") {
                 buildJsonObject {
@@ -170,6 +181,7 @@ object ConfigPlanner {
             "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9" -> "dns.quad9.net"
             "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001" -> "cloudflare-dns.com"
             "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844" -> "dns.google"
+            "77.88.8.8", "77.88.8.1" -> "common.dot.dns.yandex.net"
             else -> ip
         }
 
@@ -182,7 +194,69 @@ object ConfigPlanner {
                 put("enabled", true)
                 put("server_name", serverName)
                 put("min_version", "1.2")
+                if (useUtls) {
+                    put("utls", buildJsonObject {
+                        put("enabled", true)
+                        put("fingerprint", "chrome")
+                    })
+                }
             })
+        }
+    }
+
+    private data class DnsGroupKey(
+        val priority: Int,
+        val depth: Int,
+        val field: String,
+        val path: RoutePath,
+    ) : Comparable<DnsGroupKey> {
+        override fun compareTo(other: DnsGroupKey): Int {
+            var c = priority.compareTo(other.priority)
+            if (c != 0) return c
+            c = depth.compareTo(other.depth)
+            if (c != 0) return c
+            c = field.compareTo(other.field)
+            if (c != 0) return c
+            return path.ordinal.compareTo(other.path.ordinal)
+        }
+    }
+
+    private fun buildDnsRules(settings: Settings): JsonArray {
+        val domainGroups = java.util.TreeMap<DnsGroupKey, MutableList<String>>()
+        for (rule in settings.routes.rules) {
+            when (val t = rule.target) {
+                is RouteTarget.Exact -> {
+                    val key = DnsGroupKey(0, 0, "domain", rule.path)
+                    domainGroups.getOrPut(key) { ArrayList() }.add(t.value)
+                }
+                is RouteTarget.Domain -> {
+                    val key = DnsGroupKey(1, 255 - t.value.count { it == '.' }, "domain_suffix", rule.path)
+                    domainGroups.getOrPut(key) { ArrayList() }.add(t.value)
+                }
+                else -> Unit
+            }
+        }
+        return buildJsonArray {
+            add(buildJsonObject {
+                put("domain", buildJsonArray { add(JsonPrimitive("localhost")) })
+                put("server", "local-hosts")
+            })
+            for ((key, values) in domainGroups) {
+                add(buildJsonObject {
+                    put(key.field, buildJsonArray { values.forEach { add(JsonPrimitive(it)) } })
+                    put("server", if (key.path == RoutePath.Vpn) "via-vip" else "direct-dns")
+                })
+            }
+            if (settings.routes.default == RoutePath.Direct) {
+                add(buildJsonObject {
+                    put("domain_suffix", buildJsonArray {
+                        add(JsonPrimitive(".ru"))
+                        add(JsonPrimitive(".xn--p1ai"))
+                        add(JsonPrimitive(".su"))
+                    })
+                    put("server", "direct-dns")
+                })
+            }
         }
     }
 
@@ -259,23 +333,61 @@ object ConfigPlanner {
         }
 
         val interactive = if (tun && plan.separateDns(settings)) "vip-interactive" else null
-        rules.addAll(settings.routes.compile(tun = tun, interactiveTag = interactive))
+        rules.addAll(
+            settings.routes.compile(
+                tun = tun,
+                interactiveTag = interactive,
+                blockQuic = settings.blockQuic,
+            ),
+        )
 
-        val defaultTag = tags[initialLinkIndex.coerceIn(0, tags.lastIndex)]
-        servers.add(buildJsonObject {
-            put("type", "selector")
-            put("tag", "vip")
-            put("outbounds", buildJsonArray { tags.forEach { add(JsonPrimitive(it)) } })
-            put("default", defaultTag)
-            put("interrupt_exist_connections", !plan.sameServerGrpc())
-        })
+        val defaultIndex = initialLinkIndex.coerceIn(0, tags.lastIndex)
+        if (plan.hasNestedPrimary()) {
+            servers.add(buildJsonObject {
+                put("type", "selector")
+                put("tag", "vip-primary")
+                put("outbounds", buildJsonArray {
+                    add(JsonPrimitive(tags[0]))
+                    add(JsonPrimitive(tags[1]))
+                })
+                put("default", if (defaultIndex < 2) tags[defaultIndex] else tags[0])
+                put("interrupt_exist_connections", false)
+            })
+            servers.add(buildJsonObject {
+                put("type", "selector")
+                put("tag", "vip")
+                put("outbounds", buildJsonArray {
+                    add(JsonPrimitive("vip-primary"))
+                    tags.drop(2).forEach { add(JsonPrimitive(it)) }
+                })
+                put("default", if (defaultIndex < 2) "vip-primary" else tags[defaultIndex])
+                put("interrupt_exist_connections", true)
+            })
+        } else {
+            val defaultTag = tags[defaultIndex]
+            servers.add(buildJsonObject {
+                put("type", "selector")
+                put("tag", "vip")
+                put("outbounds", buildJsonArray { tags.forEach { add(JsonPrimitive(it)) } })
+                put("default", defaultTag)
+                put("interrupt_exist_connections", !plan.primaryGrpcPair())
+            })
+        }
         servers.add(buildJsonObject {
             put("type", "direct")
             put("tag", "direct")
-            put("domain_resolver", "via-vip")
+            put("domain_resolver", "direct-dns")
         })
 
-        val bootstrap = dnsServer(settings.dns, "bootstrap", settings.secureDns)
+        val bootstrap = dnsServer(settings.dns, "bootstrap", settings.secureDns, useUtls = true)
+        val directDns = if (settings.secureDns) {
+            dnsServer("77.88.8.8", "direct-dns", secure = true, useUtls = true)
+        } else {
+            buildJsonObject {
+                put("type", "local")
+                put("tag", "direct-dns")
+            }
+        }
         var remote = dnsServer(settings.dns, "via-vip", settings.secureDns)
             .withField("detour", JsonPrimitive("vip"))
 
@@ -386,16 +498,12 @@ object ConfigPlanner {
             put("dns", buildJsonObject {
                 put("servers", buildJsonArray {
                     add(bootstrap)
+                    add(directDns)
                     add(remote)
                     add(localHosts)
                     wgDnsServers.forEach { add(it) }
                 })
-                put("rules", buildJsonArray {
-                    add(buildJsonObject {
-                        put("domain", buildJsonArray { add(JsonPrimitive("localhost")) })
-                        put("server", "local-hosts")
-                    })
-                })
+                put("rules", buildDnsRules(settings))
                 put("final", "via-vip")
                 put("strategy", "ipv4_only")
                 put("reverse_mapping", tun && hasDomainRules)

@@ -61,15 +61,28 @@ impl Plan {
 
     // У gRPC все потоки одного выхода делят одно TCP-соединение.
     // Мягкая смена допустима только между двумя проверенными вариантами
-    // одного профиля. Переход на другой сервер сохраняет прежнюю семантику.
-    pub(super) fn same_server_grpc(&self) -> bool {
-        self.0.len() == 2
-            && self.0.iter().all(|link| {
-                !link.reserve
-                    && link.outbound["transport"]["type"] == "grpc"
+    // одного профиля. Переход на резервный сервер выделен во внешний селектор.
+    pub(super) fn primary_grpc_pair(&self) -> bool {
+        self.0.len() >= 2
+            && !self.0[0].reserve
+            && !self.0[1].reserve
+            && self.0[..2].iter().all(|link| {
+                link.outbound["transport"]["type"] == "grpc"
                     && link.outbound["tls"]["enabled"] == true
                     && link.outbound["tls"]["insecure"] != true
             })
+    }
+
+    pub(super) fn has_nested_primary(&self) -> bool {
+        self.primary_grpc_pair() && self.0.len() > 2
+    }
+
+    pub(super) fn is_primary_grpc_index(&self, index: usize) -> bool {
+        self.primary_grpc_pair() && index < 2
+    }
+
+    pub(super) fn primary_sibling(&self, index: usize) -> Option<usize> {
+        self.is_primary_grpc_index(index).then_some(1 - index)
     }
 
     pub(super) fn supports_interactive(&self) -> bool {
@@ -113,7 +126,7 @@ fn has_ipv4_answer(answer: &Value) -> bool {
         })
 }
 
-fn dns_server(ip: &str, tag: &str, secure: bool) -> Value {
+fn dns_server(ip: &str, tag: &str, secure: bool, use_utls: bool) -> Value {
     if !secure {
         return if tag == "bootstrap" {
             json!({"type":"udp","tag":tag,"server":ip})
@@ -127,10 +140,14 @@ fn dns_server(ip: &str, tag: &str, secure: bool) -> Value {
             "cloudflare-dns.com"
         }
         "8.8.8.8" | "8.8.4.4" | "2001:4860:4860::8888" | "2001:4860:4860::8844" => "dns.google",
+        "77.88.8.8" | "77.88.8.1" => "common.dot.dns.yandex.net",
         _ => ip,
     };
-    json!({"type":"https","tag":tag,"server":ip,"path":"/dns-query",
-        "tls":{"enabled":true,"server_name":name,"min_version":"1.2"}})
+    let mut tls = json!({"enabled":true,"server_name":name,"min_version":"1.2"});
+    if use_utls {
+        tls["utls"] = json!({"enabled":true,"fingerprint":"chrome"});
+    }
+    json!({"type":"https","tag":tag,"server":ip,"path":"/dns-query","tls":tls})
 }
 
 impl Control {
@@ -140,18 +157,26 @@ impl Control {
         settings: &Settings,
         tun: bool,
         initial: usize,
+        cache_file: Option<&Path>,
     ) -> Value {
         let mut servers = vec![];
         let mut endpoints = vec![];
         let mut rules = vec![];
         let mut users = vec![];
         let mut tags = vec![];
-        let bootstrap = dns_server(&settings.dns, "bootstrap", settings.secure_dns);
-        let mut remote = dns_server(&settings.dns, "via-vip", settings.secure_dns);
+        let bootstrap = dns_server(&settings.dns, "bootstrap", settings.secure_dns, true);
+        let mut remote = dns_server(&settings.dns, "via-vip", settings.secure_dns, false);
         remote["detour"] = json!("vip");
         let local_hosts =
             json!({"type":"hosts","tag":"local-hosts","predefined":{"localhost":"127.0.0.1"}});
-        let mut dns_servers = vec![bootstrap, remote, local_hosts];
+        // Для прямых доменов используем Яндекс DNS напрямую без type:"local",
+        // чтобы исключить петлю OS-DNS обратно в Windows TUN.
+        let direct_dns = if settings.secure_dns {
+            dns_server("77.88.8.8", "direct-dns", true, true)
+        } else {
+            json!({"type":"udp","tag":"direct-dns","server":"77.88.8.8"})
+        };
+        let mut dns_servers = vec![bootstrap, remote, local_hosts, direct_dns];
         for link in &plan.0 {
             let is_wg = link.outbound["type"] == "wireguard";
             let target = if is_wg { &mut endpoints } else { &mut servers };
@@ -161,7 +186,7 @@ impl Control {
             if is_wg {
                 // Проба WireGuard-резерва не должна зависеть от DNS через мёртвый vip.
                 let dns_tag = format!("via-{}", link.tag);
-                let mut wg_dns = dns_server(&settings.dns, &dns_tag, settings.secure_dns);
+                let mut wg_dns = dns_server(&settings.dns, &dns_tag, settings.secure_dns, false);
                 wg_dns["detour"] = json!(link.tag);
                 dns_servers.push(wg_dns);
                 rules.push(json!({"inbound":"health","auth_user":link.tag,"action":"resolve","server":dns_tag}));
@@ -175,11 +200,39 @@ impl Control {
         // не совпадает с пользовательскими маршрутами, даже если default = direct.
         rules.push(json!({"inbound":"health","action":"reject"}));
         let interactive = (tun && plan.separate_dns(settings)).then_some("vip-interactive");
-        rules.extend(settings.routes.compile(tun, interactive));
+        rules.extend(
+            settings
+                .routes
+                .compile(tun, interactive, settings.block_quic),
+        );
         let default_index = initial.min(tags.len().saturating_sub(1));
-        servers.push(json!({"type":"selector","tag":"vip","outbounds":tags,
-            "default":tags[default_index],"interrupt_exist_connections":!plan.same_server_grpc()}));
-        servers.push(json!({"type":"direct","tag":"direct","domain_resolver":"via-vip"}));
+        if plan.has_nested_primary() {
+            let primary_tags = [&tags[0], &tags[1]];
+            let primary_default = if default_index < 2 {
+                tags[default_index]
+            } else {
+                tags[0]
+            };
+            let mut vip_outbounds = vec!["vip-primary"];
+            vip_outbounds.extend(tags.iter().skip(2).map(|s| s.as_str()));
+            let vip_default = if default_index < 2 {
+                "vip-primary"
+            } else {
+                tags[default_index]
+            };
+            servers.push(
+                json!({"type":"selector","tag":"vip-primary","outbounds":primary_tags,
+                "default":primary_default,"interrupt_exist_connections":false}),
+            );
+            servers.push(
+                json!({"type":"selector","tag":"vip","outbounds":vip_outbounds,
+                "default":vip_default,"interrupt_exist_connections":true}),
+            );
+        } else {
+            servers.push(json!({"type":"selector","tag":"vip","outbounds":tags,
+                "default":tags[default_index],"interrupt_exist_connections":!plan.primary_grpc_pair()}));
+        }
+        servers.push(json!({"type":"direct","tag":"direct","domain_resolver":"direct-dns"}));
         if let Some(group) = interactive {
             // Игровой UDP и DoH не ждут повторных передач веб-загрузок.
             // Тот же сервер, TLS и ключ. Ни один выход не ведёт в direct.
@@ -216,26 +269,62 @@ impl Control {
                 crate::routing::Target::Domain(_) | crate::routing::Target::Exact(_)
             )
         });
+        let mut dns_rules = vec![json!({"domain":["localhost"],"server":"local-hosts"})];
+        dns_rules.extend(settings.routes.compile_dns());
+        if settings.routes.default == crate::routing::Path::Direct {
+            dns_rules
+                .push(json!({"domain_suffix":[".ru",".xn--p1ai",".su"],"server":"direct-dns"}));
+        }
+        let mut experimental = json!({"clash_api":{
+            "external_controller":format!("127.0.0.1:{}",self.api),
+            "secret":self.secret.as_str(),
+            "access_control_allow_origin":[],
+            "access_control_allow_private_network":false
+        }});
+        if let Some(path) = cache_file {
+            experimental["cache_file"] = json!({
+                "enabled": true,
+                "path": path.to_string_lossy()
+            });
+        }
         json!({
             "log":{"disabled":true},
-            "experimental":{"clash_api":{
-                "external_controller":format!("127.0.0.1:{}",self.api),
-                "secret":self.secret.as_str(),
-                "access_control_allow_origin":[],
-                "access_control_allow_private_network":false
-            }},
+            "experimental":experimental,
             "inbounds":inbound,"outbounds":servers,"endpoints":endpoints,
             "route":{"auto_detect_interface":tun,"rules":rules,"final":settings.routes.default.tag(),
                 "default_domain_resolver":"via-vip"},
             "dns":{"servers":dns_servers,
-                "rules":[{"domain":["localhost"],"server":"local-hosts"}],
+                "rules":dns_rules,
                 "final":"via-vip","strategy":"ipv4_only","reverse_mapping":tun && domains,
                 "cache_capacity":4096,"optimistic":{"enabled":true,"timeout":"1h"},"timeout":"6s"}
         })
     }
 
+    #[cfg(test)]
     pub(super) fn select(&self, tag: &str) -> Result<()> {
         self.select_group("vip", tag)
+    }
+
+    pub(super) fn select_link(
+        &self,
+        plan: &Plan,
+        index: usize,
+        previous: Option<usize>,
+    ) -> Result<()> {
+        let tag = &plan.0[index].tag;
+        if plan.has_nested_primary() {
+            if index < 2 {
+                self.select_group("vip-primary", tag)?;
+                if previous.is_none_or(|p| p >= 2) {
+                    self.select_group("vip", "vip-primary")?;
+                }
+            } else {
+                self.select_group("vip", tag)?;
+            }
+        } else {
+            self.select_group("vip", tag)?;
+        }
+        Ok(())
     }
 
     fn select_group(&self, group: &str, tag: &str) -> Result<()> {
@@ -317,7 +406,8 @@ impl Control {
     }
 
     /// Проверяем другие пути только после отказа. Активный не переключается
-    /// до успешного HTTPS-ответа от кандидата.
+    /// до успешного HTTPS-ответа от кандидата. Всегда синхронизируем селектор
+    /// (в том числе при выборе preferred), чтобы cache.db сохранял актуальный путь.
     pub(super) fn choose(
         &self,
         plan: &Plan,
@@ -326,17 +416,28 @@ impl Control {
         skip_current: bool,
         cancel: &AtomicBool,
     ) -> Result<(usize, u64)> {
+        self.choose_excluding(plan, address, preferred, skip_current, &[], cancel)
+    }
+
+    pub(super) fn choose_excluding(
+        &self,
+        plan: &Plan,
+        address: &str,
+        preferred: usize,
+        skip_current: bool,
+        skip_indices: &[usize],
+        cancel: &AtomicBool,
+    ) -> Result<(usize, u64)> {
         for index in std::iter::once(preferred)
             .filter(|_| !skip_current)
             .chain((0..plan.0.len()).filter(|&i| i != preferred))
+            .filter(|i| !skip_indices.contains(i))
         {
             ensure!(!cancel.load(Ordering::Acquire), "Проверка отменена.");
             let link = &plan.0[index];
             if let Ok(ms) = self.probe_link(link, address, cancel) {
                 ensure!(!cancel.load(Ordering::Acquire), "Проверка отменена.");
-                if index != preferred {
-                    self.select(&link.tag)?;
-                }
+                self.select_link(plan, index, None)?;
                 return Ok((index, ms));
             }
         }

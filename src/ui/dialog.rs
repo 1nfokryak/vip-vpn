@@ -5,7 +5,7 @@ impl Page {
         match self {
             Self::Home => (W, H),
             Self::Log => (450, 427),
-            Self::Settings => (540, 533),
+            Self::Settings => (540, 560),
             Self::Routes => (626, 528),
             Self::Key | Self::Edit => (646, 362),
             Self::Subscription => (502, 280),
@@ -32,7 +32,7 @@ impl Page {
 }
 
 pub(super) fn is_dialog_control(id: usize) -> bool {
-    matches!(id, DIALOG_CLOSE | TUN | SYSTEM | LOCAL | COPY..=HISTORY | ROUTES..=EXPORT_CFG)
+    matches!(id, DIALOG_CLOSE | TUN | SYSTEM | LOCAL | COPY..=HISTORY | ROUTES..=BLOCK_QUIC)
 }
 
 // Оставляем список видимым рядом с формой, если хватает места на мониторе.

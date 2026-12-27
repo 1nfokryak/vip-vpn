@@ -53,6 +53,8 @@ data class Settings(
     val autoPause: Boolean = false,
     @SerialName("auto_pause_packages")
     val autoPausePackages: List<String> = emptyList(),
+    @SerialName("block_quic")
+    val blockQuic: Boolean = true,
 ) {
     fun validate() {
         routes.validate()
@@ -169,6 +171,7 @@ data class AppState(
             } else {
                 bundle.settings.autoPausePackages
             },
+            blockQuic = bundle.settings.blockQuic,
         )
         for (p in bundle.profiles) {
             ProfileParser.parse(p.key).checkSecurity(nextSettings.strict)
@@ -235,6 +238,9 @@ internal class IncomingImport private constructor(val text: String, val count: I
                     append("\n• Блокировка сети (ПК): ${if (settings.networkLock) "вкл" else "выкл"}")
                     append("\n• Строгая проверка: ${if (settings.strict) "вкл" else "выкл"}")
                     append("\n• Автопауза: ${if (settings.autoPause) "вкл" else "выкл"}")
+                    if (!settings.blockQuic) {
+                        append("\n• Блокировка QUIC (UDP/443): выкл")
+                    }
                     append("\n• Маршрутов: ${routes.rules.size} (напрямую: $directCount)")
                     append(if (routes.default == RoutePath.Vpn) "\nПо умолчанию через VPN." else "\nПо умолчанию напрямую.")
                     if (!settings.strict) {

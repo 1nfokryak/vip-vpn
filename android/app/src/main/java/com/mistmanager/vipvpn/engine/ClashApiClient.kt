@@ -188,8 +188,34 @@ class ClashApiClient(
         }
     }
 
+    fun selectLink(
+        apiPort: Int,
+        secret: String,
+        plan: ConnectionPlan,
+        index: Int,
+        previousIndex: Int? = null,
+    ) {
+        val link = plan.links[index]
+        if (plan.hasNestedPrimary()) {
+            if (index < 2) {
+                selectGroup(apiPort, secret, "vip-primary", link.tag)
+                if (previousIndex == null || previousIndex >= 2) {
+                    selectGroup(apiPort, secret, "vip", "vip-primary")
+                }
+            } else {
+                selectGroup(apiPort, secret, "vip", link.tag)
+            }
+        } else {
+            selectGroup(apiPort, secret, "vip", link.tag)
+        }
+    }
+
     fun setDnsPath(apiPort: Int, secret: String, link: PlanLink?) {
-        val target = link?.let { "interactive-${it.tag}" } ?: "vip"
+        val target = if (link != null && ConnectionPlan.isInteractive(link)) {
+            "interactive-${link.tag}"
+        } else {
+            "vip"
+        }
         selectGroup(apiPort, secret, "vip-interactive", target)
     }
 
@@ -307,16 +333,16 @@ class ClashApiClient(
         preferred: Int,
         skipCurrent: Boolean,
         isCancelled: () -> Boolean = { false },
+        skipIndices: Set<Int> = emptySet(),
     ): Pair<Int, Long> {
         val order = ArrayList<Int>(plan.links.size)
-        if (!skipCurrent && preferred in plan.links.indices) {
+        if (!skipCurrent && preferred in plan.links.indices && preferred !in skipIndices) {
             order.add(preferred)
         }
         for (i in plan.links.indices) {
-            if (i != preferred) order.add(i)
+            if (i != preferred && i !in skipIndices) order.add(i)
         }
 
-        val baselineIndex = if (skipCurrent) preferred else 0
         for (index in order) {
             if (isCancelled()) throw IllegalStateException("Проверка отменена.")
             val link = plan.links[index]
@@ -334,9 +360,7 @@ class ClashApiClient(
             }
             if (ms != null) {
                 if (isCancelled()) throw IllegalStateException("Проверка отменена.")
-                if (index != baselineIndex) {
-                    select(ports.apiPort, ports.apiSecret, link.tag)
-                }
+                selectLink(ports.apiPort, ports.apiSecret, plan, index, previousIndex = null)
                 return index to ms
             }
         }

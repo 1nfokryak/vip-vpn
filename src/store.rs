@@ -30,6 +30,9 @@ impl Mode {
 fn is_false(v: &bool) -> bool {
     !*v
 }
+fn yes() -> bool {
+    true
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -44,6 +47,8 @@ pub struct Settings {
     pub auto: bool,
     pub routes: crate::routing::Policy,
     pub secure_dns: bool,
+    #[serde(default = "yes")]
+    pub block_quic: bool,
     pub strict: bool,
     pub tls_retry: bool,
     pub network_lock: bool,
@@ -66,6 +71,7 @@ impl Default for Settings {
             auto: false,
             routes: Default::default(),
             secure_dns: true,
+            block_quic: true,
             strict: true,
             tls_retry: true,
             network_lock: false,
@@ -748,5 +754,30 @@ mod tests {
         assert!(subscription("http://example.org/sub", None).is_err());
         assert!(subscription("https://user:pass@example.org/sub", None).is_err());
         assert!(subscription("https://example.org/sub", Some("://bad-proxy")).is_err());
+    }
+
+    #[test]
+    fn block_quic_defaults_true_and_round_trips_through_bundle() {
+        assert!(Settings::default().block_quic);
+        let legacy: Settings = serde_json::from_str(r#"{"port":20808}"#).unwrap();
+        assert!(legacy.block_quic);
+
+        let disabled = Settings {
+            block_quic: false,
+            ..Settings::default()
+        };
+        let exported = Bundle::export_settings(&disabled).unwrap();
+        let parsed = Bundle::parse(&exported).unwrap();
+        assert!(!parsed.settings.block_quic);
+        let mut state = State::default();
+        assert!(state.settings.block_quic);
+        assert_eq!(state.apply_bundle(parsed).unwrap(), 0);
+        assert!(!state.settings.block_quic);
+
+        let omitted = r#"{"format":"vip-vpn-config","version":1,"settings":{},"profiles":[]}"#;
+        let parsed_default = Bundle::parse(omitted).unwrap();
+        assert!(parsed_default.settings.block_quic);
+        assert_eq!(state.apply_bundle(parsed_default).unwrap(), 0);
+        assert!(state.settings.block_quic);
     }
 }

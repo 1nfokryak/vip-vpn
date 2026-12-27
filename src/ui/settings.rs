@@ -49,9 +49,17 @@ impl App {
             s.secure_dns,
         );
         self.toggle(
+            BLOCK_QUIC,
+            26,
+            244,
+            487,
+            "Отключать QUIC в браузере (быстрее через VPN)",
+            s.block_quic,
+        );
+        self.toggle(
             STRICT,
             26,
-            275,
+            301,
             486,
             "Отклонять небезопасные ключи и отключённую проверку сертификата",
             s.strict,
@@ -59,7 +67,7 @@ impl App {
         self.toggle(
             TLS_RETRY,
             26,
-            301,
+            327,
             486,
             "При сбое пробовать разделение TLS или другой uTLS для REALITY",
             s.tls_retry,
@@ -67,7 +75,7 @@ impl App {
         self.toggle(
             NETWORK_LOCK,
             26,
-            327,
+            353,
             486,
             "Блокировать выход мимо VPN при обрыве связи (только TUN)",
             s.network_lock,
@@ -86,25 +94,25 @@ impl App {
         self.combo(
             RESERVE,
             166,
-            356,
+            382,
             345,
             &names.iter().map(String::as_str).collect::<Vec<_>>(),
             idx.map_or(0, |i| i + 1),
         );
-        self.toggle(RETRY, 26, 418, 260, "Перезапускать ядро при сбое", s.retry);
-        self.toggle(HIDE, 289, 418, 225, "Сворачивать в трей", s.tray);
+        self.toggle(RETRY, 26, 444, 260, "Перезапускать ядро при сбое", s.retry);
+        self.toggle(HIDE, 289, 444, 225, "Сворачивать в трей", s.tray);
         self.toggle(
             AUTO,
             26,
-            443,
+            469,
             482,
             "Подключаться при запуске VIP VPN",
             s.auto,
         );
-        self.button(DEFAULTS, 13, 490, 118, 31, "По умолчанию", "", Button);
-        self.button(EXPORT_CFG, 137, 490, 118, 31, "Экспорт…", art::FILE, Button);
-        self.button(APPLY, 261, 490, 151, 31, "Применить", art::ON, Default);
-        self.button(CANCEL, 419, 490, 108, 31, "Отмена", "", Button);
+        self.button(DEFAULTS, 13, 516, 118, 31, "По умолчанию", "", Button);
+        self.button(EXPORT_CFG, 137, 516, 118, 31, "Экспорт…", art::FILE, Button);
+        self.button(APPLY, 261, 516, 151, 31, "Применить", art::ON, Default);
+        self.button(CANCEL, 419, 516, 108, 31, "Отмена", "", Button);
         self.enable_settings();
         self.enable(NETWORK_LOCK, !self.busy() && s.mode == Mode::Tun);
     }
@@ -140,18 +148,18 @@ impl App {
             2,
             BLUE,
         );
-        d.group(13, 145, 514, 103, "Сеть");
+        d.group(13, 145, 514, 129, "Сеть");
         d.text(26, 159, 84, 22, "Порт прокси", 0, INK);
         d.text(208, 159, 38, 22, "MTU", 0, INK);
         d.text(328, 159, 39, 22, "DNS", 0, INK);
         d.text(26, 189, 118, 22, "Проверка HTTPS", 0, INK);
-        d.group(13, 263, 514, 129, "Защита соединения");
-        d.text(26, 356, 138, 22, "Резервный сервер", 0, INK);
-        d.group(13, 406, 514, 68, "Общие настройки");
+        d.group(13, 289, 514, 129, "Защита соединения");
+        d.text(26, 382, 138, 22, "Резервный сервер", 0, INK);
+        d.group(13, 432, 514, 68, "Общие настройки");
         if self.busy() {
             d.text(
                 16,
-                475,
+                501,
                 510,
                 14,
                 "Маршруты можно сохранить для следующего подключения.",
