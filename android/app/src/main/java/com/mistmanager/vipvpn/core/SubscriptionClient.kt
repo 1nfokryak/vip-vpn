@@ -12,7 +12,7 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 object SubscriptionClient {
-    const val USER_AGENT = "VIP-VPN/1.3.1"
+    const val USER_AGENT = "VIP-VPN/1.3.2"
     const val MAX_RESPONSE_BYTES = 1024 * 1024
     const val TIMEOUT_MS = 15_000
     const val MAX_REDIRECTS = 3

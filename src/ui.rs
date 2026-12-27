@@ -662,14 +662,15 @@ impl Drop for Lock {
 }
 pub fn run() -> Result<()> {
     unsafe {
-        crate::update::cleanup_old();
         DPI.set(GetDpiForSystem().max(96) as i32).ok();
         let arg = std::env::args_os().nth(1);
         let elevated = arg.as_ref().is_some_and(|s| s == "--start-tun") && admin();
+        let relaunch =
+            arg.as_ref().is_some_and(|s| s == "--relaunch") || crate::update::has_pending_old();
         let lock = CreateMutexW(null(), 0, wide("Local\\Mistmanager.VIP.VPN.v1").as_ptr());
         ensure!(!lock.is_null(), "Не удалось открыть блокировку приложения.");
         if !matches!(
-            WaitForSingleObject(lock, if elevated { 5000 } else { 0 }),
+            WaitForSingleObject(lock, if elevated || relaunch { 10_000 } else { 0 }),
             WAIT_OBJECT_0 | WAIT_ABANDONED
         ) {
             let existing = FindWindowW(wide(CLASS).as_ptr(), null());
@@ -682,9 +683,10 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
         let _lock = Lock(lock);
+        crate::update::cleanup_old();
         crate::proxy::restore()?;
         let state = State::load()?;
-        let pending_bundle = if elevated {
+        let pending_bundle = if elevated || relaunch {
             None
         } else if let Some(p) = arg.as_ref().map(PathBuf::from).filter(|p| p.is_file()) {
             Some(p)

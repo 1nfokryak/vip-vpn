@@ -111,14 +111,31 @@ fn strip_leading_v(tag: &str) -> &str {
         .unwrap_or(tag)
 }
 
+pub fn has_pending_old() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|current| backup_path(&current).exists())
+}
+
 pub fn cleanup_old() {
     let Ok(current) = std::env::current_exe() else {
         return;
     };
     let backup = backup_path(&current);
-    if backup.exists() {
-        let _ = fs::remove_file(backup);
+    if !backup.exists() {
+        return;
     }
+    if fs::remove_file(&backup).is_ok() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(150));
+            if !backup.exists() || fs::remove_file(&backup).is_ok() {
+                break;
+            }
+        }
+    });
 }
 
 pub fn parse_version(tag: &str) -> Option<(u32, u32, u32)> {
@@ -402,12 +419,32 @@ fn swap_files(current: &Path, staged: &Path) -> Result<PathBuf> {
     Ok(backup)
 }
 
+fn is_retryable_spawn_error(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32) | Some(5) | Some(33))
+        || err.kind() == io::ErrorKind::PermissionDenied
+}
+
+fn spawn_with_retry(current: &Path) -> io::Result<std::process::Child> {
+    let mut last_err = None;
+    for attempt in 0..16 {
+        match Command::new(current).arg("--relaunch").spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if attempt < 15 && is_retryable_spawn_error(&err) => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("spawn failed")))
+}
+
 pub fn swap_and_relaunch(staged: &Path) -> Result<()> {
     let current =
         std::env::current_exe().context("Не удалось определить путь к текущему файлу VIP VPN")?;
     let backup = swap_files(&current, staged)?;
 
-    if let Err(err) = Command::new(&current).spawn() {
+    if let Err(err) = spawn_with_retry(&current) {
         if fs::rename(&current, staged).is_err() {
             let _ = fs::remove_file(&current);
         }
@@ -542,5 +579,21 @@ mod tests {
         assert!(!backup.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retryable_spawn_error_classification() {
+        assert!(is_retryable_spawn_error(&io::Error::from_raw_os_error(32)));
+        assert!(is_retryable_spawn_error(&io::Error::from_raw_os_error(5)));
+        assert!(is_retryable_spawn_error(&io::Error::from_raw_os_error(33)));
+        assert!(is_retryable_spawn_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "busy"
+        )));
+        assert!(!is_retryable_spawn_error(&io::Error::from_raw_os_error(2)));
+        assert!(!is_retryable_spawn_error(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing"
+        )));
     }
 }

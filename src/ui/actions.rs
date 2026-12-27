@@ -881,12 +881,12 @@ impl App {
                                 DestroyWindow(self.hwnd);
                             },
                             Err(err) => {
-                                self.warn(&format!("Не удалось установить обновление: {err}"));
+                                self.warn(&format!("Не удалось установить обновление: {err:#}"));
                             }
                         }
                         return;
                     }
-                    Err(err) => self.warn(&format!("Ошибка загрузки обновления: {err}")),
+                    Err(err) => self.warn(&format!("Ошибка загрузки обновления: {err:#}")),
                 }
             }
         }

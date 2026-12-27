@@ -42,8 +42,8 @@ android {
         applicationId = "com.mistmanager.vipvpn"
         minSdk = 24
         targetSdk = 35
-        versionCode = 131
-        versionName = "1.3.1"
+        versionCode = 132
+        versionName = "1.3.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
