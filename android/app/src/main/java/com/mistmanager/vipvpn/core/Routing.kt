@@ -522,7 +522,7 @@ data class RoutingPolicy(
                     add(JsonPrimitive("http"))
                     add(JsonPrimitive("tls"))
                 })
-                put("timeout", "60ms")
+                put("timeout", "150ms")
             })
             if (!(blockQuic && default == RoutePath.Vpn && !hasDirectDomains)) {
                 out.add(buildJsonObject {
@@ -534,7 +534,7 @@ data class RoutingPolicy(
                     put("port", 443)
                     put("action", "sniff")
                     put("sniffer", buildJsonArray { add(JsonPrimitive("quic")) })
-                    put("timeout", "60ms")
+                    put("timeout", "150ms")
                 })
             }
         }

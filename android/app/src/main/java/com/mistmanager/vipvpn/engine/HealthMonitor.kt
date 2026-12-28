@@ -2,12 +2,8 @@ package com.mistmanager.vipvpn.engine
 
 import android.os.SystemClock
 import com.mistmanager.vipvpn.core.Settings
-import java.security.SecureRandom
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 
 sealed interface HealthEvent {
     data class Latency(val ms: Long) : HealthEvent
@@ -75,58 +71,6 @@ class PendingProbe internal constructor(
     }
 }
 
-class TrafficPulse(
-    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
-) {
-    private val lastDown = AtomicLong(-1L)
-    private val lastUp = AtomicLong(-1L)
-    private val lastRxMs = AtomicLong(-1L)
-    private val hasSample = AtomicBoolean(false)
-    private val stallTicks = AtomicInteger(0)
-
-    fun record(down: Long, up: Long) {
-        val prevDown = lastDown.getAndSet(down)
-        val prevUp = lastUp.getAndSet(up)
-        val now = clockMs()
-        if (prevDown < 0L || prevUp < 0L) {
-            if (down >= 128L) {
-                lastRxMs.set(now)
-            }
-            hasSample.set(true)
-            return
-        }
-        val dDown = down - prevDown
-        val dUp = up - prevUp
-        if (dDown < 0L || dUp < 0L) {
-            // Счётчики сброшены (например, после переподключения).
-            stallTicks.set(0)
-            if (down >= 128L) lastRxMs.set(now)
-        } else if (dDown >= 128L) {
-            lastRxMs.set(now)
-            stallTicks.set(0)
-        } else if (dUp >= 256L && dDown == 0L) {
-            stallTicks.updateAndGet { (it + 1).coerceAtMost(Int.MAX_VALUE / 2) }
-        } else {
-            stallTicks.set(0)
-        }
-        hasSample.set(true)
-    }
-
-    fun hadRecentRx(withinMs: Long): Boolean {
-        if (!hasSample.get()) return false
-        val rxAt = lastRxMs.get()
-        if (rxAt < 0L) return false
-        val elapsed = (clockMs() - rxAt).coerceAtLeast(0L)
-        return elapsed <= withinMs
-    }
-
-    fun isStalled(): Boolean = stallTicks.get() >= 2
-
-    fun clearStall() {
-        stallTicks.set(0)
-    }
-}
-
 class HealthMonitor(
     private val api: ClashApiClient,
     private val plan: ConnectionPlan,
@@ -136,20 +80,10 @@ class HealthMonitor(
     private val isCancelled: () -> Boolean,
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val isScreenInteractive: () -> Boolean = { true },
-    private val idleIntervalMs: () -> Long = { randomIdleIntervalMs() },
     private val onEvent: (HealthEvent) -> Unit,
 ) {
-    private data class StuckFlow(
-        val firstSeenMs: Long,
-        val upload: Long,
-        val download: Long,
-    )
-
     @Volatile
     private var nextCheckMs: Long = clockMs() + REGULAR_INTERVAL_MS
-
-    @Volatile
-    private var pulse: TrafficPulse? = null
     private var failures: Int = 0
     private var apiFailures: Int = 0
     private var slow: Boolean = false
@@ -157,24 +91,10 @@ class HealthMonitor(
     private val splitDns: Boolean = tun && plan.separateDns(settings)
     private var dnsActive: Boolean = false
     private var dnsCheckAtMs: Long? = null
-    private var lastStallTriggerMs: Long = Long.MIN_VALUE / 2
-    private var nextFreezeScanMs: Long = clockMs()
-    private val seenFlows = HashMap<String, StuckFlow>()
 
     internal val isDnsActive: Boolean get() = dnsActive
 
-    fun setPulse(pulse: TrafficPulse) {
-        this.pulse = pulse
-    }
-
-    fun nextDelayMs(): Long {
-        val now = clockMs()
-        val p = pulse
-        if (p != null && p.isStalled() && now - lastStallTriggerMs >= STALL_COOLDOWN_MS) {
-            return 0L
-        }
-        return (nextCheckMs - now).coerceAtLeast(0L)
-    }
+    fun nextDelayMs(): Long = (nextCheckMs - clockMs()).coerceAtLeast(0L)
 
     fun scheduleImmediateCheck() {
         nextCheckMs = clockMs()
@@ -183,7 +103,7 @@ class HealthMonitor(
     // Зависание проверяем отдельно от статистики. При доступном HTTPS
     // или живом API ядра оставляем процесс и все соединения на месте.
     internal fun checkApi() {
-        if (failures < 1 || isCancelled() || api.ready(ports.apiPort, ports.apiSecret)) {
+        if (failures < 2 || isCancelled() || api.ready(ports.apiPort, ports.apiSecret)) {
             apiFailures = 0
         } else {
             apiFailures = (apiFailures + 1).coerceAtMost(Int.MAX_VALUE / 2)
@@ -242,69 +162,6 @@ class HealthMonitor(
                 dnsCheckAtMs = clockMs() + COOLDOWN_MS
             }
         }
-    }
-
-    private fun clampToDueDns(targetMs: Long): Long {
-        val due = dnsCheckAtMs
-        return if (due != null && due < targetMs) due else targetMs
-    }
-
-    private fun runDueDns(current: Int, now: Long) {
-        val dueDns = dnsCheckAtMs ?: return
-        if (now < dueDns) return
-        if (dnsActive) {
-            verifyDns(true)
-        } else {
-            checkInitialDns(current)
-        }
-    }
-
-    private fun scanFrozenFlows(current: Int, now: Long): Pair<Int, Long>? {
-        val p = pulse ?: return null
-        if (failures != 0 || now < nextFreezeScanMs) return null
-        if (!p.hadRecentRx(RECENT_RX_WINDOW_MS) && !p.isStalled()) return null
-        nextFreezeScanMs = now + FREEZE_SCAN_INTERVAL_MS
-
-        val flows = api.tcpVipConnections(ports.apiPort, ports.apiSecret)
-        val activeIds = HashSet<String>(flows.size)
-        val stuckIds = ArrayList<String>()
-
-        for ((id, upload, download) in flows) {
-            activeIds.add(id)
-            if (upload >= FREEZE_MIN_UPLOAD_BYTES && download in FREEZE_MIN_BYTES..FREEZE_MAX_BYTES) {
-                val prev = seenFlows[id]
-                val flow = if (prev != null && prev.download == download) {
-                    prev
-                } else {
-                    StuckFlow(firstSeenMs = now, upload = upload, download = download).also {
-                        seenFlows[id] = it
-                    }
-                }
-                val age = now - flow.firstSeenMs
-                if (age >= FREEZE_MIN_AGE_MS && age < FREEZE_MAX_AGE_MS) {
-                    stuckIds.add(id)
-                }
-            } else {
-                seenFlows.remove(id)
-            }
-        }
-        seenFlows.keys.retainAll(activeIds)
-
-        if (stuckIds.size >= FREEZE_MIN_FLOWS) {
-            onEvent(HealthEvent.Alert("Обнаружено зависание TCP-потоков (16 КБ). Попытка переключения канала…"))
-            stuckIds.forEach { seenFlows.remove(it) }
-            val switched = candidate(current, null, null)
-            stuckIds.forEach { id ->
-                runCatching { api.closeConnection(ports.apiPort, ports.apiSecret, id) }
-            }
-            if (switched != null) {
-                compareAfterMs = now + COOLDOWN_MS
-                onEvent(HealthEvent.Switched(switched.first, switched.second, plan.links[switched.first]))
-                nextCheckMs = clampToDueDns(clockMs() + idleIntervalMs())
-                return switched
-            }
-        }
-        return null
     }
 
     private fun startProbe(link: PlanLink, timeoutMs: Int): PendingProbe {
@@ -394,37 +251,8 @@ class HealthMonitor(
      */
     fun poll(current: Int, force: Boolean = false): Pair<Int, Long>? {
         val now = clockMs()
-        val p = pulse
-        var stallTriggered = false
-        if (p != null && p.isStalled() && now - lastStallTriggerMs >= STALL_COOLDOWN_MS) {
-            stallTriggered = true
-            lastStallTriggerMs = now
-            p.clearStall()
-        }
-
-        if (!force && !stallTriggered && now < nextCheckMs) {
-            if (!isCancelled()) {
-                scanFrozenFlows(current, now)?.let { return it }
-            }
-            return null
-        }
+        if (!force && now < nextCheckMs) return null
         if (isCancelled()) return null
-
-        // Пассивная проверка зависания TCP-потоков (16 КБ) при активном трафике.
-        scanFrozenFlows(current, now)?.let { return it }
-
-        // Не нагружаем канал лишними пробами, если недавно шёл реальный входящий трафик.
-        if (!force &&
-            failures == 0 &&
-            !slow &&
-            !stallTriggered &&
-            p != null &&
-            p.hadRecentRx(RECENT_RX_WINDOW_MS)
-        ) {
-            runDueDns(current, now)
-            nextCheckMs = clampToDueDns(now + STEALTH_SKIP_INTERVAL_MS)
-            return null
-        }
 
         val onPrimaryGrpc = plan.isPrimaryGrpcIndex(current)
         val timeoutMs = if (onPrimaryGrpc) ClashApiClient.FAST_GRPC_TIMEOUT_MS else ClashApiClient.DEFAULT_PROBE_TIMEOUT_MS
@@ -478,8 +306,13 @@ class HealthMonitor(
                 slow = isSlow
             }
 
-            if (online == null) {
-                runDueDns(current, afterProbeMs)
+            val dueDns = dnsCheckAtMs
+            if (online == null && dueDns != null && afterProbeMs >= dueDns) {
+                if (dnsActive) {
+                    verifyDns(true)
+                } else {
+                    checkInitialDns(current)
+                }
             }
         } else {
             slow = false
@@ -505,13 +338,13 @@ class HealthMonitor(
         val intervalMs = when {
             failures == 0 && slow -> CONFIRM_INTERVAL_MS
             failures == 0 && !isScreenInteractive() -> SCREEN_OFF_INTERVAL_MS
-            failures == 0 -> idleIntervalMs()
+            failures == 0 -> REGULAR_INTERVAL_MS
             failures == 1 -> CONFIRM_INTERVAL_MS
             failures == 2 -> 10_000L
             failures == 3 -> 20_000L
             else -> 30_000L
         }
-        nextCheckMs = clampToDueDns(clockMs() + intervalMs)
+        nextCheckMs = clockMs() + intervalMs
         return online
     }
 
@@ -522,24 +355,6 @@ class HealthMonitor(
         const val CONFIRM_INTERVAL_MS = 3_000L
         const val COOLDOWN_MS = 60_000L
         const val SLOW_MS = 1_200L
-        const val IDLE_INTERVAL_MIN_MS = 18_000L
-        const val IDLE_INTERVAL_MAX_MS = 32_000L
-        const val STEALTH_SKIP_INTERVAL_MS = 5_000L
-        const val RECENT_RX_WINDOW_MS = 30_000L
-        const val STALL_COOLDOWN_MS = 10_000L
-        const val FREEZE_SCAN_INTERVAL_MS = 4_000L
-        const val FREEZE_MIN_UPLOAD_BYTES = 200L
-        const val FREEZE_MIN_BYTES = 10_240L
-        const val FREEZE_MAX_BYTES = 26_624L
-        const val FREEZE_MIN_AGE_MS = 3_000L
-        const val FREEZE_MAX_AGE_MS = 30_000L
-        const val FREEZE_MIN_FLOWS = 2
-        private val idleRandom = SecureRandom()
-
-        fun randomIdleIntervalMs(): Long {
-            val span = (IDLE_INTERVAL_MAX_MS - IDLE_INTERVAL_MIN_MS + 1L).toInt()
-            return IDLE_INTERVAL_MIN_MS + idleRandom.nextInt(span).toLong()
-        }
 
         fun worthSwitching(oldMs: Long, newMs: Long): Boolean =
             newMs < SLOW_MS && newMs <= oldMs / 2

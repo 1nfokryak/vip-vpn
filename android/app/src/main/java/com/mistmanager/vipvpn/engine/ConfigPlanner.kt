@@ -35,13 +35,14 @@ class ConnectionPlan(
      * вложенным селектором vip-primary без прерывания соединений.
      */
     fun primaryGrpcPair(): Boolean =
-        links.size >= 2 && (0..1).all { idx ->
-            val link = links[idx]
-            !link.reserve &&
-                link.outbound.nestedString("transport", "type") == "grpc" &&
-                link.outbound.nestedBoolean("tls", "enabled") == true &&
-                link.outbound.nestedBoolean("tls", "insecure") != true
-        }
+        bridgeOutbound == null &&
+            links.size >= 2 && (0..1).all { idx ->
+                val link = links[idx]
+                !link.reserve &&
+                    link.outbound.nestedString("transport", "type") == "grpc" &&
+                    link.outbound.nestedBoolean("tls", "enabled") == true &&
+                    link.outbound.nestedBoolean("tls", "insecure") != true
+            }
 
     fun hasNestedPrimary(): Boolean = primaryGrpcPair() && links.size > 2
 
@@ -59,7 +60,6 @@ class ConnectionPlan(
 
     companion object {
         const val NOTE_REALITY_UTLS_RETRY = "Подключено с резервным профилем uTLS для REALITY."
-        const val NOTE_REALITY_GRPC_RETRY = "Подключено через резервный канал gRPC."
         const val NOTE_TLS_RECORD_FRAGMENT = "Установлено соединение с разделением записей TLS."
         const val NOTE_DNS_FALLBACK_RETRY = "Подключено через резервный DNS (direct-dns)."
         const val NOTE_BRIDGE_ROUTE = "Подключено через мост."
@@ -69,15 +69,6 @@ class ConnectionPlan(
                 link.outbound.nestedString("transport", "type") in setOf("grpc", "http") &&
                 link.outbound.nestedBoolean("tls", "enabled") == true &&
                 link.outbound.nestedBoolean("tls", "insecure") != true
-
-        private fun applyProxyDialerOpts(outbound: JsonObject): JsonObject {
-            if (outbound.stringField("type") == "wireguard") return outbound
-            return outbound
-                .withField("connect_timeout", JsonPrimitive("5s"))
-                .withField("tcp_keep_alive", JsonPrimitive("30s"))
-                .withField("tcp_keep_alive_interval", JsonPrimitive("10s"))
-                .withField("udp_fragment", JsonPrimitive(true))
-        }
 
         fun build(
             primary: Endpoint,
@@ -102,14 +93,14 @@ class ConnectionPlan(
                         tls.withField("min_version", JsonPrimitive("1.2"))
                     }
                 }
-                applyProxyDialerOpts(out)
+                out
             }
 
             val entries = listOf(false to primary, true to reserve)
 
             for ((isReserve, endpoint) in entries) {
                 if (endpoint == null) continue
-                var baseOutbound = applyProxyDialerOpts(endpoint.outbound)
+                var baseOutbound = endpoint.outbound
 
                 // До установки первого соединения требуется только адрес VPN-сервера.
                 // Разрешение назначения и DNS-клиентов не должны попасть в bootstrap.
@@ -176,25 +167,18 @@ class ConnectionPlan(
                         if (canTlsRetry) {
                             if (attemptOutbound.nestedBoolean("tls", "reality", "enabled") == true) {
                                 // REALITY в 1.14.11 не использует обёртку record_fragment.
-                                // Для gRPC оставляем fingerprint прежним, чтобы избежать
-                                // конфликта chrome+firefox между параллельными каналами.
-                                if (attemptOutbound.nestedString("transport", "type") == "grpc") {
-                                    retryNote = NOTE_REALITY_GRPC_RETRY
-                                } else {
-                                    val currentFp = attemptOutbound.nestedString("tls", "utls", "fingerprint")
-                                    val nextFp = if (currentFp == "firefox") "chrome" else "firefox"
-                                    attemptOutbound = attemptOutbound.updateObject("tls") { tls ->
-                                        tls.updateObject("utls") { utls ->
-                                            utls.withField("fingerprint", JsonPrimitive(nextFp))
-                                        }
+                                // Сохраняем ключи, SNI, short ID, поток и проверку сервера.
+                                val currentFp = attemptOutbound.nestedString("tls", "utls", "fingerprint")
+                                val nextFp = if (currentFp == "firefox") "chrome" else "firefox"
+                                attemptOutbound = attemptOutbound.updateObject("tls") { tls ->
+                                    tls.updateObject("utls") { utls ->
+                                        utls.withField("fingerprint", JsonPrimitive(nextFp))
                                     }
-                                    retryNote = NOTE_REALITY_UTLS_RETRY
                                 }
+                                retryNote = NOTE_REALITY_UTLS_RETRY
                             } else {
                                 attemptOutbound = attemptOutbound.updateObject("tls") { tls ->
                                     tls.withField("record_fragment", JsonPrimitive(true))
-                                        .withField("fragment", JsonPrimitive(true))
-                                        .withField("fragment_fallback_delay", JsonPrimitive("500ms"))
                                 }
                                 retryNote = NOTE_TLS_RECORD_FRAGMENT
                             }
@@ -475,8 +459,6 @@ object ConfigPlanner {
             put("type", "direct")
             put("tag", "direct")
             put("domain_resolver", "direct-dns")
-            put("connect_timeout", "5s")
-            put("udp_fragment", true)
         })
 
         val bootstrap = dnsServer(settings.dns, "bootstrap", settings.secureDns, useUtls = true)
@@ -613,7 +595,7 @@ object ConfigPlanner {
                 put("final", "via-vip")
                 put("strategy", "ipv4_only")
                 put("reverse_mapping", tun && hasDomainRules)
-                put("cache_capacity", 8192)
+                put("cache_capacity", 4096)
                 put("optimistic", buildJsonObject {
                     put("enabled", true)
                     put("timeout", "1h")

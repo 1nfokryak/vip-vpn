@@ -253,12 +253,11 @@ impl App {
         self.invalidate_dialog();
         self.update_tray();
         let (s, r) = mpsc::channel();
-        // Не освобождаем блокировку экземпляра заранее: это происходит строго
-        // после всех проверок файла/подписи прямо перед запуском новой версии.
+        // Освобождаем Win32-мьютекс строго в главном потоке (владельце),
+        // чтобы ReleaseMutex не завершался с ERROR_NOT_OWNER в фоновом потоке.
+        super::release_instance_lock();
         std::thread::spawn(move || {
-            let res = crate::update::swap_and_relaunch_with(&staged, || {
-                super::release_instance_lock();
-            });
+            let res = crate::update::swap_and_relaunch_with(&staged, || {});
             let msg = match res {
                 Ok(()) => Ok(()),
                 Err(err) => Err((format!("{err:#}"), Some(staged))),
@@ -870,6 +869,7 @@ impl App {
         e.check_security(settings.strict)?;
         self.testing = test;
         self.active_direct = settings.routes.default == crate::routing::Path::Direct;
+        self.active_reserve = false;
         self.active_server = None;
         self.app_proxy = None;
         self.online = false;
@@ -1315,6 +1315,7 @@ impl App {
                 if msg.starts_with("Переподключение") {
                     self.online = false;
                     self.degraded = false;
+                    self.active_reserve = false;
                     self.active_server = None;
                     self.app_proxy = None;
                     self.traffic = Traffic::default();
@@ -1329,11 +1330,25 @@ impl App {
                     self.delays.insert(i, ms);
                     self.refresh_active_row();
                 }
+                if self.degraded {
+                    self.degraded = false;
+                    self.status = if self.active_reserve {
+                        "На резерве"
+                    } else if self.active_direct {
+                        "VPN по списку"
+                    } else {
+                        "Подключено"
+                    }
+                    .to_owned();
+                    self.update_tray();
+                    self.invalidate();
+                }
                 return;
             }
             Event::Online { ms, reserve, retry } => {
                 self.online = true;
                 self.degraded = false;
+                self.active_reserve = reserve;
                 let i = if reserve {
                     self.state.reserve_index().unwrap_or(self.state.selected)
                 } else {
@@ -1363,15 +1378,10 @@ impl App {
                 }
                 self.refresh(LIST);
             }
-            Event::Traffic(down, up) => {
-                self.traffic.update(down, up);
-                if self.page == Page::Log && !self.tray {
-                    self.invalidate_dialog();
-                }
-                return;
-            }
+            Event::Traffic(_, _) => return,
             Event::Notice(msg) => {
                 self.log(&msg);
+                return;
             }
             Event::Alert(err) => {
                 if let Some(i) = self.active_server {
@@ -1397,6 +1407,7 @@ impl App {
                 self.worker.take();
                 self.app_proxy = None;
                 self.active_server = None;
+                self.active_reserve = false;
                 self.online = false;
                 self.degraded = false;
                 self.status = if error.is_some() {

@@ -218,7 +218,6 @@ class HealthMonitorTest {
             tun = false,
             isCancelled = { false },
             clockMs = { fakeNow },
-            idleIntervalMs = { HealthMonitor.REGULAR_INTERVAL_MS },
             onEvent = { events.add(it) },
         )
 
@@ -346,16 +345,18 @@ class HealthMonitorTest {
             isCancelled = { false },
             clockMs = { fakeNow },
             isScreenInteractive = { interactive },
-            idleIntervalMs = { HealthMonitor.REGULAR_INTERVAL_MS },
             onEvent = {},
         )
         assertFalse(monitor.unresponsive())
-        // Failures >= 1 + unreachable API twice -> unresponsive()
+        // Failures >= 2 + unreachable API twice -> unresponsive()
         fakeNow = HealthMonitor.REGULAR_INTERVAL_MS
-        monitor.poll(0) // failure 1 -> apiFailures = 1
+        monitor.poll(0) // failure 1 -> checkApi resets apiFailures = 0
         assertFalse(monitor.unresponsive())
         fakeNow += HealthMonitor.CONFIRM_INTERVAL_MS
-        monitor.poll(0) // failure 2 -> apiFailures = 2
+        monitor.poll(0) // failure 2 -> apiFailures = 1
+        assertFalse(monitor.unresponsive())
+        fakeNow += 10_000L
+        monitor.poll(0) // failure 3 -> apiFailures = 2
         assertTrue(monitor.unresponsive())
 
         // Schedule immediate check wakes immediately
@@ -444,7 +445,6 @@ class HealthMonitorTest {
                 isCancelled = { false },
                 clockMs = { fakeNow },
                 isScreenInteractive = { interactive },
-                idleIntervalMs = { HealthMonitor.REGULAR_INTERVAL_MS },
                 onEvent = {},
             )
 
@@ -697,43 +697,6 @@ class HealthMonitorTest {
     }
 
     @Test
-    fun trafficPulseTracksRxTriggersStallAfterTwoTxTicksAndClears() {
-        var fakeNow = 0L
-        val pulse = TrafficPulse(clockMs = { fakeNow })
-
-        assertFalse(pulse.hadRecentRx(5_000L))
-        assertFalse(pulse.isStalled())
-
-        pulse.record(down = 200L, up = 0L)
-        assertTrue(pulse.hadRecentRx(5_000L))
-        assertFalse(pulse.isStalled())
-
-        // Два тика только с отправкой (>= 256 байт up, 0 down) включают признак зависания.
-        fakeNow = 1_000L
-        pulse.record(down = 200L, up = 256L)
-        assertFalse(pulse.isStalled())
-        fakeNow = 2_000L
-        pulse.record(down = 200L, up = 512L)
-        assertTrue(pulse.isStalled())
-
-        pulse.clearStall()
-        assertFalse(pulse.isStalled())
-
-        // Повторное зависание сбрасывается при получении входящих байт (RX >= 128).
-        fakeNow = 3_000L
-        pulse.record(down = 200L, up = 768L)
-        assertFalse(pulse.isStalled())
-        fakeNow = 4_000L
-        pulse.record(down = 200L, up = 1024L)
-        assertTrue(pulse.isStalled())
-
-        fakeNow = 5_000L
-        pulse.record(down = 328L, up = 1024L)
-        assertFalse(pulse.isStalled())
-        assertTrue(pulse.hadRecentRx(1_000L))
-    }
-
-    @Test
     fun verifyDnsFailureReschedulesCheckSoInteractiveIsNotPermanentlyDisabled() {
         val dnsCalls = java.util.concurrent.atomic.AtomicInteger(0)
         val dnsSelectBodies = CopyOnWriteArrayList<String>()
@@ -855,93 +818,6 @@ class HealthMonitorTest {
             proxyServer.close()
             apiThread.join(2_000)
             proxyThread.join(2_000)
-        }
-    }
-
-    @Test
-    fun defaultIdleIntervalIsWithinJitterRange() {
-        repeat(64) {
-            val interval = HealthMonitor.randomIdleIntervalMs()
-            assertTrue(
-                "Expected interval in 18_000..32_000, got $interval",
-                interval in 18_000L..32_000L,
-            )
-        }
-
-        val proxyServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
-        val apiServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
-        val running = AtomicBoolean(true)
-
-        val proxyThread = thread(isDaemon = true) {
-            while (running.get()) {
-                val sock = try { proxyServer.accept() } catch (_: Exception) { break }
-                sock.use { s ->
-                    val r = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.US_ASCII))
-                    while (true) {
-                        val line = r.readLine() ?: return@use
-                        if (line.isEmpty()) break
-                    }
-                    s.getOutputStream().write(
-                        "HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII),
-                    )
-                    s.getOutputStream().flush()
-                    while (true) {
-                        val line = r.readLine() ?: return@use
-                        if (line.isEmpty()) break
-                    }
-                    s.getOutputStream().write(
-                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .toByteArray(Charsets.US_ASCII),
-                    )
-                    s.getOutputStream().flush()
-                }
-            }
-        }
-        val apiThread = thread(isDaemon = true) {
-            while (running.get()) {
-                val sock = try { apiServer.accept() } catch (_: Exception) { break }
-                sock.use { s ->
-                    val r = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.US_ASCII))
-                    while (true) {
-                        val line = r.readLine() ?: return@use
-                        if (line.isEmpty()) break
-                    }
-                    val body = """{"version":"sing-box 1.14.11"}"""
-                    s.getOutputStream().write(
-                        "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
-                            .toByteArray(Charsets.US_ASCII),
-                    )
-                    s.getOutputStream().flush()
-                }
-            }
-        }
-
-        try {
-            val api = ClashApiClient(
-                sslSocketFactory = PassthroughSslSocketFactory,
-                hostnameVerifier = HostnameVerifier { _, _ -> true },
-            )
-            val link0 = PlanLink("link-0", reserve = false, retryNote = null, outbound = JsonObject(emptyMap()))
-            val monitor = HealthMonitor(
-                api = api,
-                plan = ConnectionPlan(listOf(link0)),
-                settings = Settings(),
-                ports = EnginePorts(20808, proxyServer.localPort, apiServer.localPort, "sec", "tok"),
-                tun = false,
-                isCancelled = { false },
-                clockMs = { 10_000L },
-                isScreenInteractive = { true },
-                onEvent = {},
-            )
-            monitor.poll(0, force = true)
-            val delay = monitor.nextDelayMs()
-            assertTrue("Expected default idle delay in 18_000..32_000, got $delay", delay in 18_000L..32_000L)
-        } finally {
-            running.set(false)
-            proxyServer.close()
-            apiServer.close()
-            proxyThread.join(2_000)
-            apiThread.join(2_000)
         }
     }
 

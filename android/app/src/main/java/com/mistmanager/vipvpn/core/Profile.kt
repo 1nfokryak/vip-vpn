@@ -985,7 +985,7 @@ object ProfileParser {
                 ob["type"] = JsonPrimitive("vless")
                 ob["uuid"] = JsonPrimitive(parseUuid(user))
                 ob["flow"] = JsonPrimitive(flow.removeSuffix("-udp443"))
-                val packetEncoding = p.get("packetencoding")
+                val packetEncoding = p.get("packetencoding").lowercase(Locale.ROOT)
                 if (packetEncoding.isNotEmpty() && packetEncoding != "none") {
                     require(packetEncoding in setOf("packetaddr", "xudp")) {
                         "Неизвестное значение packetEncoding."
@@ -1206,7 +1206,7 @@ object ProfileParser {
             val tls = LinkedHashMap<String, JsonElement>()
             tls["enabled"] = JsonPrimitive(true)
             tls["server_name"] = JsonPrimitive(sni)
-            val fp = p.get("fp")
+            val fp = p.get("fp").lowercase(Locale.ROOT)
             if (fp.isNotEmpty()) {
                 require(fp in UTLS_FINGERPRINTS) {
                     "Неизвестный профиль uTLS (fp)."

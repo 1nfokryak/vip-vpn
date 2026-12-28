@@ -129,9 +129,9 @@ class RoutingPolicyTest {
         assertEquals("reject", v6Reject["action"]!!.jsonPrimitive.content)
 
         assertEquals("sniff", rules[privateIdx + 2]["action"]!!.jsonPrimitive.content)
-        assertEquals("60ms", rules[privateIdx + 2]["timeout"]!!.jsonPrimitive.content)
+        assertEquals("150ms", rules[privateIdx + 2]["timeout"]!!.jsonPrimitive.content)
         assertEquals("sniff", rules[privateIdx + 3]["action"]!!.jsonPrimitive.content)
-        assertEquals("60ms", rules[privateIdx + 3]["timeout"]!!.jsonPrimitive.content)
+        assertEquals("150ms", rules[privateIdx + 3]["timeout"]!!.jsonPrimitive.content)
 
         // tun == false omits ::/0 reject, keeps Network rules before ip_is_private -> direct
         val noTunRules = policy.compile(tun = false, interactiveTag = null, blockQuic = false)

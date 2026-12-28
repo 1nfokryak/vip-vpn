@@ -1,4 +1,4 @@
-# VIP VPN by mistmanager 1.3.7
+# VIP VPN by mistmanager 1.3.8
 
 Клиент для Windows x64 и Android. Версия для Windows написана на Rust с Win32 и использует отдельное ядро sing-box 1.14.11. Клиент для Android написан на Kotlin / Jetpack Compose и использует встроенную библиотеку `libbox.aar`. Для подключения нужен собственный сервер или действующий ключ. Клиент не разворачивает сервер и не выдаёт подписок.
 

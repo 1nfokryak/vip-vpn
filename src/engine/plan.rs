@@ -11,15 +11,6 @@ pub(super) struct Link {
 }
 pub(super) struct Plan(pub Vec<Link>);
 
-fn apply_dialer_tuning(outbound: &mut Value) {
-    if outbound["type"] != "wireguard" {
-        outbound["connect_timeout"] = json!("5s");
-        outbound["tcp_keep_alive"] = json!("30s");
-        outbound["tcp_keep_alive_interval"] = json!("10s");
-        outbound["udp_fragment"] = json!(true);
-    }
-}
-
 impl Plan {
     pub fn new(primary: &Endpoint, reserve: Option<&Endpoint>, settings: &Settings) -> Self {
         Self::new_with_bridge(primary, reserve, None, settings)
@@ -40,7 +31,6 @@ impl Plan {
             if settings.strict && bo["tls"]["enabled"] == true {
                 bo["tls"]["min_version"] = json!("1.2");
             }
-            apply_dialer_tuning(&mut bo);
             bo
         });
         let mut links = vec![];
@@ -57,7 +47,6 @@ impl Plan {
             if settings.strict && outbound["tls"]["enabled"] == true {
                 outbound["tls"]["min_version"] = json!("1.2");
             }
-            apply_dialer_tuning(&mut outbound);
             if !is_reserve {
                 if let Some(bo) = &bridge_out {
                     let mut bridged = outbound.clone();
@@ -100,22 +89,15 @@ impl Plan {
                         if outbound["tls"]["reality"]["enabled"] == true {
                             // REALITY в 1.14.11 не использует обёртку record_fragment.
                             // Сохраняем ключи, SNI, short ID, поток и проверку сервера.
-                            if outbound["transport"]["type"] == "grpc" {
-                                // Не смешиваем chrome и firefox на параллельных потоках gRPC.
-                                Some("Подключено через резервный канал gRPC.")
+                            let fp = &mut outbound["tls"]["utls"]["fingerprint"];
+                            *fp = if *fp == "firefox" {
+                                json!("chrome")
                             } else {
-                                let fp = &mut outbound["tls"]["utls"]["fingerprint"];
-                                *fp = if *fp == "firefox" {
-                                    json!("chrome")
-                                } else {
-                                    json!("firefox")
-                                };
-                                Some("Подключено с резервным профилем uTLS для REALITY.")
-                            }
+                                json!("firefox")
+                            };
+                            Some("Подключено с резервным профилем uTLS для REALITY.")
                         } else {
                             outbound["tls"]["record_fragment"] = json!(true);
-                            outbound["tls"]["fragment"] = json!(true);
-                            outbound["tls"]["fragment_fallback_delay"] = json!("500ms");
                             Some("Установлено соединение с разделением записей TLS.")
                         }
                     } else {
@@ -327,13 +309,7 @@ impl Control {
             servers.push(json!({"type":"selector","tag":"vip","outbounds":tags,
                 "default":tags[default_index],"interrupt_exist_connections":!plan.primary_grpc_pair()}));
         }
-        servers.push(json!({
-            "type":"direct",
-            "tag":"direct",
-            "domain_resolver":"direct-dns",
-            "connect_timeout":"5s",
-            "udp_fragment":true
-        }));
+        servers.push(json!({"type":"direct","tag":"direct","domain_resolver":"direct-dns"}));
         if let Some(group) = interactive {
             // Игровой UDP и DoH не ждут повторных передач веб-загрузок.
             // Тот же сервер, TLS и ключ. Ни один выход не ведёт в direct.
@@ -415,7 +391,7 @@ impl Control {
             "dns":{"servers":dns_servers,
                 "rules":dns_rules,
                 "final":"via-vip","strategy":"ipv4_only","reverse_mapping":tun && domains,
-                "cache_capacity":8192,"optimistic":{"enabled":true,"timeout":"1h"},"timeout":"6s"}
+                "cache_capacity":4096,"optimistic":{"enabled":true,"timeout":"1h"},"timeout":"6s"}
         })
     }
 
@@ -615,14 +591,24 @@ mod tests {
         assert_eq!(plan.0.len(), 3);
         assert_eq!(plan.0[0].outbound["detour"], "bridge-out");
         assert_eq!(plan.0[1].outbound["tls"]["utls"]["fingerprint"], "chrome");
-        assert_eq!(plan.0[2].outbound["tls"]["utls"]["fingerprint"], "chrome");
+        assert_eq!(plan.0[2].outbound["tls"]["utls"]["fingerprint"], "firefox");
+        assert_eq!(
+            plan.0[2].retry,
+            Some("Подключено с резервным профилем uTLS для REALITY.")
+        );
         assert_eq!(
             plan.0[2].outbound["domain_resolver"]["server"],
             "direct-dns"
         );
         let cfg = ctl.config(&plan, &s, true, 0, Some(Path::new("cache.db")));
+        for out in cfg["outbounds"].as_array().unwrap() {
+            assert!(out.get("connect_timeout").is_none());
+            assert!(out.get("udp_fragment").is_none());
+            assert!(out.get("tcp_keep_alive").is_none());
+            assert!(out.get("tcp_keep_alive_interval").is_none());
+        }
         assert_eq!(cfg["experimental"]["cache_file"]["store_dns"], true);
-        assert_eq!(cfg["dns"]["cache_capacity"], 8192);
+        assert_eq!(cfg["dns"]["cache_capacity"], 4096);
         let tun = cfg["inbounds"]
             .as_array()
             .unwrap()
@@ -656,10 +642,9 @@ mod tests {
         let tls = Endpoint::parse("trojan://secret@example.org:443?sni=example.org").unwrap();
         let tls_plan = Plan::new(&tls, None, &s);
         assert_eq!(tls_plan.0[1].outbound["tls"]["record_fragment"], true);
-        assert_eq!(tls_plan.0[1].outbound["tls"]["fragment"], true);
-        assert_eq!(
-            tls_plan.0[1].outbound["tls"]["fragment_fallback_delay"],
-            "500ms"
-        );
+        assert!(tls_plan.0[1].outbound["tls"].get("fragment").is_none());
+        assert!(tls_plan.0[1].outbound["tls"]
+            .get("fragment_fallback_delay")
+            .is_none());
     }
 }

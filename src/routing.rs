@@ -462,7 +462,7 @@ impl Policy {
             };
         // 2. Явные пользовательские частные сети важнее автоправила ip_is_private.
         push_groups(&mut rules, private_ip_groups);
-        // 3. Частные и локальные адреса идут напрямую ДО sniff, чтобы не ждать 60 мс
+        // 3. Частные и локальные адреса идут напрямую ДО sniff, чтобы не ждать 150 мс
         // на LAN-запросах и не дать правилам процессов перехватить локальный трафик.
         rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
         // 4. В TUN явные публичные IPv6-правила, затем блокировка остального IPv6.
@@ -485,11 +485,11 @@ impl Policy {
             };
             rules.push(
                 json!({"ip_cidr":sniff_cidr,"network":"tcp","port":[80,443,8080,8443],
-                "action":"sniff","sniffer":["http","tls"],"timeout":"60ms"}),
+                "action":"sniff","sniffer":["http","tls"],"timeout":"150ms"}),
             );
             if !(block_quic && self.default == Path::Vpn && !has_direct_domains) {
                 rules.push(json!({"ip_cidr":sniff_cidr,"network":"udp","port":443,
-                    "action":"sniff","sniffer":["quic"],"timeout":"60ms"}));
+                    "action":"sniff","sniffer":["quic"],"timeout":"150ms"}));
             }
         }
         // 6. Домены (Exact, затем Domain от самых глубоких) — строго ДО публичных IPv4-правил.
@@ -608,7 +608,7 @@ mod tests {
             .collect();
         // Порядок: port 853 -> vip, частные ip_cidr (узкий vip, широкий direct),
         // ip_is_private -> direct, публичный IPv6 (vip), [::/0 reject],
-        // sniff (60ms, только 0.0.0.0/0 в TUN), домены (=exact vip, sub vip, example direct),
+        // sniff (150ms, только 0.0.0.0/0 в TUN), домены (=exact vip, sub vip, example direct),
         // публичный IPv4 (direct), процессы (path vip, name direct).
         assert_eq!(
             order,
@@ -649,7 +649,7 @@ mod tests {
         assert!(priv_pos < pub_v6_pos);
         assert!(pub_v6_pos < v6_reject_pos);
         assert!(v6_reject_pos < sniff_pos);
-        assert_eq!(rules[sniff_pos]["timeout"], "60ms");
+        assert_eq!(rules[sniff_pos]["timeout"], "150ms");
         assert_eq!(rules[sniff_pos]["ip_cidr"], json!(["0.0.0.0/0"]));
         assert!(domain_pos < pub_v4_pos);
         let split = policy.compile(true, Some("interactive"), false);

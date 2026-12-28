@@ -1050,24 +1050,47 @@ fn run(
         if stopped() {
             return Ok(None);
         }
+        stage("Проверка сервера…");
         let control = Control::new(if test { 0 } else { settings.port })?;
-        let (mut proc, mut current, delay) = if tun {
+        let probe_cache = (!test && !tun).then_some(cache_path.as_deref()).flatten();
+        let mut proc = control.start(
+            &verified.path,
+            &plan,
+            &settings,
+            false,
+            !checked_once,
+            0,
+            probe_cache,
+            cancel,
+        )?;
+        checked_once = true;
+        let (mut current, mut delay) = control.choose(&plan, &settings.probe, 0, false, cancel)?;
+        if stopped() {
+            return Ok(None);
+        }
+        if test {
+            let _ = tx.send(Event::Verified(delay));
+            return Ok(None);
+        }
+        if tun {
+            proc.stop();
             if settings.network_lock && guard.is_none() {
                 *guard = Some(lock::NetworkLock::install_pre_tun(&verified.path)?);
                 stage("Фильтр включён (до TUN)…");
             }
             stage("Запуск TUN…");
-            let proc = control.start(
+            // Повторный sing-box check при запуске TUN пропускаем: ядро само
+            // проверит конфиг при старте и вернёт очищенный stderr при ошибке.
+            proc = control.start(
                 &verified.path,
                 &plan,
                 &settings,
                 true,
-                !checked_once,
-                0,
+                false,
+                current,
                 cache_path.as_deref(),
                 cancel,
             )?;
-            checked_once = true;
             if stopped() {
                 return Ok(None);
             }
@@ -1075,58 +1098,24 @@ fn run(
                 g.attach_tun("VIP-VPN")?;
                 stage("Фильтр включён");
             }
-            stage("Проверка сервера…");
-            let (current, delay) = control.choose(&plan, &settings.probe, 0, false, cancel)?;
-            if stopped() {
-                return Ok(None);
-            }
-            (proc, current, delay)
-        } else {
-            stage("Проверка сервера…");
-            let probe_cache = (!test).then_some(cache_path.as_deref()).flatten();
-            let proc = control.start(
-                &verified.path,
-                &plan,
-                &settings,
-                false,
-                !checked_once,
-                0,
-                probe_cache,
-                cancel,
-            )?;
-            checked_once = true;
-            let (current, delay) = control.choose(&plan, &settings.probe, 0, false, cancel)?;
-            if stopped() {
-                return Ok(None);
-            }
-            if test {
-                let _ = tx.send(Event::Verified(delay));
-                return Ok(None);
-            }
-            if settings.mode == Mode::System && proxy.is_none() {
-                stage("Настройка прокси…");
-                proxy = Some(SystemProxy::start(control.port)?);
-            }
-            (proc, current, delay)
-        };
+            (current, delay) = control.choose(&plan, &settings.probe, current, false, cancel)?;
+        } else if settings.mode == Mode::System && proxy.is_none() {
+            stage("Настройка прокси…");
+            proxy = Some(SystemProxy::start(control.port)?);
+        }
         if !stopped() {
             online(&control, current, delay);
             established.store(true, Ordering::Release);
         }
         let started = Instant::now();
-        let pulse = Arc::new(traffic::TrafficPulse::new());
         let mut monitor = health::Monitor::new(&control, &plan, &settings, tun, tx, cancel);
-        monitor.set_pulse(Arc::clone(&pulse));
         monitor.dns(current);
         thread::scope(|scope| {
             let (done, stop) = mpsc::channel();
             let ctl = &control;
-            let pulse_bg = Arc::clone(&pulse);
             let meter = thread::Builder::new()
                 .name("vip-traffic".into())
-                .spawn_scoped(scope, move || {
-                    ctl.watch_traffic_with_pulse(tx, stop, Some(&pulse_bg))
-                });
+                .spawn_scoped(scope, move || ctl.watch_traffic(tx, stop));
             while !stopped() && proc.running() {
                 if let Some((index, ms)) = monitor.poll(current) {
                     current = index;

@@ -78,7 +78,7 @@ class ConfigPlannerTest {
         val dns = cfg["dns"]!!.jsonObject
         assertEquals("ipv4_only", dns["strategy"]!!.jsonPrimitive.content)
         assertEquals(true, dns["reverse_mapping"]!!.jsonPrimitive.booleanOrNull)
-        assertEquals(8192, dns["cache_capacity"]!!.jsonPrimitive.intOrNull)
+        assertEquals(4096, dns["cache_capacity"]!!.jsonPrimitive.intOrNull)
         assertEquals("6s", dns["timeout"]!!.jsonPrimitive.content)
         val optimistic = dns["optimistic"]!!.jsonObject
         assertEquals(true, optimistic["enabled"]!!.jsonPrimitive.booleanOrNull)
@@ -205,8 +205,8 @@ class ConfigPlannerTest {
         assertNull(first.outbound["tls"]!!.jsonObject["record_fragment"])
         assertEquals(ConnectionPlan.NOTE_TLS_RECORD_FRAGMENT, second.retryNote)
         assertEquals(true, second.outbound["tls"]!!.jsonObject["record_fragment"]!!.jsonPrimitive.booleanOrNull)
-        assertEquals(true, second.outbound["tls"]!!.jsonObject["fragment"]!!.jsonPrimitive.booleanOrNull)
-        assertEquals("500ms", second.outbound["tls"]!!.jsonObject["fragment_fallback_delay"]!!.jsonPrimitive.content)
+        assertNull(second.outbound["tls"]!!.jsonObject["fragment"])
+        assertNull(second.outbound["tls"]!!.jsonObject["fragment_fallback_delay"])
     }
 
     @Test
@@ -224,17 +224,17 @@ class ConfigPlannerTest {
         assertEquals("bootstrap", resolver["server"]!!.jsonPrimitive.content)
         assertEquals("prefer_ipv4", resolver["strategy"]!!.jsonPrimitive.content)
 
-        // gRPC REALITY keeps consistent fingerprint across concurrent channels (no chrome+firefox split-brain)
+        // Fingerprint swapped chrome -> firefox without record_fragment (direct-dns bootstrap fallback preserved)
         assertEquals(
             "chrome",
             plan.links[0].outbound["tls"]!!.jsonObject["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content,
         )
         assertEquals(
-            "chrome",
+            "firefox",
             plan.links[1].outbound["tls"]!!.jsonObject["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content,
         )
         assertNull(plan.links[1].outbound["tls"]!!.jsonObject["record_fragment"])
-        assertEquals(ConnectionPlan.NOTE_REALITY_GRPC_RETRY, plan.links[1].retryNote)
+        assertEquals(ConnectionPlan.NOTE_REALITY_UTLS_RETRY, plan.links[1].retryNote)
         assertEquals(
             "direct-dns",
             plan.links[1].outbound["domain_resolver"]!!.jsonObject["server"]!!.jsonPrimitive.content,
@@ -552,6 +552,9 @@ class ConfigPlannerTest {
         }
         assertNotNull(outbounds["bridge-out"])
         assertEquals("bridge-out", outbounds["link-0"]!!.jsonObject["detour"]!!.jsonPrimitive.content)
+        assertNull(outbounds["link-0"]!!.jsonObject["connect_timeout"])
+        assertNull(outbounds["link-0"]!!.jsonObject["udp_fragment"])
+        assertNull(outbounds["link-0"]!!.jsonObject["tcp_keep_alive"])
         assertNull(outbounds["link-1"]!!.jsonObject["detour"])
 
         val tun = cfg["inbounds"]!!.jsonArray

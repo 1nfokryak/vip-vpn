@@ -10,7 +10,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
@@ -25,7 +24,6 @@ import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
-import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -275,55 +273,6 @@ class ClashApiClient(
     }
 
     /**
-     * Возвращает список активных TCP-соединений через vip или vip-primary:
-     * (id, upload, download).
-     */
-    fun tcpVipConnections(apiPort: Int, secret: String): List<Triple<String, Long, Long>> {
-        val obj = queryApi(apiPort, secret, "/connections", MAX_STATS_RESPONSE_BYTES) ?: return emptyList()
-        val list = obj["connections"] as? JsonArray ?: return emptyList()
-        val out = ArrayList<Triple<String, Long, Long>>(list.size)
-        for (entry in list) {
-            val connObj = entry as? JsonObject ?: continue
-            val id = (connObj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
-            val meta = connObj["metadata"] as? JsonObject ?: continue
-            val network = (meta["network"] as? JsonPrimitive)?.contentOrNull?.lowercase(Locale.ROOT) ?: continue
-            if (network != "tcp") continue
-            val chains = connObj["chains"] as? JsonArray ?: continue
-            val viaVip = chains.any { ch ->
-                val name = (ch as? JsonPrimitive)?.takeIf { it.isString }?.content
-                name == "vip" || name == "vip-primary"
-            }
-            if (!viaVip) continue
-            val upload = (connObj["upload"] as? JsonPrimitive)?.longOrNull ?: 0L
-            val download = (connObj["download"] as? JsonPrimitive)?.longOrNull ?: 0L
-            out.add(Triple(id, upload, download))
-        }
-        return out
-    }
-
-    /**
-     * Закрывает отдельное соединение через DELETE /connections/{id}.
-     */
-    fun closeConnection(apiPort: Int, secret: String, id: String): Boolean {
-        if (!isSafeConnectionId(id)) return false
-        val url = URL("http://127.0.0.1:$apiPort/connections/$id")
-        val conn = (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection)
-        return try {
-            conn.requestMethod = "DELETE"
-            conn.connectTimeout = API_TIMEOUT_MS
-            conn.readTimeout = API_TIMEOUT_MS
-            conn.instanceFollowRedirects = false
-            conn.useCaches = false
-            conn.setRequestProperty("Authorization", "Bearer $secret")
-            conn.responseCode in 200..299
-        } catch (_: Exception) {
-            false
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    /**
      * Подписывается на поток NDJSON /traffic (одна строка в секунду), предварительно
      * запрашивая базовые счётчики из /connections. Не управляет туннелем.
      */
@@ -469,11 +418,6 @@ class ClashApiClient(
         private val probeCancelExecutor = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "vip-probe-cancel").apply { isDaemon = true }
         }
-
-        internal fun isSafeConnectionId(id: String): Boolean =
-            id.isNotEmpty() && id.length <= 128 && id.all { ch ->
-                ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '-' || ch == '_'
-            }
 
         const val PROBE_FAILED_MESSAGE =
             "Через сервер не прошёл запрос HTTPS. Проверьте ключ, доступность сервера и адрес проверки."

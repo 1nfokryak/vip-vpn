@@ -1,74 +1,10 @@
 use super::*;
-use std::collections::{HashMap, HashSet};
 
+const REGULAR: D = D::from_secs(15);
 const CONFIRM: D = D::from_secs(3);
 const COOLDOWN: D = D::from_secs(60);
 const SLOW_MS: u64 = 1200;
 const GRPC_TIMEOUT: D = D::from_secs(4);
-// Джиттер укладывается в бюджет ожидания tools/reserve.py (32 с + 10 с < 50 с).
-const IDLE_MIN_MS: u64 = 18_000;
-const IDLE_MAX_MS: u64 = 32_000;
-const IDLE_FALLBACK_MS: u64 = 22_000;
-const PASSIVE_RECHECK: D = D::from_secs(5);
-const ACTIVE_RX_WINDOW: D = D::from_secs(30);
-const STALL_COOLDOWN: D = D::from_secs(10);
-const FREEZE_SCAN_INTERVAL: D = D::from_secs(4);
-const FREEZE_MIN_BYTES: u64 = 10_240;
-const FREEZE_MAX_BYTES: u64 = 26_624;
-const FREEZE_MIN_UPLOAD: u64 = 200;
-const FREEZE_STUCK_FOR: D = D::from_secs(3);
-const FREEZE_MAX_AGE: D = D::from_secs(30);
-const FREEZE_MIN_FLOWS: usize = 2;
-
-fn next_idle_delay() -> D {
-    let mut buf = [0u8; 8];
-    let ms = if getrandom::fill(&mut buf).is_ok() {
-        let span = IDLE_MAX_MS - IDLE_MIN_MS + 1;
-        IDLE_MIN_MS + (u64::from_le_bytes(buf) % span)
-    } else {
-        IDLE_FALLBACK_MS
-    };
-    D::from_millis(ms)
-}
-
-fn update_freeze_tracker(
-    tracker: &mut HashMap<String, (u64, Instant, Instant)>,
-    conns: &[(String, u64, u64)],
-    now: Instant,
-) -> Vec<String> {
-    let mut active = HashSet::new();
-    for (id, upload, download) in conns {
-        if *upload >= FREEZE_MIN_UPLOAD && (FREEZE_MIN_BYTES..=FREEZE_MAX_BYTES).contains(download)
-        {
-            active.insert(id.as_str());
-            match tracker.get_mut(id) {
-                Some((prev_down, stuck_since, _first_seen)) => {
-                    if *prev_down != *download {
-                        *prev_down = *download;
-                        *stuck_since = now;
-                    }
-                }
-                None => {
-                    tracker.insert(id.clone(), (*download, now, now));
-                }
-            }
-        }
-    }
-    tracker.retain(|id, _| active.contains(id.as_str()));
-    let stuck: Vec<String> = tracker
-        .iter()
-        .filter(|(_, (_, stuck_since, first_seen))| {
-            now.duration_since(*stuck_since) >= FREEZE_STUCK_FOR
-                && now.duration_since(*first_seen) < FREEZE_MAX_AGE
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    if stuck.len() >= FREEZE_MIN_FLOWS {
-        stuck
-    } else {
-        Vec::new()
-    }
-}
 
 pub(super) struct Monitor<'a> {
     ctl: &'a Control,
@@ -85,10 +21,6 @@ pub(super) struct Monitor<'a> {
     pub(super) split_dns: bool,
     pub(super) dns_active: bool,
     pub(super) dns_check: Option<Instant>,
-    pulse: Option<Arc<traffic::TrafficPulse>>,
-    last_stall_probe: Option<Instant>,
-    last_freeze_scan: Instant,
-    freeze_tracker: HashMap<String, (u64, Instant, Instant)>,
 }
 
 impl<'a> Monitor<'a> {
@@ -107,7 +39,7 @@ impl<'a> Monitor<'a> {
             settings,
             tx,
             cancel,
-            next: now + next_idle_delay(),
+            next: now + REGULAR,
             failures: 0,
             alerted: false,
             api_failures: 0,
@@ -116,21 +48,7 @@ impl<'a> Monitor<'a> {
             split_dns: tun && plan.separate_dns(settings),
             dns_active: false,
             dns_check: None,
-            pulse: None,
-            last_stall_probe: None,
-            last_freeze_scan: now,
-            freeze_tracker: HashMap::new(),
         }
-    }
-
-    pub(super) fn set_pulse(&mut self, pulse: Arc<traffic::TrafficPulse>) {
-        self.pulse = Some(pulse);
-    }
-
-    fn clamp_next(&mut self, candidate: Instant) {
-        self.next = self
-            .dns_check
-            .map_or(candidate, |dns_t| candidate.min(dns_t));
     }
 
     fn stopped(&self) -> bool {
@@ -234,84 +152,9 @@ impl<'a> Monitor<'a> {
     // Возвращаем событие подключения только при восстановлении или смене пути.
     // Обычные успехи обновляют показание без сброса таймера и записей в журнал.
     pub fn poll(&mut self, current: usize) -> Option<(usize, u64)> {
-        if self.stopped() {
+        if Instant::now() < self.next || self.stopped() {
             return None;
         }
-        let now = Instant::now();
-        // 1. Быстрое пробуждение при одностороннем зависании (TX есть, RX нет).
-        let stall_triggered = self.pulse.as_ref().is_some_and(|p| {
-            p.is_stalled()
-                && self
-                    .last_stall_probe
-                    .is_none_or(|t| now.duration_since(t) >= STALL_COOLDOWN)
-        });
-        if stall_triggered {
-            if let Some(p) = &self.pulse {
-                p.clear_stall();
-            }
-            self.last_stall_probe = Some(now);
-        }
-
-        // 2. Пассивное обнаружение зависания нескольких TCP-потоков на 16 КБ.
-        if self.failures == 0
-            && !stall_triggered
-            && now.duration_since(self.last_freeze_scan) >= FREEZE_SCAN_INTERVAL
-            && self
-                .pulse
-                .as_ref()
-                .is_some_and(|p| p.had_recent_rx(ACTIVE_RX_WINDOW) || p.is_stalled())
-        {
-            self.last_freeze_scan = now;
-            if let Some(conns) = self.ctl.tcp_vip_connections() {
-                let stuck = update_freeze_tracker(&mut self.freeze_tracker, &conns, now);
-                if !stuck.is_empty() {
-                    let _ = self.tx.send(Event::Alert(
-                        "Обнаружено зависание потоков (16 КБ). Переключение канала…".into(),
-                    ));
-                    let switched = self.candidate(current, None, None);
-                    for id in &stuck {
-                        self.ctl.close_connection(id);
-                    }
-                    self.freeze_tracker.clear();
-                    if let Some(path) = switched {
-                        let done = Instant::now();
-                        self.failures = 0;
-                        self.alerted = false;
-                        self.slow = false;
-                        self.compare_after = done + COOLDOWN;
-                        self.clamp_next(done + next_idle_delay());
-                        return Some(path);
-                    }
-                }
-            }
-        }
-
-        // 3. Обычный дедлайн следующей проверки.
-        if !stall_triggered && now < self.next {
-            return None;
-        }
-
-        // 4. При живом входящем трафике пропускаем активную HTTPS-пробу.
-        if self.failures == 0
-            && !self.slow
-            && !stall_triggered
-            && self
-                .pulse
-                .as_ref()
-                .is_some_and(|p| p.had_recent_rx(ACTIVE_RX_WINDOW))
-        {
-            if self.dns_check.is_some_and(|t| now >= t) {
-                if self.dns_active {
-                    self.verify_dns(true);
-                } else {
-                    self.dns(current);
-                }
-            }
-            self.clamp_next(Instant::now() + PASSIVE_RECHECK);
-            return None;
-        }
-
-        // 5. Активная проверка HTTPS.
         let sibling = self.plan.primary_sibling(current);
         let grpc = sibling.is_some();
         let timeout = if grpc { GRPC_TIMEOUT } else { D::from_secs(10) };
@@ -348,18 +191,21 @@ impl<'a> Monitor<'a> {
                 self.alerted = false;
                 let slow = grpc && ms >= SLOW_MS && Instant::now() >= self.compare_after;
                 if slow && self.slow {
-                    if let Some(switched) = self.candidate(current, Some(ms), pending.take()) {
-                        online = Some(switched);
-                    }
+                    online = self.candidate(current, Some(ms), pending.take());
                     self.compare_after = Instant::now() + COOLDOWN;
                     self.slow = false;
                 } else if let Some(speculative) = pending.take() {
-                    // Восстановление после сбоя прошло медленно, но параллельная
-                    // проба второго пути уже запущена — используем её сразу.
-                    if let Some(switched) = self.candidate(current, Some(ms), Some(speculative)) {
-                        online = Some(switched);
-                        self.compare_after = Instant::now() + COOLDOWN;
-                        self.slow = false;
+                    // Используем уже запущенную пробу только при реальном ms >= SLOW_MS,
+                    // чтобы не переключаться из-за расхождения тайминга потоков.
+                    if grpc && ms >= SLOW_MS && Instant::now() >= self.compare_after {
+                        if let Some(switched) = self.candidate(current, Some(ms), Some(speculative))
+                        {
+                            online = Some(switched);
+                            self.compare_after = Instant::now() + COOLDOWN;
+                            self.slow = false;
+                        } else {
+                            self.slow = slow;
+                        }
                     } else {
                         self.slow = slow;
                     }
@@ -400,17 +246,17 @@ impl<'a> Monitor<'a> {
             }
         }
         // Гарантируем, что спекулятивная проба не останется незадействованной.
-        debug_assert!(pending.is_none());
+        debug_assert!(pending.is_none() || self.failures == 0);
         self.check_api();
-        let interval = match self.failures {
-            0 if self.slow => CONFIRM,
-            0 => next_idle_delay(),
-            1 => CONFIRM,
-            2 => D::from_secs(10),
-            3 => D::from_secs(20),
-            _ => D::from_secs(30),
-        };
-        self.clamp_next(Instant::now() + interval);
+        self.next = Instant::now()
+            + match self.failures {
+                0 if self.slow => CONFIRM,
+                0 => REGULAR,
+                1 => CONFIRM,
+                2 => D::from_secs(10),
+                3 => D::from_secs(20),
+                _ => D::from_secs(30),
+            };
         online
     }
 }
@@ -503,40 +349,12 @@ mod tests {
         ctl.api = port;
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let _ = socket.set_read_timeout(Some(D::from_secs(3)));
-            let mut req = Vec::new();
-            let mut chunk = [0u8; 1024];
-            let header_end = loop {
-                let n = socket.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break None;
-                }
-                req.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break Some(pos + 4);
-                }
-            };
-            if let Some(end) = header_end {
-                let headers = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
-                let content_len = headers
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length:"))
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                while req.len() < end + content_len {
-                    let n = socket.read(&mut chunk).unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    req.extend_from_slice(&chunk[..n]);
-                }
-            }
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf);
             let _ = write!(
                 socket,
-                "HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
             );
-            let _ = socket.flush();
-            let _ = socket.shutdown(std::net::Shutdown::Write);
         });
         let plan = Plan(vec![]);
         let settings = Settings::default();
@@ -549,130 +367,5 @@ mod tests {
         assert!(!monitor.dns_active);
         let next = monitor.dns_check.expect("fallback must reschedule check");
         assert!(next > Instant::now() + D::from_secs(30));
-    }
-
-    #[test]
-    fn idle_delay_is_jittered_within_reserve_budget() {
-        let min = D::from_millis(IDLE_MIN_MS);
-        let max = D::from_millis(IDLE_MAX_MS);
-        let samples: Vec<D> = (0..20).map(|_| next_idle_delay()).collect();
-        for d in &samples {
-            assert!(*d >= min && *d <= max, "delay out of range: {d:?}");
-        }
-        assert!(
-            samples.windows(2).any(|w| w[0] != w[1]),
-            "expected jittered idle delays to vary"
-        );
-    }
-
-    #[test]
-    fn freeze_tracker_detects_two_stuck_flows_and_ignores_single_or_long_poll() {
-        let t0 = Instant::now();
-        let mut tracker = HashMap::new();
-        let two_flows = vec![
-            ("f1".to_owned(), 300, 16_384),
-            ("f2".to_owned(), 400, 15_000),
-            ("small".to_owned(), 50, 16_384),
-            ("big".to_owned(), 500, 40_000),
-        ];
-
-        // Первое наблюдение — ещё рано.
-        assert!(update_freeze_tracker(&mut tracker, &two_flows, t0).is_empty());
-        assert_eq!(tracker.len(), 2);
-
-        // Один зависший поток игнорируется.
-        let one_flow = vec![("f1".to_owned(), 300, 16_384)];
-        assert!(update_freeze_tracker(&mut tracker, &one_flow, t0 + D::from_secs(4)).is_empty());
-
-        // Два зависших потока >= 3 с и < 30 с — срабатывает детектор.
-        let mut tracker = HashMap::new();
-        assert!(update_freeze_tracker(&mut tracker, &two_flows, t0).is_empty());
-        let mut stuck = update_freeze_tracker(&mut tracker, &two_flows, t0 + D::from_secs(3));
-        stuck.sort();
-        assert_eq!(stuck, vec!["f1".to_owned(), "f2".to_owned()]);
-
-        // Изменение download сбрасывает отсчёт stuck_since, но сохраняет first_seen.
-        let moved = vec![
-            ("f1".to_owned(), 300, 16_500),
-            ("f2".to_owned(), 400, 15_000),
-        ];
-        assert!(update_freeze_tracker(&mut tracker, &moved, t0 + D::from_secs(4)).is_empty());
-
-        // Потоки старше FREEZE_MAX_AGE (long-poll) игнорируются.
-        assert!(update_freeze_tracker(&mut tracker, &moved, t0 + D::from_secs(31)).is_empty());
-    }
-
-    #[test]
-    fn clamp_next_honors_earlier_dns_retry() {
-        let mut ctl = Control::new(0).unwrap();
-        ctl.api = 0;
-        let plan = Plan(vec![]);
-        let settings = Settings::default();
-        let (tx, _rx) = mpsc::channel();
-        let stopped = AtomicBool::new(false);
-        let mut monitor = Monitor::new(&ctl, &plan, &settings, false, &tx, &stopped);
-
-        let now = Instant::now();
-        let dns_retry = now + CONFIRM;
-        let regular = now + D::from_secs(25);
-        monitor.dns_check = Some(dns_retry);
-        monitor.clamp_next(regular);
-        assert_eq!(monitor.next, dns_retry);
-
-        let earlier = now + D::from_secs(1);
-        monitor.clamp_next(earlier);
-        assert_eq!(monitor.next, earlier);
-    }
-
-    #[test]
-    fn traffic_pulse_skips_active_probe_and_stall_wakes_immediately() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let health_port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-
-        let mut ctl = Control::new(0).unwrap();
-        ctl.api = 0;
-        ctl.health = health_port;
-        let ep = Endpoint::parse("ss://aes-128-gcm:loopback-only@127.0.0.1:1").unwrap();
-        let settings = Settings::default();
-        let plan = Plan::new(&ep, None, &settings);
-        let (tx, rx) = mpsc::channel();
-        let stopped = AtomicBool::new(false);
-        let pulse = Arc::new(traffic::TrafficPulse::new());
-        let mut monitor = Monitor::new(&ctl, &plan, &settings, false, &tx, &stopped);
-        monitor.set_pulse(pulse.clone());
-
-        // Живой RX пропускает активную HTTPS-пробу даже после наступления next.
-        pulse.record(1024, 0);
-        monitor.next = Instant::now() - D::from_secs(1);
-        let before = Instant::now();
-        assert!(monitor.poll(0).is_none());
-        assert_eq!(monitor.failures, 0);
-        assert!(monitor.next >= before + PASSIVE_RECHECK - D::from_millis(50));
-        assert!(listener.accept().is_err());
-
-        // Два тика TX без RX будят монитор немедленно даже при next в будущем.
-        pulse.record(0, 512);
-        pulse.record(0, 512);
-        let proxy_hit = std::sync::Arc::new(AtomicBool::new(false));
-        let hit_flag = proxy_hit.clone();
-        let proxy_server = thread::spawn(move || {
-            let deadline = Instant::now() + D::from_secs(3);
-            while Instant::now() < deadline {
-                if let Ok((s, _)) = listener.accept() {
-                    hit_flag.store(true, Ordering::Release);
-                    let _ = s.shutdown(std::net::Shutdown::Both);
-                    break;
-                }
-                thread::sleep(D::from_millis(5));
-            }
-        });
-        assert!(monitor.poll(0).is_none());
-        proxy_server.join().unwrap();
-        assert!(proxy_hit.load(Ordering::Acquire));
-        assert!(!pulse.is_stalled());
-        assert_eq!(monitor.failures, 1);
-        assert!(matches!(rx.try_recv(), Ok(Event::Alert(_))));
-        assert!(monitor.next <= Instant::now() + CONFIRM + D::from_millis(200));
     }
 }

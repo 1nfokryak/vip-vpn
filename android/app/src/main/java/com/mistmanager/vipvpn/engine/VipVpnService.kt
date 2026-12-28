@@ -17,7 +17,6 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
@@ -69,7 +68,6 @@ class VipVpnService : VpnService() {
     }
     private var screenOffResumeFuture: ScheduledFuture<*>? = null
     private var screenOffWakeLock: PowerManager.WakeLock? = null
-    private var holdTunPfd: ParcelFileDescriptor? = null
 
     @Volatile
     private var usageMonitor: UsageStatsMonitor? = null
@@ -581,7 +579,6 @@ class VipVpnService : VpnService() {
             activeWorkerCount.decrementAndGet()
             activeWorkerRef.compareAndSet(session, null)
             closeSessionOnce(session, session.server, session.platform)
-            closeHoldTun()
             postForSession(session) {
                 workerRef.compareAndSet(session, null)
                 stopAutoPauseMonitor()
@@ -593,38 +590,6 @@ class VipVpnService : VpnService() {
                 stopSelf()
             }
         }
-    }
-
-    private fun isAlwaysOnNow(): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            runCatching { isAlwaysOn }.getOrDefault(false)
-
-    private fun establishHoldTun() {
-        synchronized(coreStartLock) {
-            if (holdTunPfd != null) return
-            val pfd = runCatching {
-                Builder()
-                    .setSession("VIP VPN (ожидание)")
-                    .addAddress("172.30.250.1", 30)
-                    .addAddress("fdfe:dcba:9876::1", 126)
-                    .addRoute("0.0.0.0", 0)
-                    .addRoute("::", 0)
-                    .addDisallowedApplication(packageName)
-                    .establish()
-            }.getOrNull()
-            if (pfd != null) {
-                holdTunPfd = pfd
-            }
-        }
-    }
-
-    private fun closeHoldTun() {
-        val prev = synchronized(coreStartLock) {
-            val cur = holdTunPfd
-            holdTunPfd = null
-            cur
-        } ?: return
-        runCatching { prev.close() }
     }
 
     /**
@@ -644,7 +609,6 @@ class VipVpnService : VpnService() {
         var server: CommandServer? = null
         var trafficThread: Thread? = null
         val trafficStop = AtomicBoolean(false)
-        var willRetry = false
         // Сбрасываем флаг закрытия перед новой попыткой восстановления.
         session.started.set(false)
         session.resourcesClosed.set(false)
@@ -700,8 +664,6 @@ class VipVpnService : VpnService() {
             if (session.cancelled.get()) return false
             waitForApiReady(ports, session.cancelled)
             if (session.cancelled.get()) return false
-            // Новое ядро подняло свой tun0 и готово отвечать — отпускаем интерфейс ожидания.
-            closeHoldTun()
 
             postForSession(session) {
                 VpnEngineBus.setStatus(
@@ -738,8 +700,7 @@ class VipVpnService : VpnService() {
                 )
             }
 
-            val pulse = TrafficPulse()
-            trafficThread = startTrafficWatcher(session, ports, trafficStop, pulse)
+            trafficThread = startTrafficWatcher(session, ports, trafficStop)
 
             val monitor = HealthMonitor(
                 api = apiClient,
@@ -800,7 +761,6 @@ class VipVpnService : VpnService() {
                     }
                 }
             }
-            monitor.setPulse(pulse)
             activeMonitor = monitor
             monitor.checkInitialDns(currentIdx)
 
@@ -816,7 +776,6 @@ class VipVpnService : VpnService() {
                 }
                 if (monitor.unresponsive()) {
                     VpnEngineBus.appendLog("Ядро sing-box перестало отвечать. Перезапуск сеанса…")
-                    willRetry = true
                     return true
                 }
                 val sleepMs = monitor.nextDelayMs().coerceIn(250L, 60_000L)
@@ -829,7 +788,6 @@ class VipVpnService : VpnService() {
             if (session.cancelled.get()) return false
             val msg = LogRedactor.redact(e.message?.takeIf { it.isNotBlank() } ?: "Временный сбой VPN.")
             VpnEngineBus.appendLog("Сбой сеанса: $msg")
-            willRetry = true
             return true
         } finally {
             activeMonitor = null
@@ -837,11 +795,6 @@ class VipVpnService : VpnService() {
             VpnEngineBus.notifyTrafficWaiters()
             trafficThread?.interrupt()
             activeWorkerRef.compareAndSet(session, null)
-            // При переходе в backoff атомарно подменяем мёртвый tun0 на интерфейс ожидания,
-            // чтобы не было ни миллисекунды утечки трафика мимо VPN.
-            if (tun && !session.cancelled.get() && willRetry && (settings.retry || isAlwaysOnNow())) {
-                establishHoldTun()
-            }
             closeSessionOnce(session, server, platform)
         }
     }
@@ -850,7 +803,6 @@ class VipVpnService : VpnService() {
         session: WorkerSession,
         ports: EnginePorts,
         trafficStop: AtomicBoolean,
-        pulse: TrafficPulse,
     ): Thread = Thread({
         val isStopped = { session.cancelled.get() || trafficStop.get() }
         while (!isStopped()) {
@@ -861,10 +813,6 @@ class VipVpnService : VpnService() {
                 secret = ports.apiSecret,
                 isCancelled = { isStopped() || !VpnEngineBus.hasTrafficSubscribers },
                 onSample = { down, up ->
-                    pulse.record(down, up)
-                    if (pulse.isStalled()) {
-                        wakeWorker()
-                    }
                     postForSession(session) { VpnEngineBus.setTraffic(down, up) }
                 },
             )
@@ -1047,10 +995,7 @@ class VipVpnService : VpnService() {
                 synchronized(coreStartLock) {
                     closeIfStarted(current)
                 }
-                closeHoldTun()
             }
-        } else {
-            submitLifecycle { closeHoldTun() }
         }
         if (userInitiated) {
             VpnEngineBus.appendLog("Отключено пользователем.")

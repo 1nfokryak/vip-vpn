@@ -79,12 +79,6 @@ class AndroidPlatformInterface(
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
-    private var osDefaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
-
-    @Volatile
-    private var osDefaultPhysicalNetwork: Network? = null
-
-    @Volatile
     private var defaultNetwork: Network? = null
 
     private val tunPfd = AtomicReference<ParcelFileDescriptor?>(null)
@@ -314,10 +308,7 @@ class AndroidPlatformInterface(
         activeCaps: NetworkCapabilities?,
     ): Int {
         var score = 0
-        val osDef = osDefaultPhysicalNetwork
-        if (network == osDef || (osDef == null && network == active && isPhysicalCaps(activeCaps))) {
-            score += 100
-        }
+        if (network == active && isPhysicalCaps(activeCaps)) score += 100
         if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 40
         if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) score -= 50
         score += when {
@@ -441,42 +432,6 @@ class AndroidPlatformInterface(
             .build()
         connectivityManager.registerNetworkCallback(request, callback)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            val osDefaultCb = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    val caps = connectivityManager.getNetworkCapabilities(network)
-                    if (isPhysicalCaps(caps)) {
-                        osDefaultPhysicalNetwork = network
-                        refreshBestNetwork(listener)
-                    }
-                }
-
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    if (isPhysicalCaps(caps)) {
-                        if (osDefaultPhysicalNetwork != network) {
-                            osDefaultPhysicalNetwork = network
-                            refreshBestNetwork(listener)
-                        }
-                    } else if (osDefaultPhysicalNetwork == network) {
-                        osDefaultPhysicalNetwork = null
-                    }
-                }
-
-                override fun onLost(network: Network) {
-                    if (osDefaultPhysicalNetwork == network) {
-                        osDefaultPhysicalNetwork = null
-                        refreshBestNetwork(listener)
-                    }
-                }
-            }
-            osDefaultNetworkCallback = osDefaultCb
-            try {
-                connectivityManager.registerDefaultNetworkCallback(osDefaultCb)
-            } catch (_: Exception) {
-                osDefaultNetworkCallback = null
-            }
-        }
-
         refreshBestNetwork(listener)
     }
 
@@ -527,29 +482,17 @@ class AndroidPlatformInterface(
 
     private fun stopMonitorLocked() {
         val cb: ConnectivityManager.NetworkCallback?
-        val osCb: ConnectivityManager.NetworkCallback?
         synchronized(networkLock) {
             physicalNetworks.clear()
             defaultNetwork = null
-            osDefaultPhysicalNetwork = null
             cb = defaultNetworkCallback
             defaultNetworkCallback = null
-            osCb = osDefaultNetworkCallback
-            osDefaultNetworkCallback = null
         }
-        if (cb != null) {
-            try {
-                connectivityManager.unregisterNetworkCallback(cb)
-            } catch (_: Exception) {
-                // Already unregistered.
-            }
-        }
-        if (osCb != null) {
-            try {
-                connectivityManager.unregisterNetworkCallback(osCb)
-            } catch (_: Exception) {
-                // Already unregistered.
-            }
+        if (cb == null) return
+        try {
+            connectivityManager.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+            // Already unregistered.
         }
     }
 
