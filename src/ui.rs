@@ -399,6 +399,11 @@ struct UpdateDownload {
     result: mpsc::Receiver<Result<crate::update::StagedUpdate>>,
 }
 
+struct UpdateInstall {
+    version: String,
+    result: mpsc::Receiver<Result<(), (String, Option<crate::update::StagedUpdate>)>>,
+}
+
 struct App {
     static_paint: Surface,
     animation_paint: Surface,
@@ -439,6 +444,7 @@ struct App {
     check_after_connect: bool,
     update_check: Option<UpdateCheck>,
     update_dl: Option<UpdateDownload>,
+    update_install: Option<UpdateInstall>,
     staged_update: Option<(String, crate::update::StagedUpdate)>,
     pending_update: Option<(crate::update::Release, Option<Zeroizing<String>>)>,
     update_offer: Option<(String, u64)>,
@@ -491,6 +497,7 @@ impl App {
             check_after_connect: !no_auto_update(),
             update_check: None,
             update_dl: None,
+            update_install: None,
             staged_update: None,
             pending_update: None,
             update_offer: None,

@@ -28,31 +28,26 @@ sealed interface VpnStatus {
     data class Error(val message: String) : VpnStatus
 }
 
-internal fun VpnStatus.requestProxyAuth(): Pair<Int, String>? = when (this) {
-    is VpnStatus.Connected ->
-        appProxyPort.takeIf { it in 1..65535 }?.let { it to appProxyToken }
-    is VpnStatus.Degraded ->
-        appProxyPort.takeIf { it in 1..65535 }?.let { it to appProxyToken }
-    VpnStatus.Disconnected,
-    is VpnStatus.Connecting,
-    is VpnStatus.Paused,
-    is VpnStatus.Error,
-    -> null
-}
-
 // Служебные запросы работают через тот же прокси, что и текущий сеанс.
 // Явное отключение позволяет загрузить первый профиль из подписки.
-internal fun VpnStatus.requestProxyPort(): Int? = when (this) {
+internal fun VpnStatus.requestProxyAuth(): Pair<Int, String>? = when (this) {
     VpnStatus.Disconnected -> null
     is VpnStatus.Connected ->
-        appProxyPort.takeIf { it in 1..65535 }
-            ?: localPort.takeIf { it in 1..65535 }
-            ?: throw IllegalStateException("Недоступен порт VPN.")
+        if (appProxyPort in 1..65535 && appProxyToken.isNotBlank()) {
+            appProxyPort to appProxyToken
+        } else {
+            throw IllegalStateException("Внутренний прокси VPN ещё не готов. Повторите попытку.")
+        }
+    is VpnStatus.Degraded ->
+        if (appProxyPort in 1..65535 && appProxyToken.isNotBlank()) {
+            appProxyPort to appProxyToken
+        } else {
+            throw IllegalStateException("Внутренний прокси VPN ещё не готов. Повторите попытку.")
+        }
     is VpnStatus.Connecting,
     is VpnStatus.Paused,
-    is VpnStatus.Degraded,
     is VpnStatus.Error,
-    -> throw IllegalStateException("Дождитесь подключения VPN и повторите загрузку.")
+    -> throw IllegalStateException("Запрос заблокирован: дождитесь подключения VPN или отключите его, чтобы не допустить утечку.")
 }
 
 enum class AddTab(val label: String) {

@@ -975,12 +975,16 @@ fn check_installed_binary(current: &Path, staged: &StagedUpdate) -> Result<File>
     )
 }
 
-fn swap_and_relaunch_with(
+fn swap_and_relaunch_inner<F>(
     current: &Path,
     staged: &StagedUpdate,
     pubkey: &[u8; 32],
     health_timeout: Duration,
-) -> Result<()> {
+    on_before_spawn: F,
+) -> Result<()>
+where
+    F: FnOnce(),
+{
     ensure_regular_file(&staged.path, "временного файла обновления")?;
     ensure_regular_file(current, "текущего файла VIP VPN")?;
 
@@ -1024,6 +1028,9 @@ fn swap_and_relaunch_with(
         }
     };
 
+    // Вызываем колбэк строго после обеих проверок verify_file_locked и прямо перед запуском нового процесса.
+    on_before_spawn();
+
     let mut child = match spawn_with_retry(current, &ready_path) {
         Ok(child) => child,
         Err(err) => {
@@ -1057,15 +1064,24 @@ fn swap_and_relaunch_with(
     bail!("{ROLLBACK_ERROR_MSG}");
 }
 
-pub fn swap_and_relaunch(staged: &StagedUpdate) -> Result<()> {
+pub fn swap_and_relaunch_with<F>(staged: &StagedUpdate, on_before_spawn: F) -> Result<()>
+where
+    F: FnOnce(),
+{
     let current =
         std::env::current_exe().context("Не удалось определить путь к текущему файлу VIP VPN")?;
-    swap_and_relaunch_with(
+    swap_and_relaunch_inner(
         &current,
         staged,
         &UPDATE_SIGNING_PUBKEY,
         LAUNCH_HEALTH_TIMEOUT,
+        on_before_spawn,
     )
+}
+
+#[allow(dead_code)]
+pub fn swap_and_relaunch(staged: &StagedUpdate) -> Result<()> {
+    swap_and_relaunch_with(staged, || {})
 }
 
 #[cfg(test)]
@@ -1509,7 +1525,8 @@ mod tests {
         };
 
         let err =
-            swap_and_relaunch_with(&current, &staged, &pubkey, Duration::from_secs(3)).unwrap_err();
+            swap_and_relaunch_inner(&current, &staged, &pubkey, Duration::from_secs(3), || {})
+                .unwrap_err();
         assert_eq!(err.to_string(), ROLLBACK_ERROR_MSG);
         assert_eq!(fs::read(&current).unwrap(), old_body);
         assert!(!backup_path(&current).exists());
@@ -1537,8 +1554,14 @@ mod tests {
         };
 
         let started = Instant::now();
-        let err = swap_and_relaunch_with(&current, &staged, &pubkey, Duration::from_millis(500))
-            .unwrap_err();
+        let err = swap_and_relaunch_inner(
+            &current,
+            &staged,
+            &pubkey,
+            Duration::from_millis(500),
+            || {},
+        )
+        .unwrap_err();
         let elapsed = started.elapsed();
         assert!(
             elapsed >= Duration::from_millis(450),
@@ -1574,7 +1597,7 @@ mod tests {
             signature,
         };
 
-        swap_and_relaunch_with(&current, &staged, &pubkey, Duration::from_secs(5)).unwrap();
+        swap_and_relaunch_inner(&current, &staged, &pubkey, Duration::from_secs(5), || {}).unwrap();
         assert_eq!(fs::read(&current).unwrap(), new_body);
         assert!(backup_path(&current).exists());
         let leftovers: Vec<_> = fs::read_dir(&dir)
@@ -1587,6 +1610,75 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty(), "ready marker should be removed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_calls_on_before_spawn_only_after_verification() {
+        let dir = make_watchdog_temp_dir("before-spawn");
+        let current = dir.join("app.cmd");
+        let staged_path = dir.join(".vip-vpn-update-cb.tmp");
+        let marker = dir.join("before-spawn.flag");
+        let observed = dir.join("observed.flag");
+        let old_body = b"@echo off\r\nrem old-version\r\n";
+        let new_body = format!(
+            "@echo off\r\nif exist \"{}\" echo yes>\"{}\"\r\n:loop\r\nif \"%~1\"==\"\" exit /b 1\r\nif /i \"%~1\"==\"--update-ready\" (\r\n  echo ok>\"%~2\"\r\n  exit /b 0\r\n)\r\nshift\r\ngoto loop\r\n",
+            marker.display(),
+            observed.display()
+        )
+        .into_bytes();
+        fs::write(&current, old_body).unwrap();
+        fs::write(&staged_path, &new_body).unwrap();
+
+        let (kp, pubkey) = test_ed25519_keypair();
+        let (digest, signature) = sign_bytes(&kp, "v1.3.7", &new_body);
+        let bad_staged = StagedUpdate {
+            path: staged_path.clone(),
+            tag: "v1.3.7".to_owned(),
+            digest: "00".repeat(32),
+            size: new_body.len() as u64,
+            signature,
+        };
+
+        let called = AtomicBool::new(false);
+        assert!(swap_and_relaunch_inner(
+            &current,
+            &bad_staged,
+            &pubkey,
+            Duration::from_secs(3),
+            || called.store(true, Ordering::SeqCst),
+        )
+        .is_err());
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "callback must not run when verification fails"
+        );
+        // Не удаляем staged_path через Drop от bad_staged перед второй проверкой.
+        std::mem::forget(bad_staged);
+
+        let good_staged = StagedUpdate {
+            path: staged_path,
+            tag: "v1.3.7".to_owned(),
+            digest,
+            size: new_body.len() as u64,
+            signature,
+        };
+        let marker_for_cb = marker.clone();
+        swap_and_relaunch_inner(
+            &current,
+            &good_staged,
+            &pubkey,
+            Duration::from_secs(5),
+            || {
+                fs::write(&marker_for_cb, b"released").unwrap();
+            },
+        )
+        .unwrap();
+        assert!(marker.exists(), "callback must run before spawn");
+        assert!(
+            observed.exists(),
+            "child must see effects of on_before_spawn"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

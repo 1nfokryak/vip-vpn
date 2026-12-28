@@ -60,27 +60,21 @@ class EncryptedStore(
 ) {
     private val targetFile: File get() = File(directory, fileName)
     private val tempFile: File get() = File(directory, "$fileName.tmp")
+    private val backupFile: File get() = File(directory, "$fileName.bak")
+    private val backupTempFile: File get() = File(directory, "$fileName.bak.tmp")
 
-    @Synchronized
-    fun saveBytes(plaintext: ByteArray) {
-        require(plaintext.size < MAX_FILE_BYTES) { "Слишком большой файл профилей." }
-        if (!directory.exists() && !directory.mkdirs()) {
-            throw IOException("Не удалось создать папку данных приложения.")
-        }
-        val sealed = AesGcmCipher.encrypt(plaintext, keyProvider())
-        require(sealed.size < MAX_FILE_BYTES) { "Слишком большой файл профилей." }
-        val tmp = tempFile
+    private fun writeAtomically(dest: File, tmp: File, bytes: ByteArray) {
         try {
             FileOutputStream(tmp).use { out ->
-                out.write(sealed)
+                out.write(bytes)
                 out.flush()
                 out.fd.sync()
             }
             // На Android 7 доступен POSIX rename, а на Windows JVM renameTo
             // не заменяет существующий файл. Не удаляем предыдущий файл при сбое.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O || File.separatorChar == '\\') {
-                moveReplacing(tmp, targetFile)
-            } else if (!tmp.renameTo(targetFile)) {
+                moveReplacing(tmp, dest)
+            } else if (!tmp.renameTo(dest)) {
                 throw IOException("Не удалось сохранить файл профилей.")
             }
         } finally {
@@ -88,15 +82,63 @@ class EncryptedStore(
         }
     }
 
+    private fun decryptFile(file: File, key: SecretKey): ByteArray {
+        require(file.length() in 1 until MAX_FILE_BYTES.toLong()) {
+            "Неверный размер файла профилей."
+        }
+        val sealed = file.readBytes()
+        return AesGcmCipher.decrypt(sealed, key)
+    }
+
+    @Synchronized
+    fun saveBytes(plaintext: ByteArray) {
+        require(plaintext.size < MAX_FILE_BYTES) { "Слишком большой файл профилей." }
+        if (!directory.exists() && !directory.mkdirs()) {
+            throw IOException("Не удалось создать папку данных приложения.")
+        }
+        val key = keyProvider()
+        val sealed = AesGcmCipher.encrypt(plaintext, key)
+        require(sealed.size < MAX_FILE_BYTES) { "Слишком большой файл профилей." }
+        val target = targetFile
+        if (target.exists() && target.length() in 1 until MAX_FILE_BYTES.toLong()) {
+            val previousSealed = runCatching {
+                val bytes = target.readBytes()
+                val checkPlain = AesGcmCipher.decrypt(bytes, key)
+                Arrays.fill(checkPlain, 0.toByte())
+                bytes
+            }.getOrNull()
+            // Обновляем резервную копию только если текущий основной файл целый.
+            if (previousSealed != null) {
+                writeAtomically(backupFile, backupTempFile, previousSealed)
+            }
+        }
+        writeAtomically(target, tempFile, sealed)
+    }
+
     @Synchronized
     fun loadBytes(): ByteArray? {
         val target = targetFile
-        if (!target.exists()) return null
-        require(target.length() in 1 until MAX_FILE_BYTES.toLong()) {
-            "Неверный размер файла профилей."
+        val backup = backupFile
+        val key = keyProvider()
+        if (!target.exists()) {
+            if (!backup.exists()) return null
+            return decryptFile(backup, key)
         }
-        val sealed = target.readBytes()
-        return AesGcmCipher.decrypt(sealed, keyProvider())
+        return try {
+            decryptFile(target, key)
+        } catch (primaryError: Exception) {
+            if (backup.exists()) {
+                runCatching { decryptFile(backup, key) }.getOrNull()?.let { return it }
+            }
+            throw primaryError
+        }
+    }
+
+    @Synchronized
+    private fun loadBackupBytesOrNull(): ByteArray? {
+        val backup = backupFile
+        if (!backup.exists()) return null
+        return runCatching { decryptFile(backup, keyProvider()) }.getOrNull()
     }
 
     fun saveState(state: AppState) {
@@ -109,10 +151,18 @@ class EncryptedStore(
         }
     }
 
+    @Synchronized
     fun loadState(): AppState {
         val plain = loadBytes() ?: return AppState()
         return try {
             BundleCodec.decodeState(String(plain, Charsets.UTF_8))
+        } catch (decodeError: Exception) {
+            val backupPlain = loadBackupBytesOrNull() ?: throw decodeError
+            try {
+                BundleCodec.decodeState(String(backupPlain, Charsets.UTF_8))
+            } finally {
+                Arrays.fill(backupPlain, 0.toByte())
+            }
         } finally {
             Arrays.fill(plain, 0.toByte())
         }
@@ -121,7 +171,10 @@ class EncryptedStore(
     @Synchronized
     fun delete(): Boolean {
         tempFile.delete()
-        return !targetFile.exists() || targetFile.delete()
+        backupTempFile.delete()
+        val backupDeleted = !backupFile.exists() || backupFile.delete()
+        val targetDeleted = !targetFile.exists() || targetFile.delete()
+        return targetDeleted && backupDeleted
     }
 
     companion object {

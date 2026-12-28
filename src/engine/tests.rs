@@ -300,7 +300,16 @@ fn encrypted_dns_and_dedicated_health_path() {
         cfg["dns"]["rules"][2],
         json!({"domain_suffix":[".ru",".xn--p1ai",".su"],"server":"direct-dns"})
     );
-    assert_eq!(plan.0.len(), 3);
+    assert_eq!(
+        cfg["dns"]["rules"][3],
+        json!({"domain":["dns.google","cloudflare-dns.com","dns.quad9.net","mozilla.cloudflare-dns.com"],"server":"via-vip"})
+    );
+    // Основной VLESS+REALITY+hostname (2 линии) + резервный TUIC+hostname (2 линии: обычный + direct-dns bootstrap).
+    assert_eq!(plan.0.len(), 4);
+    assert_eq!(
+        plan.0[3].retry,
+        Some("Подключено через резервный bootstrap DNS.")
+    );
     let core = verify().unwrap();
     let mut check = Process::spawn(&core.path, "check", &cfg).unwrap();
     assert!(check.wait().unwrap());
@@ -1734,7 +1743,7 @@ fn windows_cache_file_is_written_when_enabled() {
     let cfg = ctl.config(&plan, &s, false, 0, Some(&cache_path));
     assert_eq!(
         cfg["experimental"]["cache_file"],
-        json!({"enabled":true,"path":cache_path.to_string_lossy()})
+        json!({"enabled":true,"path":cache_path.to_string_lossy(),"store_dns":true})
     );
     let mut check = Process::spawn(&core.path, "check", &cfg).unwrap();
     assert!(check.wait().unwrap());

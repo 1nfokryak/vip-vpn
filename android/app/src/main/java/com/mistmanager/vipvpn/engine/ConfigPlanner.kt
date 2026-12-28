@@ -24,7 +24,10 @@ data class PlanLink(
     val outbound: JsonObject,
 )
 
-class ConnectionPlan(val links: List<PlanLink>) {
+class ConnectionPlan(
+    val links: List<PlanLink>,
+    val bridgeOutbound: JsonObject? = null,
+) {
     /**
      * У gRPC все потоки одного выхода делят одно TCP-соединение.
      * Мягкая смена допустима только между двумя проверенными вариантами
@@ -56,7 +59,10 @@ class ConnectionPlan(val links: List<PlanLink>) {
 
     companion object {
         const val NOTE_REALITY_UTLS_RETRY = "Подключено с резервным профилем uTLS для REALITY."
+        const val NOTE_REALITY_GRPC_RETRY = "Подключено через резервный канал gRPC."
         const val NOTE_TLS_RECORD_FRAGMENT = "Установлено соединение с разделением записей TLS."
+        const val NOTE_DNS_FALLBACK_RETRY = "Подключено через резервный DNS (direct-dns)."
+        const val NOTE_BRIDGE_ROUTE = "Подключено через мост."
 
         fun isInteractive(link: PlanLink): Boolean =
             !link.reserve &&
@@ -64,22 +70,52 @@ class ConnectionPlan(val links: List<PlanLink>) {
                 link.outbound.nestedBoolean("tls", "enabled") == true &&
                 link.outbound.nestedBoolean("tls", "insecure") != true
 
+        private fun applyProxyDialerOpts(outbound: JsonObject): JsonObject {
+            if (outbound.stringField("type") == "wireguard") return outbound
+            return outbound
+                .withField("connect_timeout", JsonPrimitive("5s"))
+                .withField("tcp_keep_alive", JsonPrimitive("30s"))
+                .withField("tcp_keep_alive_interval", JsonPrimitive("10s"))
+                .withField("udp_fragment", JsonPrimitive(true))
+        }
+
         fun build(
             primary: Endpoint,
             reserve: Endpoint?,
             settings: Settings,
+            bridge: Endpoint? = null,
         ): ConnectionPlan {
-            val links = ArrayList<PlanLink>(4)
+            val links = ArrayList<PlanLink>(5)
+            val bridgeOutbound = bridge?.let { ep ->
+                var out = ep.outbound.withField("tag", JsonPrimitive("bridge-out"))
+                if (IpLiteral.parse(ep.server) == null) {
+                    out = out.withField(
+                        "domain_resolver",
+                        buildJsonObject {
+                            put("server", "bootstrap")
+                            put("strategy", "prefer_ipv4")
+                        },
+                    )
+                }
+                if (settings.strict && out.nestedBoolean("tls", "enabled") == true) {
+                    out = out.updateObject("tls") { tls ->
+                        tls.withField("min_version", JsonPrimitive("1.2"))
+                    }
+                }
+                applyProxyDialerOpts(out)
+            }
+
             val entries = listOf(false to primary, true to reserve)
 
             for ((isReserve, endpoint) in entries) {
                 if (endpoint == null) continue
-                var outbound = endpoint.outbound
+                var baseOutbound = applyProxyDialerOpts(endpoint.outbound)
 
                 // До установки первого соединения требуется только адрес VPN-сервера.
                 // Разрешение назначения и DNS-клиентов не должны попасть в bootstrap.
-                if (IpLiteral.parse(endpoint.server) == null) {
-                    outbound = outbound.withField(
+                val isHostname = IpLiteral.parse(endpoint.server) == null
+                if (isHostname) {
+                    baseOutbound = baseOutbound.withField(
                         "domain_resolver",
                         buildJsonObject {
                             put("server", "bootstrap")
@@ -88,46 +124,85 @@ class ConnectionPlan(val links: List<PlanLink>) {
                     )
                 }
 
-                val tlsEnabled = outbound.nestedBoolean("tls", "enabled") == true
-                val tlsInsecure = outbound.nestedBoolean("tls", "insecure") == true
-                val canRetry = settings.tlsRetry &&
-                    tlsEnabled &&
+                val tlsEnabled = baseOutbound.nestedBoolean("tls", "enabled") == true
+                val tlsInsecure = baseOutbound.nestedBoolean("tls", "insecure") == true
+                val canTlsRetry = tlsEnabled &&
                     endpoint.protocol !in setOf("Hysteria 2", "TUIC") &&
                     !tlsInsecure
+                val canDnsFallback = isHostname && settings.secureDns && settings.dns != "77.88.8.8"
+                val canRetry = settings.tlsRetry && (canTlsRetry || canDnsFallback)
 
                 if (settings.strict && tlsEnabled) {
-                    outbound = outbound.updateObject("tls") { tls ->
+                    baseOutbound = baseOutbound.updateObject("tls") { tls ->
                         tls.withField("min_version", JsonPrimitive("1.2"))
                     }
+                }
+
+                // При заданном мосте основной профиль сначала идёт через bridge-out,
+                // а прямой путь остаётся резервной ссылкой внутри vip.
+                if (!isReserve && bridgeOutbound != null) {
+                    val tag = "link-${links.size}"
+                    val bridged = baseOutbound
+                        .withField("tag", JsonPrimitive(tag))
+                        .withField("detour", JsonPrimitive("bridge-out"))
+                    links.add(
+                        PlanLink(
+                            tag = tag,
+                            reserve = false,
+                            retryNote = NOTE_BRIDGE_ROUTE,
+                            outbound = bridged,
+                        ),
+                    )
                 }
 
                 val attempts = if (canRetry) 2 else 1
                 for (attempt in 0 until attempts) {
                     val tag = "link-${links.size}"
-                    var attemptOutbound = outbound.withField("tag", JsonPrimitive(tag))
+                    var attemptOutbound = baseOutbound.withField("tag", JsonPrimitive(tag))
                     val retryNote: String?
 
                     if (attempt == 0) {
                         retryNote = null
-                    } else if (attemptOutbound.nestedBoolean("tls", "reality", "enabled") == true) {
-                        // REALITY в 1.14.11 не использует обёртку record_fragment.
-                        // Сохраняем ключи, SNI, short ID, поток и проверку сервера.
-                        val currentFp = attemptOutbound.nestedString("tls", "utls", "fingerprint")
-                        val nextFp = if (currentFp == "firefox") "chrome" else "firefox"
-                        attemptOutbound = attemptOutbound.updateObject("tls") { tls ->
-                            tls.updateObject("utls") { utls ->
-                                utls.withField("fingerprint", JsonPrimitive(nextFp))
-                            }
-                        }
-                        retryNote = NOTE_REALITY_UTLS_RETRY
                     } else {
-                        attemptOutbound = attemptOutbound.updateObject("tls") { tls ->
-                            tls.withField("record_fragment", JsonPrimitive(true))
+                        if (canDnsFallback) {
+                            attemptOutbound = attemptOutbound.withField(
+                                "domain_resolver",
+                                buildJsonObject {
+                                    put("server", "direct-dns")
+                                    put("strategy", "prefer_ipv4")
+                                },
+                            )
                         }
-                        retryNote = NOTE_TLS_RECORD_FRAGMENT
+                        if (canTlsRetry) {
+                            if (attemptOutbound.nestedBoolean("tls", "reality", "enabled") == true) {
+                                // REALITY в 1.14.11 не использует обёртку record_fragment.
+                                // Для gRPC оставляем fingerprint прежним, чтобы избежать
+                                // конфликта chrome+firefox между параллельными каналами.
+                                if (attemptOutbound.nestedString("transport", "type") == "grpc") {
+                                    retryNote = NOTE_REALITY_GRPC_RETRY
+                                } else {
+                                    val currentFp = attemptOutbound.nestedString("tls", "utls", "fingerprint")
+                                    val nextFp = if (currentFp == "firefox") "chrome" else "firefox"
+                                    attemptOutbound = attemptOutbound.updateObject("tls") { tls ->
+                                        tls.updateObject("utls") { utls ->
+                                            utls.withField("fingerprint", JsonPrimitive(nextFp))
+                                        }
+                                    }
+                                    retryNote = NOTE_REALITY_UTLS_RETRY
+                                }
+                            } else {
+                                attemptOutbound = attemptOutbound.updateObject("tls") { tls ->
+                                    tls.withField("record_fragment", JsonPrimitive(true))
+                                        .withField("fragment", JsonPrimitive(true))
+                                        .withField("fragment_fallback_delay", JsonPrimitive("500ms"))
+                                }
+                                retryNote = NOTE_TLS_RECORD_FRAGMENT
+                            }
+                        } else {
+                            retryNote = NOTE_DNS_FALLBACK_RETRY
+                        }
                     }
 
-                    outbound = attemptOutbound
                     links.add(
                         PlanLink(
                             tag = tag,
@@ -139,7 +214,7 @@ class ConnectionPlan(val links: List<PlanLink>) {
                 }
             }
 
-            return ConnectionPlan(links)
+            return ConnectionPlan(links, bridgeOutbound)
         }
     }
 }
@@ -182,7 +257,7 @@ object ConfigPlanner {
             "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001" -> "cloudflare-dns.com"
             "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844" -> "dns.google"
             "77.88.8.8", "77.88.8.1" -> "common.dot.dns.yandex.net"
-            else -> ip
+            else -> null
         }
 
         return buildJsonObject {
@@ -192,7 +267,10 @@ object ConfigPlanner {
             put("path", "/dns-query")
             put("tls", buildJsonObject {
                 put("enabled", true)
-                put("server_name", serverName)
+                // RFC 6066: не передаём IP-литерал в SNI для неизвестных DoH-серверов.
+                if (serverName != null) {
+                    put("server_name", serverName)
+                }
                 put("min_version", "1.2")
                 if (useUtls) {
                     put("utls", buildJsonObject {
@@ -221,7 +299,7 @@ object ConfigPlanner {
         }
     }
 
-    private fun buildDnsRules(settings: Settings): JsonArray {
+    private fun buildDnsRules(settings: Settings, tun: Boolean): JsonArray {
         val domainGroups = java.util.TreeMap<DnsGroupKey, MutableList<String>>()
         for (rule in settings.routes.rules) {
             when (val t = rule.target) {
@@ -247,6 +325,17 @@ object ConfigPlanner {
                     put("server", if (key.path == RoutePath.Vpn) "via-vip" else "direct-dns")
                 })
             }
+            if (tun && settings.routes.default == RoutePath.Direct) {
+                add(buildJsonObject {
+                    put("domain", buildJsonArray {
+                        add(JsonPrimitive("dns.google"))
+                        add(JsonPrimitive("cloudflare-dns.com"))
+                        add(JsonPrimitive("dns.quad9.net"))
+                        add(JsonPrimitive("mozilla.cloudflare-dns.com"))
+                    })
+                    put("server", "via-vip")
+                })
+            }
             if (settings.routes.default == RoutePath.Direct) {
                 add(buildJsonObject {
                     put("domain_suffix", buildJsonArray {
@@ -266,6 +355,7 @@ object ConfigPlanner {
         tun: Boolean,
         ports: EnginePorts,
         initialLinkIndex: Int = 0,
+        cacheFilePath: String? = "cache.db",
     ): JsonObject {
         require(plan.links.isNotEmpty()) { "План подключения пуст." }
 
@@ -275,6 +365,14 @@ object ConfigPlanner {
         val users = ArrayList<JsonObject>()
         val tags = ArrayList<String>()
         val wgDnsServers = ArrayList<JsonObject>()
+
+        plan.bridgeOutbound?.let { bridgeOut ->
+            if (bridgeOut.stringField("type") == "wireguard") {
+                endpoints.add(bridgeOut)
+            } else {
+                servers.add(bridgeOut)
+            }
+        }
 
         for (link in plan.links) {
             val isWireGuard = link.outbound.stringField("type") == "wireguard"
@@ -377,6 +475,8 @@ object ConfigPlanner {
             put("type", "direct")
             put("tag", "direct")
             put("domain_resolver", "direct-dns")
+            put("connect_timeout", "5s")
+            put("udp_fragment", true)
         })
 
         val bootstrap = dnsServer(settings.dns, "bootstrap", settings.secureDns, useUtls = true)
@@ -396,7 +496,8 @@ object ConfigPlanner {
             // Тот же сервер, TLS и ключ. Ни один выход не ведёт в direct.
             val paths = ArrayList<String>(plan.links.size + 1)
             paths.add("vip")
-            for (link in plan.links) {
+
+        for (link in plan.links) {
                 if (!ConnectionPlan.isInteractive(link)) continue
                 val tag = "interactive-${link.tag}"
                 servers.add(link.outbound.withField("tag", JsonPrimitive(tag)))
@@ -443,6 +544,7 @@ object ConfigPlanner {
             })
         }
         if (tun) {
+            val tunMtu = if (plan.bridgeOutbound != null) settings.mtu.coerceAtMost(1320) else settings.mtu
             inbounds.add(buildJsonObject {
                 put("type", "tun")
                 put("tag", "vpn-in")
@@ -451,7 +553,8 @@ object ConfigPlanner {
                     add(JsonPrimitive("172.30.250.1/30"))
                     add(JsonPrimitive("fdfe:dcba:9876::1/126"))
                 })
-                put("mtu", settings.mtu)
+                put("mtu", tunMtu)
+                put("udp_timeout", "5m")
                 put("auto_route", true)
                 put("strict_route", true)
                 put("dns_mode", "hijack")
@@ -475,10 +578,13 @@ object ConfigPlanner {
                 put("disabled", true)
             })
             put("experimental", buildJsonObject {
-                put("cache_file", buildJsonObject {
-                    put("enabled", true)
-                    put("path", "cache.db")
-                })
+                if (cacheFilePath != null) {
+                    put("cache_file", buildJsonObject {
+                        put("enabled", true)
+                        put("path", cacheFilePath)
+                        put("store_dns", true)
+                    })
+                }
                 put("clash_api", buildJsonObject {
                     put("external_controller", "127.0.0.1:${ports.apiPort}")
                     put("secret", ports.apiSecret)
@@ -503,11 +609,11 @@ object ConfigPlanner {
                     add(localHosts)
                     wgDnsServers.forEach { add(it) }
                 })
-                put("rules", buildDnsRules(settings))
+                put("rules", buildDnsRules(settings, tun))
                 put("final", "via-vip")
                 put("strategy", "ipv4_only")
                 put("reverse_mapping", tun && hasDomainRules)
-                put("cache_capacity", 4096)
+                put("cache_capacity", 8192)
                 put("optimistic", buildJsonObject {
                     put("enabled", true)
                     put("timeout", "1h")

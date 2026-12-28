@@ -7,52 +7,127 @@ pub(super) struct Link {
     pub reserve: bool,
     pub retry: Option<&'static str>,
     outbound: Value,
+    bridge_outbound: Option<Value>,
 }
 pub(super) struct Plan(pub Vec<Link>);
 
+fn apply_dialer_tuning(outbound: &mut Value) {
+    if outbound["type"] != "wireguard" {
+        outbound["connect_timeout"] = json!("5s");
+        outbound["tcp_keep_alive"] = json!("30s");
+        outbound["tcp_keep_alive_interval"] = json!("10s");
+        outbound["udp_fragment"] = json!(true);
+    }
+}
+
 impl Plan {
     pub fn new(primary: &Endpoint, reserve: Option<&Endpoint>, settings: &Settings) -> Self {
+        Self::new_with_bridge(primary, reserve, None, settings)
+    }
+
+    pub(super) fn new_with_bridge(
+        primary: &Endpoint,
+        reserve: Option<&Endpoint>,
+        bridge: Option<&Endpoint>,
+        settings: &Settings,
+    ) -> Self {
+        let bridge_out = bridge.map(|b| {
+            let mut bo = b.outbound.clone();
+            bo["tag"] = json!("bridge-out");
+            if b.server.parse::<std::net::IpAddr>().is_err() {
+                bo["domain_resolver"] = json!({"server":"bootstrap","strategy":"prefer_ipv4"});
+            }
+            if settings.strict && bo["tls"]["enabled"] == true {
+                bo["tls"]["min_version"] = json!("1.2");
+            }
+            apply_dialer_tuning(&mut bo);
+            bo
+        });
         let mut links = vec![];
         for (is_reserve, e) in [(false, Some(primary)), (true, reserve)] {
             let Some(e) = e else { continue };
             let mut outbound = e.outbound.clone();
+            let has_host = e.server.parse::<std::net::IpAddr>().is_err();
             // До установки первого соединения требуется только адрес VPN-сервера.
             // Разрешение назначения и DNS-клиентов не должны попасть в bootstrap.
-            if e.server.parse::<std::net::IpAddr>().is_err() {
+            if has_host {
                 outbound["domain_resolver"] =
                     json!({"server":"bootstrap","strategy":"prefer_ipv4"});
             }
-            let can_retry = settings.tls_retry
-                && outbound["tls"]["enabled"] == true
-                && !matches!(e.protocol, "Hysteria 2" | "TUIC")
-                && outbound["tls"]["insecure"] != true;
             if settings.strict && outbound["tls"]["enabled"] == true {
                 outbound["tls"]["min_version"] = json!("1.2");
             }
+            apply_dialer_tuning(&mut outbound);
+            if !is_reserve {
+                if let Some(bo) = &bridge_out {
+                    let mut bridged = outbound.clone();
+                    let tag = format!("link-{}", links.len());
+                    bridged["tag"] = json!(tag);
+                    bridged["detour"] = json!("bridge-out");
+                    links.push(Link {
+                        tag,
+                        reserve: false,
+                        retry: None,
+                        outbound: bridged,
+                        bridge_outbound: Some(bo.clone()),
+                    });
+                }
+            }
+            let can_tls_retry = settings.tls_retry
+                && outbound["tls"]["enabled"] == true
+                && !matches!(e.protocol, "Hysteria 2" | "TUIC")
+                && outbound["tls"]["insecure"] != true;
+            let can_dns_fallback = has_host
+                && settings.tls_retry
+                && settings.secure_dns
+                && settings.dns != "77.88.8.8";
+            let can_retry = can_tls_retry || can_dns_fallback;
             for attempt in 0..=usize::from(can_retry) {
                 let tag = format!("link-{}", links.len());
                 outbound["tag"] = json!(tag);
                 let retry = if attempt == 0 {
-                    None
-                } else if outbound["tls"]["reality"]["enabled"] == true {
-                    // REALITY в 1.14.11 не использует обёртку record_fragment.
-                    // Сохраняем ключи, SNI, short ID, поток и проверку сервера.
-                    let fp = &mut outbound["tls"]["utls"]["fingerprint"];
-                    *fp = if *fp == "firefox" {
-                        json!("chrome")
+                    if !is_reserve && bridge_out.is_some() {
+                        Some("Подключено напрямую без моста.")
                     } else {
-                        json!("firefox")
-                    };
-                    Some("Подключено с резервным профилем uTLS для REALITY.")
+                        None
+                    }
                 } else {
-                    outbound["tls"]["record_fragment"] = json!(true);
-                    Some("Установлено соединение с разделением записей TLS.")
+                    if can_dns_fallback {
+                        outbound["domain_resolver"] =
+                            json!({"server":"direct-dns","strategy":"prefer_ipv4"});
+                    }
+                    if can_tls_retry {
+                        if outbound["tls"]["reality"]["enabled"] == true {
+                            // REALITY в 1.14.11 не использует обёртку record_fragment.
+                            // Сохраняем ключи, SNI, short ID, поток и проверку сервера.
+                            if outbound["transport"]["type"] == "grpc" {
+                                // Не смешиваем chrome и firefox на параллельных потоках gRPC.
+                                Some("Подключено через резервный канал gRPC.")
+                            } else {
+                                let fp = &mut outbound["tls"]["utls"]["fingerprint"];
+                                *fp = if *fp == "firefox" {
+                                    json!("chrome")
+                                } else {
+                                    json!("firefox")
+                                };
+                                Some("Подключено с резервным профилем uTLS для REALITY.")
+                            }
+                        } else {
+                            outbound["tls"]["record_fragment"] = json!(true);
+                            outbound["tls"]["fragment"] = json!(true);
+                            outbound["tls"]["fragment_fallback_delay"] = json!("500ms");
+                            Some("Установлено соединение с разделением записей TLS.")
+                        }
+                    } else {
+                        Some("Подключено через резервный bootstrap DNS.")
+                    }
                 };
                 links.push(Link {
                     tag,
                     reserve: is_reserve,
                     retry,
                     outbound: outbound.clone(),
+                    bridge_outbound: None,
                 });
             }
         }
@@ -66,6 +141,7 @@ impl Plan {
         self.0.len() >= 2
             && !self.0[0].reserve
             && !self.0[1].reserve
+            && self.0[0].bridge_outbound.is_none() == self.0[1].bridge_outbound.is_none()
             && self.0[..2].iter().all(|link| {
                 link.outbound["transport"]["type"] == "grpc"
                     && link.outbound["tls"]["enabled"] == true
@@ -135,15 +211,20 @@ fn dns_server(ip: &str, tag: &str, secure: bool, use_utls: bool) -> Value {
         };
     }
     let name = match ip {
-        "9.9.9.9" | "149.112.112.112" | "2620:fe::fe" | "2620:fe::9" => "dns.quad9.net",
+        "9.9.9.9" | "149.112.112.112" | "2620:fe::fe" | "2620:fe::9" => Some("dns.quad9.net"),
         "1.1.1.1" | "1.0.0.1" | "2606:4700:4700::1111" | "2606:4700:4700::1001" => {
-            "cloudflare-dns.com"
+            Some("cloudflare-dns.com")
         }
-        "8.8.8.8" | "8.8.4.4" | "2001:4860:4860::8888" | "2001:4860:4860::8844" => "dns.google",
-        "77.88.8.8" | "77.88.8.1" => "common.dot.dns.yandex.net",
-        _ => ip,
+        "8.8.8.8" | "8.8.4.4" | "2001:4860:4860::8888" | "2001:4860:4860::8844" => {
+            Some("dns.google")
+        }
+        "77.88.8.8" | "77.88.8.1" => Some("common.dot.dns.yandex.net"),
+        _ => None,
     };
-    let mut tls = json!({"enabled":true,"server_name":name,"min_version":"1.2"});
+    let mut tls = json!({"enabled":true,"min_version":"1.2"});
+    if let Some(sni) = name {
+        tls["server_name"] = json!(sni);
+    }
     if use_utls {
         tls["utls"] = json!({"enabled":true,"fingerprint":"chrome"});
     }
@@ -177,7 +258,21 @@ impl Control {
             json!({"type":"udp","tag":"direct-dns","server":"77.88.8.8"})
         };
         let mut dns_servers = vec![bootstrap, remote, local_hosts, direct_dns];
+        let mut has_bridge = false;
+        let mut bridge_added = false;
         for link in &plan.0 {
+            if let Some(bo) = &link.bridge_outbound {
+                has_bridge = true;
+                if !bridge_added {
+                    let target = if bo["type"] == "wireguard" {
+                        &mut endpoints
+                    } else {
+                        &mut servers
+                    };
+                    target.push(bo.clone());
+                    bridge_added = true;
+                }
+            }
             let is_wg = link.outbound["type"] == "wireguard";
             let target = if is_wg { &mut endpoints } else { &mut servers };
             target.push(link.outbound.clone());
@@ -232,7 +327,13 @@ impl Control {
             servers.push(json!({"type":"selector","tag":"vip","outbounds":tags,
                 "default":tags[default_index],"interrupt_exist_connections":!plan.primary_grpc_pair()}));
         }
-        servers.push(json!({"type":"direct","tag":"direct","domain_resolver":"direct-dns"}));
+        servers.push(json!({
+            "type":"direct",
+            "tag":"direct",
+            "domain_resolver":"direct-dns",
+            "connect_timeout":"5s",
+            "udp_fragment":true
+        }));
         if let Some(group) = interactive {
             // Игровой UDP и DoH не ждут повторных передач веб-загрузок.
             // Тот же сервер, TLS и ключ. Ни один выход не ведёт в direct.
@@ -257,10 +358,16 @@ impl Control {
             json!({"type":"http","tag":"health","listen":"127.0.0.1","listen_port":self.health,"users":users}),
         ];
         if tun {
+            let tun_mtu = if has_bridge {
+                settings.mtu.min(1320)
+            } else {
+                settings.mtu
+            };
             inbound.push(
                 json!({"type":"tun","tag":"vpn-in","interface_name":"VIP-VPN",
-                "address":["172.30.250.1/30","fdfe:dcba:9876::1/126"],"mtu":settings.mtu,
-                "auto_route":true,"strict_route":true,"dns_mode":"hijack","stack":"gvisor"}),
+                "address":["172.30.250.1/30","fdfe:dcba:9876::1/126"],"mtu":tun_mtu,
+                "auto_route":true,"strict_route":true,"dns_mode":"hijack","stack":"gvisor",
+                "udp_timeout":"5m"}),
             );
         }
         let domains = settings.routes.rules.iter().any(|r| {
@@ -274,6 +381,17 @@ impl Control {
         if settings.routes.default == crate::routing::Path::Direct {
             dns_rules
                 .push(json!({"domain_suffix":[".ru",".xn--p1ai",".su"],"server":"direct-dns"}));
+            if tun {
+                dns_rules.push(json!({
+                    "domain":[
+                        "dns.google",
+                        "cloudflare-dns.com",
+                        "dns.quad9.net",
+                        "mozilla.cloudflare-dns.com"
+                    ],
+                    "server":"via-vip"
+                }));
+            }
         }
         let mut experimental = json!({"clash_api":{
             "external_controller":format!("127.0.0.1:{}",self.api),
@@ -284,7 +402,8 @@ impl Control {
         if let Some(path) = cache_file {
             experimental["cache_file"] = json!({
                 "enabled": true,
-                "path": path.to_string_lossy()
+                "path": path.to_string_lossy(),
+                "store_dns": true
             });
         }
         json!({
@@ -296,7 +415,7 @@ impl Control {
             "dns":{"servers":dns_servers,
                 "rules":dns_rules,
                 "final":"via-vip","strategy":"ipv4_only","reverse_mapping":tun && domains,
-                "cache_capacity":4096,"optimistic":{"enabled":true,"timeout":"1h"},"timeout":"6s"}
+                "cache_capacity":8192,"optimistic":{"enabled":true,"timeout":"1h"},"timeout":"6s"}
         })
     }
 
@@ -466,5 +585,81 @@ mod tests {
         reply["TC"] = json!(false);
         reply["Status"] = json!(2);
         assert!(!has_ipv4_answer(&reply));
+    }
+
+    #[test]
+    fn custom_doh_omits_ip_literal_sni() {
+        let custom = dns_server("94.140.14.14", "bootstrap", true, true);
+        assert_eq!(custom["type"], "https");
+        assert!(custom["tls"].get("server_name").is_none());
+        let known = dns_server("9.9.9.9", "bootstrap", true, true);
+        assert_eq!(known["tls"]["server_name"], "dns.quad9.net");
+    }
+
+    #[test]
+    fn bridge_and_tuning_and_grpc_fp_consistency() {
+        use base64::Engine;
+        let ctl = Control::new(0).unwrap();
+        let pbk = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([5u8; 32]);
+        let primary = Endpoint::parse(&format!(
+            "vless://cb697c6a-c3ee-4763-b186-19b0d45be993@example.org:443?security=reality&sni=cdn.example.org&pbk={pbk}&sid=ab&type=grpc&serviceName=svc&fp=chrome"
+        ))
+        .unwrap();
+        let bridge = Endpoint::parse("hy2://pass@198.51.100.2:443?sni=b.example.org").unwrap();
+        let s = Settings {
+            mtu: 1400,
+            ..Settings::default()
+        };
+        let plan = Plan::new_with_bridge(&primary, None, Some(&bridge), &s);
+        // link-0: via bridge; link-1: direct primary attempt 0; link-2: direct primary attempt 1
+        assert_eq!(plan.0.len(), 3);
+        assert_eq!(plan.0[0].outbound["detour"], "bridge-out");
+        assert_eq!(plan.0[1].outbound["tls"]["utls"]["fingerprint"], "chrome");
+        assert_eq!(plan.0[2].outbound["tls"]["utls"]["fingerprint"], "chrome");
+        assert_eq!(
+            plan.0[2].outbound["domain_resolver"]["server"],
+            "direct-dns"
+        );
+        let cfg = ctl.config(&plan, &s, true, 0, Some(Path::new("cache.db")));
+        assert_eq!(cfg["experimental"]["cache_file"]["store_dns"], true);
+        assert_eq!(cfg["dns"]["cache_capacity"], 8192);
+        let tun = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert_eq!(tun["mtu"], 1320);
+        assert_eq!(tun["udp_timeout"], "5m");
+        assert_eq!(
+            cfg["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|o| o["tag"] == "bridge-out")
+                .count(),
+            1
+        );
+
+        let hy2 = Endpoint::parse("hy2://pass@hop.example.org:443").unwrap();
+        let hy2_plan = Plan::new(&hy2, None, &s);
+        assert_eq!(hy2_plan.0.len(), 2);
+        assert_eq!(
+            hy2_plan.0[1].outbound["domain_resolver"]["server"],
+            "direct-dns"
+        );
+        assert_eq!(
+            hy2_plan.0[1].retry,
+            Some("Подключено через резервный bootstrap DNS.")
+        );
+
+        let tls = Endpoint::parse("trojan://secret@example.org:443?sni=example.org").unwrap();
+        let tls_plan = Plan::new(&tls, None, &s);
+        assert_eq!(tls_plan.0[1].outbound["tls"]["record_fragment"], true);
+        assert_eq!(tls_plan.0[1].outbound["tls"]["fragment"], true);
+        assert_eq!(
+            tls_plan.0[1].outbound["tls"]["fragment_fallback_delay"],
+            "500ms"
+        );
     }
 }

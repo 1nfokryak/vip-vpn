@@ -221,42 +221,57 @@ impl App {
         }
         self.enable(
             UPDATE,
-            self.update_check.is_none() && self.update_dl.is_none(),
+            self.update_check.is_none()
+                && self.update_dl.is_none()
+                && self.update_install.is_none(),
         );
         self.refresh(UPDATE);
         self.invalidate_dialog();
     }
     fn install_update(&mut self, version: String, staged: crate::update::StagedUpdate) {
+        if self.update_install.is_some() {
+            if staged.exists() {
+                self.staged_update = Some((version, staged));
+            }
+            return;
+        }
         if self.busy() {
             self.staged_update = Some((version, staged));
             self.sync_update_button();
             self.warn("Установка возможна только после отключения VPN.");
             return;
         }
-        super::release_instance_lock();
-        match crate::update::swap_and_relaunch(&staged) {
-            Ok(()) => unsafe {
-                if self.tray {
-                    Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
-                    self.tray = false;
-                }
-                DestroyWindow(self.hwnd);
-            },
-            Err(err) => {
-                if !super::reacquire_instance_lock() {
-                    self.log("Не удалось повторно захватить блокировку экземпляра приложения.");
-                }
-                if staged.exists() {
-                    self.staged_update = Some((version, staged));
-                }
-                self.sync_update_button();
-                let msg = format!("Не удалось установить обновление: {err:#}");
-                self.log(&msg);
-                self.warn(&msg);
+        if self.page != Page::Update {
+            if !self.dialog.is_null() {
+                self.close_dialog();
             }
+            self.open(Page::Update);
         }
+        self.status = "Проверка и установка обновления…".to_owned();
+        self.log("Проверка и установка обновления…");
+        self.enable(CANCEL, false);
+        self.invalidate_dialog();
+        self.update_tray();
+        let (s, r) = mpsc::channel();
+        // Не освобождаем блокировку экземпляра заранее: это происходит строго
+        // после всех проверок файла/подписи прямо перед запуском новой версии.
+        std::thread::spawn(move || {
+            let res = crate::update::swap_and_relaunch_with(&staged, || {
+                super::release_instance_lock();
+            });
+            let msg = match res {
+                Ok(()) => Ok(()),
+                Err(err) => Err((format!("{err:#}"), Some(staged))),
+            };
+            let _ = s.send(msg);
+        });
+        self.update_install = Some(UpdateInstall { version, result: r });
+        self.sync_update_button();
     }
     fn cancel_update(&mut self) {
+        if self.update_install.is_some() {
+            return;
+        }
         if let Some(dl) = self.update_dl.take() {
             dl.control.cancel();
             self.log("Загрузка обновления отменена.");
@@ -273,7 +288,8 @@ impl App {
     }
     #[cfg(debug_assertions)]
     fn start_qa_update_preview(&mut self) {
-        if self.update_check.is_some() || self.update_dl.is_some() {
+        if self.update_check.is_some() || self.update_dl.is_some() || self.update_install.is_some()
+        {
             return;
         }
         let total = 48u64 * 1024 * 1024;
@@ -327,7 +343,8 @@ impl App {
         self.log("Запущен предпросмотр окна загрузки обновления.");
     }
     fn spawn_update_check(&mut self, manual: bool, proxy: Option<Zeroizing<String>>) {
-        if self.update_check.is_some() || self.update_dl.is_some() {
+        if self.update_check.is_some() || self.update_dl.is_some() || self.update_install.is_some()
+        {
             if manual {
                 self.warn("Проверка или загрузка обновления уже выполняется.");
             }
@@ -368,6 +385,45 @@ impl App {
         }
         self.sync_update_button();
     }
+    fn begin_update_download(
+        &mut self,
+        release: crate::update::Release,
+        proxy: Option<Zeroizing<String>>,
+    ) {
+        if self.update_dl.is_some() || self.update_install.is_some() {
+            return;
+        }
+        let ver = release.version.clone();
+        let size = release.size();
+        if self.page != Page::Update {
+            if !self.dialog.is_null() {
+                self.close_dialog();
+            }
+            self.open(Page::Update);
+        }
+        let via_vpn = proxy.is_some();
+        let control = Arc::new(crate::update::DownloadControl::new(size));
+        let bg_ctrl = Arc::clone(&control);
+        let (s, dl_r) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = s.send(crate::update::download_verified_with_progress(
+                &release,
+                proxy.as_deref().map(String::as_str),
+                Some(&bg_ctrl),
+            ));
+        });
+        self.update_dl = Some(UpdateDownload {
+            version: ver,
+            defer_install: self.busy(),
+            via_vpn,
+            control,
+            tracker: ProgressTracker::new(size),
+            result: dl_r,
+        });
+        self.sync_update_button();
+        self.invalidate_dialog();
+        self.log("Загрузка обновления…");
+    }
     fn prompt_update_release(
         &mut self,
         release: crate::update::Release,
@@ -392,43 +448,44 @@ impl App {
             &msg,
             move |a| {
                 a.update_offer = None;
-                if a.update_route().ok().as_ref() != Some(&proxy) {
-                    if a.page == Page::Update {
-                        a.close_dialog();
+                let current_proxy = match a.update_route() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if a.page == Page::Update {
+                            a.close_dialog();
+                        }
+                        a.warn(&e.to_string());
+                        return;
                     }
-                    a.warn("Состояние подключения изменилось. Повторите проверку обновлений.");
+                };
+                if proxy.is_some() && current_proxy.is_none() {
+                    let confirm_ver = release.version.clone();
+                    a.queue_prompt_or(
+                        &format!(
+                            "VPN отключён. Скачать обновление VIP VPN ({confirm_ver}) напрямую через текущее подключение Windows?"
+                        ),
+                        move |a| {
+                            let fresh_proxy = match a.update_route() {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    if a.page == Page::Update {
+                                        a.close_dialog();
+                                    }
+                                    a.warn(&e.to_string());
+                                    return;
+                                }
+                            };
+                            a.begin_update_download(release, fresh_proxy);
+                        },
+                        |a| {
+                            if a.page == Page::Update {
+                                a.close_dialog();
+                            }
+                        },
+                    );
                     return;
                 }
-                if a.page != Page::Update {
-                    if !a.dialog.is_null() {
-                        a.close_dialog();
-                    }
-                    a.open(Page::Update);
-                }
-                let via_vpn = proxy.is_some();
-                let control = Arc::new(crate::update::DownloadControl::new(size));
-                let bg_ctrl = Arc::clone(&control);
-                let (s, dl_r) = mpsc::channel();
-                let dl_proxy = proxy.clone();
-                let rel = release;
-                std::thread::spawn(move || {
-                    let _ = s.send(crate::update::download_verified_with_progress(
-                        &rel,
-                        dl_proxy.as_deref().map(String::as_str),
-                        Some(&bg_ctrl),
-                    ));
-                });
-                a.update_dl = Some(UpdateDownload {
-                    version: ver,
-                    defer_install: a.busy(),
-                    via_vpn,
-                    control,
-                    tracker: ProgressTracker::new(size),
-                    result: dl_r,
-                });
-                a.sync_update_button();
-                a.invalidate_dialog();
-                a.log("Загрузка обновления…");
+                a.begin_update_download(release, current_proxy);
             },
             |a| {
                 a.update_offer = None;
@@ -458,7 +515,11 @@ impl App {
                 return;
             }
             if self.busy() {
-                self.warn("Обновление готово. После отключения VPN нажмите «Обновления» ещё раз.");
+                if manual {
+                    self.warn(
+                        "Обновление готово. После отключения VPN нажмите «Обновления» ещё раз.",
+                    );
+                }
             } else if manual {
                 self.queue_prompt(
                     &format!(
@@ -473,7 +534,8 @@ impl App {
             }
             return;
         }
-        if self.update_check.is_some() || self.update_dl.is_some() {
+        if self.update_check.is_some() || self.update_dl.is_some() || self.update_install.is_some()
+        {
             if manual {
                 self.warn("Проверка или загрузка обновления уже выполняется.");
             }
@@ -731,6 +793,7 @@ impl App {
             retry: self.checked(RETRY),
             auto: self.checked(AUTO),
             reserve: reserve.map(Profile::identity),
+            bridge: self.state.settings.bridge,
             strict: self.checked(STRICT),
             secure_dns: self.checked(SECURE_DNS),
             block_quic: self.checked(BLOCK_QUIC),
@@ -888,6 +951,9 @@ impl App {
         self.connect_after_warning(test)
     }
     fn force_quit(&mut self) {
+        if self.update_install.is_some() {
+            return;
+        }
         if self.tray {
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
@@ -927,6 +993,10 @@ impl App {
     }
     fn command(&mut self, id: usize, code: u32) -> Result<()> {
         if id == EXIT {
+            if self.update_install.is_some() {
+                self.log("Идёт установка обновления. Дождитесь завершения перезапуска.");
+                return Ok(());
+            }
             self.quit();
             return Ok(());
         }
@@ -948,11 +1018,14 @@ impl App {
                 self.cancel_update();
                 return Ok(());
             }
+            if self.update_install.is_some() {
+                return Ok(());
+            }
             self.draft = None;
             self.close_dialog();
             return Ok(());
         }
-        if self.loading.is_some() {
+        if self.loading.is_some() || self.update_install.is_some() {
             return Ok(());
         }
         let sub_busy = self.page == Page::Subscription && matches!(id, OK | 1 | PASTE | REVEAL);
@@ -1194,6 +1267,7 @@ impl App {
     }
 
     pub(super) fn drain_worker_events(&mut self) {
+        let mut latest_traffic: Option<(u64, u64)> = None;
         while let Some(w) = &self.worker {
             let e = match w.recv.try_recv() {
                 Ok(e) => e,
@@ -1202,7 +1276,28 @@ impl App {
                     Event::End(Some("Сетевой процесс остановился.".into()))
                 }
             };
+            // Сохраняем только последний замер трафика за пакет событий,
+            // чтобы после закрытия модального окна не делить секундную дельту на 0.1 с.
+            if let Event::Traffic(down, up) = e {
+                if !self.stopping {
+                    latest_traffic = Some((down, up));
+                }
+                continue;
+            }
+            if matches!(e, Event::End(_))
+                || matches!(e, Event::Stage(msg) if msg.starts_with("Переподключение"))
+            {
+                latest_traffic = None;
+            }
             self.on_event(e);
+        }
+        if let Some((down, up)) = latest_traffic {
+            if !self.stopping && self.worker.is_some() {
+                self.traffic.update(down, up);
+                if self.page == Page::Log && !self.tray {
+                    self.invalidate_dialog();
+                }
+            }
         }
     }
     fn on_event(&mut self, event: Event) {
@@ -1274,6 +1369,9 @@ impl App {
                     self.invalidate_dialog();
                 }
                 return;
+            }
+            Event::Notice(msg) => {
+                self.log(&msg);
             }
             Event::Alert(err) => {
                 if let Some(i) = self.active_server {
@@ -1360,6 +1458,7 @@ impl App {
             && unsafe { IsIconic(self.hwnd) == 0 }
             && !self.has_modals()
             && self.dialog.is_null()
+            && self.update_install.is_none()
         {
             if let Some((release, proxy)) = self.pending_update.take() {
                 self.prompt_update_release(release, proxy);
@@ -1440,7 +1539,7 @@ impl App {
                 self.update_dl = None;
                 let deferred = defer_install || self.busy();
                 self.update_offer = None;
-                if self.page == Page::Update {
+                if self.page == Page::Update && (cancelled || deferred || r.is_err()) {
                     self.close_dialog();
                 }
                 if !cancelled {
@@ -1470,6 +1569,55 @@ impl App {
                     }
                 } else {
                     self.sync_update_button();
+                }
+            }
+        }
+        if let Some(install) = &self.update_install {
+            let result = match install.result.try_recv() {
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(("Установка обновления прервана.".to_owned(), None)))
+                }
+                _ => None,
+            };
+            if let Some(r) = result {
+                let ver = install.version.clone();
+                self.update_install = None;
+                match r {
+                    Ok(()) => unsafe {
+                        if self.tray {
+                            Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
+                            self.tray = false;
+                        }
+                        DestroyWindow(self.hwnd);
+                        return;
+                    },
+                    Err((err, staged)) => {
+                        if !super::reacquire_instance_lock() {
+                            self.log(
+                                "Не удалось повторно захватить блокировку экземпляра приложения.",
+                            );
+                        }
+                        if !self.busy() {
+                            self.status = "Отключено".to_owned();
+                        }
+                        if let Some(staged) = staged {
+                            if staged.exists() {
+                                self.staged_update = Some((ver, staged));
+                            }
+                        }
+                        self.enable(CANCEL, true);
+                        if self.page == Page::Update {
+                            self.close_dialog();
+                        }
+                        self.sync_update_button();
+                        self.invalidate();
+                        self.update_tray();
+                        let msg = format!("Не удалось установить обновление: {err}");
+                        self.log(&msg);
+                        self.warn(&msg);
+                        return;
+                    }
                 }
             }
         }

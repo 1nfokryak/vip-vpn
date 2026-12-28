@@ -53,6 +53,8 @@ pub struct Settings {
     pub tls_retry: bool,
     pub network_lock: bool,
     pub reserve: Option<[u8; 32]>,
+    #[serde(default)]
+    pub bridge: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_pause: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -76,6 +78,7 @@ impl Default for Settings {
             tls_retry: true,
             network_lock: false,
             reserve: None,
+            bridge: None,
             auto_pause: false,
             auto_pause_packages: Vec::new(),
         }
@@ -117,17 +120,23 @@ impl Settings {
     }
 }
 
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_unspecified()
+        && !(ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
+}
+
 fn is_public_probe_host(url: &url::Url) -> bool {
     match url.host() {
-        Some(url::Host::Ipv4(ip)) => {
-            !ip.is_loopback()
-                && !ip.is_private()
-                && !ip.is_link_local()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
-        }
+        Some(url::Host::Ipv4(ip)) => is_public_ipv4(ip),
         Some(url::Host::Ipv6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_public_ipv4(v4);
+            }
             let seg0 = ip.segments()[0];
             !ip.is_loopback()
                 && !ip.is_unspecified()
@@ -153,6 +162,10 @@ pub struct State {
 impl State {
     pub fn reserve_index(&self) -> Option<usize> {
         let id = self.settings.reserve?;
+        self.profiles.iter().position(|p| p.identity() == id)
+    }
+    pub fn bridge_index(&self) -> Option<usize> {
+        let id = self.settings.bridge?;
         self.profiles.iter().position(|p| p.identity() == id)
     }
     pub fn current(&self) -> Option<&Profile> {
@@ -198,9 +211,10 @@ impl State {
         bundle.settings.validate()?;
         let mut next = self.clone();
         next.settings = bundle.settings;
-        // Выбор доверенного резерва принадлежит владельцу ПК. Файл не может
+        // Выбор доверенного резерва и моста принадлежит владельцу ПК. Файл не может
         // назначить свой ключ или снять ранее включённую защиту.
         next.settings.reserve = self.settings.reserve;
+        next.settings.bridge = self.settings.bridge;
         next.settings.network_lock |= self.settings.network_lock;
         if self.settings.network_lock && self.settings.mode == Mode::Tun {
             next.settings.mode = Mode::Tun;
@@ -217,6 +231,9 @@ impl State {
         };
         if next.reserve_index().is_none() {
             next.settings.reserve = None;
+        }
+        if next.bridge_index().is_none() {
+            next.settings.bridge = None;
         }
         next.validate()?;
         *self = next;
@@ -245,6 +262,7 @@ impl Bundle {
     pub fn export_settings(settings: &Settings) -> Result<String> {
         let mut clean = settings.clone();
         clean.reserve = None;
+        clean.bridge = None;
         clean.validate()?;
         let bundle = Self {
             format: BUNDLE_FORMAT.to_owned(),
@@ -283,6 +301,7 @@ impl Bundle {
             Endpoint::parse(&p.key)?.check_security(bundle.settings.strict)?;
         }
         bundle.settings.reserve = None;
+        bundle.settings.bridge = None;
         Ok(bundle)
     }
 }
@@ -418,6 +437,9 @@ pub(crate) fn recover_state(plain: &[u8]) -> Result<State> {
         new_selected.unwrap_or_else(|| old_selected.min(s.profiles.len().saturating_sub(1)));
     if s.reserve_index().is_none() {
         s.settings.reserve = None;
+    }
+    if s.bridge_index().is_none() {
+        s.settings.bridge = None;
     }
     s.validate()?;
     Ok(s)
@@ -636,6 +658,10 @@ mod tests {
             "https://[::1]/",
             "https://[fc00::1]/",
             "https://[fe80::1]/",
+            "https://100.64.0.1/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:10.0.0.1]/",
+            "https://[::ffff:100.64.0.1]/",
         ] {
             s.probe = bad_probe.into();
             assert!(
@@ -779,5 +805,43 @@ mod tests {
         assert!(parsed_default.settings.block_quic);
         assert_eq!(state.apply_bundle(parsed_default).unwrap(), 0);
         assert!(state.settings.block_quic);
+    }
+
+    #[test]
+    fn bridge_defaults_none_preserved_in_bundle_and_cleared_on_recover() {
+        let legacy: Settings = serde_json::from_str(r#"{"port":20808}"#).unwrap();
+        assert_eq!(legacy.bridge, None);
+
+        let mut state = State::default();
+        let saved = Profile::new("hy2://pass@bridge.example.org", "").unwrap();
+        let bridge_id = saved.identity();
+        state.settings.bridge = Some(bridge_id);
+        state.merge(vec![saved]).unwrap();
+
+        let imported = Profile::new("hy2://pass@other.example.org", "").unwrap();
+        let bundle = Bundle {
+            format: BUNDLE_FORMAT.into(),
+            version: BUNDLE_VERSION,
+            settings: Settings {
+                bridge: Some(imported.identity()),
+                ..Settings::default()
+            },
+            profiles: vec![imported],
+        };
+        let parsed = Bundle::parse(&serde_json::to_string(&bundle).unwrap()).unwrap();
+        assert_eq!(parsed.settings.bridge, None);
+        assert_eq!(state.apply_bundle(parsed).unwrap(), 1);
+        assert_eq!(state.settings.bridge, Some(bridge_id));
+
+        let missing = State {
+            profiles: Vec::new(),
+            selected: 0,
+            settings: Settings {
+                bridge: Some([9u8; 32]),
+                ..Settings::default()
+            },
+        };
+        let recovered = recover_state(&serde_json::to_vec(&missing).unwrap()).unwrap();
+        assert_eq!(recovered.settings.bridge, None);
     }
 }

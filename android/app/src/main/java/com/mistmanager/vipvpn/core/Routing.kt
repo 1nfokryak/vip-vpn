@@ -18,6 +18,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
+import java.math.BigInteger
 import java.net.IDN
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -209,11 +210,45 @@ sealed class RouteTarget {
             require(n in 1..bits && (bits - n) <= trailing) {
                 "Проверьте маску и начальный адрес сети. Для всего трафика выберите маршрут по умолчанию."
             }
-            require(!ip.isLoopback && !ip.isUnspecified && !ip.isMulticast) {
-                "Нельзя маршрутизировать служебный адрес (loopback, unspecified или multicast)."
+            val start = BigInteger(1, ip.bytes)
+            val end = start.or(BigInteger.ONE.shiftLeft(bits - n).subtract(BigInteger.ONE))
+            val forbidden = if (ip.isV4) {
+                cidrOverlapsAny(start, end, FORBIDDEN_V4_RANGES)
+            } else {
+                cidrOverlapsAny(start, end, FORBIDDEN_V6_RANGES)
+            }
+            require(!ip.isLoopback && !ip.isUnspecified && !ip.isMulticast && !forbidden) {
+                "Нельзя маршрутизировать служебный адрес (loopback, unspecified, multicast или пересекающийся с ними диапазон)."
             }
             return Network(ip.toCanonicalString(), n)
         }
+
+        private fun cidrOverlapsAny(
+            start: BigInteger,
+            end: BigInteger,
+            ranges: List<Pair<BigInteger, BigInteger>>,
+        ): Boolean = ranges.any { (lo, hi) -> start <= hi && lo <= end }
+
+        private val FORBIDDEN_V4_RANGES: List<Pair<BigInteger, BigInteger>> = listOf(
+            // 0.0.0.0/8 (unspecified)
+            BigInteger.valueOf(0x0000_0000L) to BigInteger.valueOf(0x00FF_FFFFL),
+            // 127.0.0.0/8 (loopback)
+            BigInteger.valueOf(0x7F00_0000L) to BigInteger.valueOf(0x7FFF_FFFFL),
+            // 224.0.0.0/4 (multicast)
+            BigInteger.valueOf(0xE000_0000L) to BigInteger.valueOf(0xEFFF_FFFFL),
+            // 240.0.0.0/4 (reserved / broadcast)
+            BigInteger.valueOf(0xF000_0000L) to BigInteger.valueOf(0xFFFF_FFFFL),
+        )
+
+        private val FORBIDDEN_V6_RANGES: List<Pair<BigInteger, BigInteger>> = listOf(
+            // ::/128 (unspecified)
+            BigInteger.ZERO to BigInteger.ZERO,
+            // ::1/128 (loopback)
+            BigInteger.ONE to BigInteger.ONE,
+            // ff00::/8 (multicast)
+            BigInteger(1, ByteArray(16) { i -> if (i == 0) 0xFF.toByte() else 0 }) to
+                BigInteger(1, ByteArray(16) { 0xFF.toByte() }),
+        )
     }
 }
 
@@ -364,6 +399,7 @@ data class RoutingPolicy(
         val domainGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
         val appGroups = java.util.TreeMap<GroupKey, MutableList<String>>()
         var domains = false
+        var hasDirectDomains = false
         for (r in rules) {
             val info = r.target.groupForAndroid() ?: continue
             val value = when (val t = r.target) {
@@ -375,6 +411,9 @@ data class RoutingPolicy(
             val targetGroups = when (val t = r.target) {
                 is RouteTarget.Exact, is RouteTarget.Domain -> {
                     domains = true
+                    if (r.path == RoutePath.Direct) {
+                        hasDirectDomains = true
+                    }
                     domainGroups
                 }
                 is RouteTarget.Network -> {
@@ -442,7 +481,10 @@ data class RoutingPolicy(
             // Никогда не отправляем адрес собственного адаптера в direct.
             out.add(buildJsonObject {
                 put("inbound", "vpn-in")
-                put("ip_cidr", buildJsonArray { add(JsonPrimitive("172.30.250.0/30")) })
+                put("ip_cidr", buildJsonArray {
+                    add(JsonPrimitive("172.30.250.0/30"))
+                    add(JsonPrimitive("fdfe:dcba:9876::/126"))
+                })
                 put("action", "reject")
             })
         }
@@ -480,19 +522,21 @@ data class RoutingPolicy(
                     add(JsonPrimitive("http"))
                     add(JsonPrimitive("tls"))
                 })
-                put("timeout", "150ms")
+                put("timeout", "60ms")
             })
-            out.add(buildJsonObject {
-                put("ip_cidr", buildJsonArray {
-                    add(JsonPrimitive("0.0.0.0/0"))
-                    if (!tun) add(JsonPrimitive("::/0"))
+            if (!(blockQuic && default == RoutePath.Vpn && !hasDirectDomains)) {
+                out.add(buildJsonObject {
+                    put("ip_cidr", buildJsonArray {
+                        add(JsonPrimitive("0.0.0.0/0"))
+                        if (!tun) add(JsonPrimitive("::/0"))
+                    })
+                    put("network", "udp")
+                    put("port", 443)
+                    put("action", "sniff")
+                    put("sniffer", buildJsonArray { add(JsonPrimitive("quic")) })
+                    put("timeout", "60ms")
                 })
-                put("network", "udp")
-                put("port", 443)
-                put("action", "sniff")
-                put("sniffer", buildJsonArray { add(JsonPrimitive("quic")) })
-                put("timeout", "150ms")
-            })
+            }
         }
         // Сайт важнее публичного IP.
         pushGroups(domainGroups)
@@ -501,6 +545,19 @@ data class RoutingPolicy(
             pushGroups(publicV6IpGroups)
         }
         pushGroups(appGroups)
+        if (tun && default == RoutePath.Direct) {
+            // Защищаем известные DoH-резолверы от ухода в прямой маршрут по умолчанию.
+            out.add(buildJsonObject {
+                put("domain", buildJsonArray {
+                    add(JsonPrimitive("dns.google"))
+                    add(JsonPrimitive("cloudflare-dns.com"))
+                    add(JsonPrimitive("dns.quad9.net"))
+                    add(JsonPrimitive("mozilla.cloudflare-dns.com"))
+                })
+                put("action", "route")
+                put("outbound", "vip")
+            })
+        }
         if (default == RoutePath.Vpn) {
             if (blockQuic) {
                 out.add(buildJsonObject {

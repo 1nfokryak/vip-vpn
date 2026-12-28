@@ -49,6 +49,7 @@ data class Settings(
     @SerialName("network_lock")
     val networkLock: Boolean = false,
     val reserve: List<Int>? = null,
+    val bridge: String? = null,
     @SerialName("auto_pause")
     val autoPause: Boolean = false,
     @SerialName("auto_pause_packages")
@@ -62,6 +63,7 @@ data class Settings(
         require(mtu in 1280..1500) { "Допустимый MTU от 1280 до 1500." }
         val ip = IpLiteral.parse(dns)
             ?: throw IllegalArgumentException("Укажите IP-адрес DNS-сервера.")
+        require(ip.isV4) { "Укажите IPv4-адрес DNS-сервера." }
         require(!ip.isLoopback && !ip.isUnspecified && !ip.isMulticast) {
             "Укажите внешний DNS-сервер."
         }
@@ -77,9 +79,17 @@ data class Settings(
                 url.password == null &&
                 (url.port == null || url.port in 1..65535)
         ) { "Нужен адрес HTTPS без логина и пароля и с допустимым портом." }
+        require(isPublicProbeHost(url.host)) {
+            "Адрес проверки HTTPS не должен вести на локальную или частную сеть."
+        }
         reserve?.let { id ->
             require(id.size == 32 && id.all { it in 0..255 }) {
                 "Неверный формат резервного ключа."
+            }
+        }
+        bridge?.let { id ->
+            require(id.isNotBlank() && id.length <= 255 && !id.hasControlChars()) {
+                "Неверный формат идентификатора промежуточного узла (bridge)."
             }
         }
         require(autoPausePackages.size <= 512) {
@@ -100,6 +110,57 @@ data class Settings(
     internal fun reserveBytes(): ByteArray? =
         reserve?.takeIf { it.size == 32 && it.all { b -> b in 0..255 } }
             ?.let { list -> ByteArray(32) { i -> list[i].toByte() } }
+
+    companion object {
+        fun isPublicProbeHost(host: String): Boolean {
+            val cleaned = host.trim().trimEnd('.').removePrefix("[").removeSuffix("]")
+            if (cleaned.isEmpty()) return false
+            val ip = IpLiteral.parse(cleaned)
+            if (ip != null) {
+                return if (ip.isV4) {
+                    isPublicV4(ip.bytes)
+                } else {
+                    isPublicV6(ip.bytes)
+                }
+            }
+            val lc = cleaned.lowercase(java.util.Locale.ROOT)
+            return lc != "localhost" &&
+                !lc.endsWith(".localhost") &&
+                !lc.endsWith(".local") &&
+                !lc.endsWith(".internal")
+        }
+
+        private fun isPublicV4(bytes: ByteArray): Boolean {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val isUnspecified = b0 == 0
+            val isLoopback = b0 == 127
+            val isPrivate = b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
+            val isLinkLocal = b0 == 169 && b1 == 254
+            val isCgnat = b0 == 100 && b1 in 64..127
+            val isMulticastOrReserved = b0 >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+            return !isUnspecified && !isLoopback && !isPrivate && !isLinkLocal && !isCgnat && !isMulticastOrReserved
+        }
+
+        private fun isPublicV6(bytes: ByteArray): Boolean {
+            val isUnspecified = bytes.all { it == 0.toByte() }
+            val isLoopback = (0..14).all { bytes[it] == 0.toByte() } && bytes[15] == 1.toByte()
+            if (isUnspecified || isLoopback) return false
+            // IPv4-mapped IPv6 (::ffff:x.x.x.x) проверяем по правилам IPv4.
+            val isV4Mapped = (0..9).all { bytes[it] == 0.toByte() } &&
+                bytes[10] == 0xFF.toByte() &&
+                bytes[11] == 0xFF.toByte()
+            if (isV4Mapped) {
+                return isPublicV4(bytes.copyOfRange(12, 16))
+            }
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val isMulticast = b0 == 0xFF
+            val isUla = (b0 and 0xFE) == 0xFC
+            val isLinkLocal = b0 == 0xFE && (b1 and 0xC0) == 0x80
+            return !isMulticast && !isUla && !isLinkLocal
+        }
+    }
 }
 
 @Serializable
@@ -115,6 +176,12 @@ data class AppState(
     }
 
     fun reserveProfile(): Profile? = reserveIndex()?.let { profiles.getOrNull(it) }
+
+    fun bridgeIndex(): Int? {
+        val target = settings.bridge ?: return null
+        return profiles.indexOfFirst { it.identityHex().equals(target, ignoreCase = true) }
+            .takeIf { it >= 0 }
+    }
 
     fun current(): Profile? = profiles.getOrNull(selected)
 
@@ -165,6 +232,7 @@ data class AppState(
             secureDns = settings.secureDns || bundle.settings.secureDns,
             networkLock = nextNetworkLock,
             reserve = settings.reserve,
+            bridge = settings.bridge,
             autoPause = if (keepLocalAutoPause) settings.autoPause else bundle.settings.autoPause,
             autoPausePackages = if (keepLocalAutoPause) {
                 settings.autoPausePackages
@@ -186,6 +254,9 @@ data class AppState(
         }
         if (next.reserveIndex() == null) {
             next = next.copy(settings = next.settings.copy(reserve = null))
+        }
+        if (next.settings.bridge != null && next.bridgeIndex() == null) {
+            next = next.copy(settings = next.settings.copy(bridge = null))
         }
         next.validate()
         return next to added
@@ -280,7 +351,7 @@ object BundleCodec {
     }
 
     fun exportSettings(settings: Settings): String {
-        val clean = settings.copy(reserve = null)
+        val clean = settings.copy(reserve = null, bridge = null)
         clean.validate()
         val bundle = ConfigBundle(
             format = BUNDLE_FORMAT,
@@ -299,7 +370,13 @@ object BundleCodec {
         }
         val target = settings.reserveBytes()
         val keepReserve = target != null && profiles.any { it.identity().contentEquals(target) }
-        val cleanSettings = if (keepReserve) settings else settings.copy(reserve = null)
+        val keepBridge = settings.bridge != null && profiles.any {
+            it.identityHex().equals(settings.bridge, ignoreCase = true)
+        }
+        val cleanSettings = settings.copy(
+            reserve = if (keepReserve) settings.reserve else null,
+            bridge = if (keepBridge) settings.bridge else null,
+        )
         val bundle = ConfigBundle(
             format = BUNDLE_FORMAT,
             version = BUNDLE_VERSION,
@@ -329,7 +406,7 @@ object BundleCodec {
             sanitized
         }
         return bundle.copy(
-            settings = bundle.settings.copy(reserve = null),
+            settings = bundle.settings.copy(reserve = null, bridge = null),
             profiles = sanitizedProfiles,
         )
     }

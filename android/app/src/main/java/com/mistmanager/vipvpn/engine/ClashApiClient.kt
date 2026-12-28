@@ -1,6 +1,5 @@
 package com.mistmanager.vipvpn.engine
 
-import com.mistmanager.vipvpn.BuildConfig
 import com.mistmanager.vipvpn.core.Base64Codec
 import com.mistmanager.vipvpn.core.IpLiteral
 import com.mistmanager.vipvpn.core.Settings
@@ -11,6 +10,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
@@ -25,6 +25,10 @@ import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
@@ -79,8 +83,20 @@ class ClashApiClient(
             return (leftNs / 1_000_000L).coerceIn(1L, timeoutMs.toLong()).toInt()
         }
 
+        val activeSocket = AtomicReference<Socket?>(null)
+        val cancelTask = probeCancelExecutor.scheduleAtFixedRate(
+            {
+                if (isCancelled()) {
+                    activeSocket.get()?.let { sock -> runCatching { sock.close() } }
+                }
+            },
+            CANCEL_POLL_MS,
+            CANCEL_POLL_MS,
+            TimeUnit.MILLISECONDS,
+        )
         try {
             Socket().use { rawSocket ->
+                activeSocket.set(rawSocket)
                 rawSocket.tcpNoDelay = true
                 rawSocket.connect(InetSocketAddress("127.0.0.1", healthPort), remainingMs())
                 rawSocket.soTimeout = remainingMs()
@@ -111,6 +127,7 @@ class ClashApiClient(
                     true,
                 ) as SSLSocket)
                 sslSocket.use { tls ->
+                    activeSocket.set(tls)
                     configureTls(tls)
                     tls.soTimeout = remainingMs()
                     tls.startHandshake()
@@ -122,7 +139,7 @@ class ClashApiClient(
                     val httpGet = buildString {
                         append("GET $requestPath HTTP/1.1\r\n")
                         append("Host: $hostHeader\r\n")
-                    append("User-Agent: VIP-VPN/${BuildConfig.VERSION_NAME}\r\n")
+                        append("User-Agent: Mozilla/5.0\r\n")
                         append("Accept: */*\r\n")
                         append("Connection: close\r\n\r\n")
                     }
@@ -142,7 +159,13 @@ class ClashApiClient(
         } catch (e: IllegalStateException) {
             throw e
         } catch (_: Exception) {
+            if (isCancelled()) {
+                throw IllegalStateException("Проверка отменена.")
+            }
             throw IllegalStateException(PROBE_FAILED_MESSAGE)
+        } finally {
+            cancelTask.cancel(false)
+            activeSocket.set(null)
         }
 
         if (isCancelled()) {
@@ -249,6 +272,55 @@ class ClashApiClient(
         val down = (obj["downloadTotal"] as? JsonPrimitive)?.longOrNull ?: return null
         val up = (obj["uploadTotal"] as? JsonPrimitive)?.longOrNull ?: return null
         return down to up
+    }
+
+    /**
+     * Возвращает список активных TCP-соединений через vip или vip-primary:
+     * (id, upload, download).
+     */
+    fun tcpVipConnections(apiPort: Int, secret: String): List<Triple<String, Long, Long>> {
+        val obj = queryApi(apiPort, secret, "/connections", MAX_STATS_RESPONSE_BYTES) ?: return emptyList()
+        val list = obj["connections"] as? JsonArray ?: return emptyList()
+        val out = ArrayList<Triple<String, Long, Long>>(list.size)
+        for (entry in list) {
+            val connObj = entry as? JsonObject ?: continue
+            val id = (connObj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
+            val meta = connObj["metadata"] as? JsonObject ?: continue
+            val network = (meta["network"] as? JsonPrimitive)?.contentOrNull?.lowercase(Locale.ROOT) ?: continue
+            if (network != "tcp") continue
+            val chains = connObj["chains"] as? JsonArray ?: continue
+            val viaVip = chains.any { ch ->
+                val name = (ch as? JsonPrimitive)?.takeIf { it.isString }?.content
+                name == "vip" || name == "vip-primary"
+            }
+            if (!viaVip) continue
+            val upload = (connObj["upload"] as? JsonPrimitive)?.longOrNull ?: 0L
+            val download = (connObj["download"] as? JsonPrimitive)?.longOrNull ?: 0L
+            out.add(Triple(id, upload, download))
+        }
+        return out
+    }
+
+    /**
+     * Закрывает отдельное соединение через DELETE /connections/{id}.
+     */
+    fun closeConnection(apiPort: Int, secret: String, id: String): Boolean {
+        if (!isSafeConnectionId(id)) return false
+        val url = URL("http://127.0.0.1:$apiPort/connections/$id")
+        val conn = (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection)
+        return try {
+            conn.requestMethod = "DELETE"
+            conn.connectTimeout = API_TIMEOUT_MS
+            conn.readTimeout = API_TIMEOUT_MS
+            conn.instanceFollowRedirects = false
+            conn.useCaches = false
+            conn.setRequestProperty("Authorization", "Bearer $secret")
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
     }
 
     /**
@@ -392,7 +464,16 @@ class ClashApiClient(
         private const val MAX_DNS_RESPONSE_BYTES = 64 * 1024
         private const val MAX_STATS_RESPONSE_BYTES = 8 * 1024 * 1024
         private const val MAX_TRAFFIC_LINE_BYTES = 256
+        private const val CANCEL_POLL_MS = 75L
         private val trafficJson = Json { ignoreUnknownKeys = true }
+        private val probeCancelExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "vip-probe-cancel").apply { isDaemon = true }
+        }
+
+        internal fun isSafeConnectionId(id: String): Boolean =
+            id.isNotEmpty() && id.length <= 128 && id.all { ch ->
+                ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '-' || ch == '_'
+            }
 
         const val PROBE_FAILED_MESSAGE =
             "Через сервер не прошёл запрос HTTPS. Проверьте ключ, доступность сервера и адрес проверки."

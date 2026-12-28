@@ -650,7 +650,7 @@ struct Control {
     agent: ureq::Agent,
 }
 
-const API_TIMEOUT: D = D::from_millis(800);
+const API_TIMEOUT: D = D::from_millis(2000);
 
 fn local_api(connect_timeout: D) -> ureq::Agent {
     // В ureq 2.12 у connect свой таймаут, имеющий приоритет над общим.
@@ -795,6 +795,7 @@ impl PendingProbe {
                     .build();
                 agent
                     .get(&url)
+                    .set("User-Agent", "Mozilla/5.0")
                     .call()
                     .is_ok_and(|r| (200..300).contains(&r.status()))
             });
@@ -854,6 +855,7 @@ pub enum Event {
         retry: Option<&'static str>,
     },
     Traffic(u64, u64),
+    Notice(String),
     Alert(String),
     Locked(String),
     End(Option<String>),
@@ -876,16 +878,29 @@ impl Worker {
         let flag = cancel.clone();
         let join = thread::spawn(move || {
             let mut lock = None;
-            let result = run(profile, reserve, settings, test, &send, &flag, &mut lock);
-            if let (Some(guard), Err(error)) = (&mut lock, &result) {
-                let _ = send.send(Event::AppProxy(None));
-                let mut message = error.to_string();
-                if let Err(lock_err) = guard.lock_down() {
-                    message = format!("{message}\nНе удалось снять разрешения ядра: {lock_err}");
-                }
-                let _ = send.send(Event::Locked(message));
-                while !flag.load(Ordering::Acquire) {
-                    thread::sleep(D::from_millis(100));
+            let established = Arc::new(AtomicBool::new(false));
+            let result = run(
+                profile,
+                reserve,
+                settings,
+                test,
+                &send,
+                &flag,
+                &mut lock,
+                Arc::clone(&established),
+            );
+            if established.load(Ordering::Acquire) && !flag.load(Ordering::Acquire) {
+                if let (Some(guard), Err(error)) = (&mut lock, &result) {
+                    let _ = send.send(Event::AppProxy(None));
+                    let mut message = error.to_string();
+                    if let Err(lock_err) = guard.lock_down() {
+                        message =
+                            format!("{message}\nНе удалось снять разрешения ядра: {lock_err}");
+                    }
+                    let _ = send.send(Event::Locked(message));
+                    while !flag.load(Ordering::Acquire) {
+                        thread::sleep(D::from_millis(100));
+                    }
                 }
             }
             drop(lock);
@@ -969,6 +984,7 @@ fn cache_file_path() -> Result<PathBuf> {
     Ok(dir.join(name))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     profile: Profile,
     reserve: Option<Profile>,
@@ -977,10 +993,16 @@ fn run(
     tx: &Sender<Event>,
     cancel: &AtomicBool,
     guard: &mut Option<lock::NetworkLock>,
+    established: Arc<AtomicBool>,
 ) -> Result<()> {
     settings.validate()?;
     let e = Endpoint::parse(&profile.key)?;
     e.check_security(settings.strict)?;
+    if !test {
+        for warn in e.dpi_warnings() {
+            let _ = tx.send(Event::Notice(format!("Рекомендация защиты: {warn}")));
+        }
+    }
     let backup = reserve
         .filter(|p| !test && p.key != profile.key && settings.reserve == Some(p.identity()))
         .map(|p| Endpoint::parse(&p.key))
@@ -1014,6 +1036,13 @@ fn run(
             "Для TUN нужны права администратора."
         );
     }
+    if stopped() {
+        return Ok(());
+    }
+    stage("Проверка ядра…");
+    // Держим FILE_SHARE_READ дескриптор открытым на протяжении всех попыток session и NetworkLock.
+    let verified = verify()?;
+    let mut checked_once = false;
     // Системный прокси сохраняется между попытками. Прежние настройки
     // Windows возвращаем один раз при окончательном выходе из сеанса.
     let mut proxy = None;
@@ -1021,67 +1050,83 @@ fn run(
         if stopped() {
             return Ok(None);
         }
-        stage("Проверка ядра…");
-        // Держим FILE_SHARE_READ дескриптор открытым через verify -> spawn -> NetworkLock::install.
-        let verified = verify()?;
-        stage("Проверка сервера…");
         let control = Control::new(if test { 0 } else { settings.port })?;
-        let probe_cache = (!test && !tun).then_some(cache_path.as_deref()).flatten();
-        let mut proc = control.start(
-            &verified.path,
-            &plan,
-            &settings,
-            false,
-            true,
-            0,
-            probe_cache,
-            cancel,
-        )?;
-        let (mut current, mut delay) = control.choose(&plan, &settings.probe, 0, false, cancel)?;
-        if stopped() {
-            return Ok(None);
-        }
-        if test {
-            let _ = tx.send(Event::Verified(delay));
-            return Ok(None);
-        }
-        if tun {
-            proc.stop();
+        let (mut proc, mut current, delay) = if tun {
+            if settings.network_lock && guard.is_none() {
+                *guard = Some(lock::NetworkLock::install_pre_tun(&verified.path)?);
+                stage("Фильтр включён (до TUN)…");
+            }
             stage("Запуск TUN…");
-            // Повторный sing-box check при запуске TUN пропускаем: ядро само
-            // проверит конфиг при старте и вернёт очищенный stderr при ошибке.
-            proc = control.start(
+            let proc = control.start(
                 &verified.path,
                 &plan,
                 &settings,
                 true,
-                false,
-                current,
+                !checked_once,
+                0,
                 cache_path.as_deref(),
                 cancel,
             )?;
-            if settings.network_lock {
-                // Сначала установить новый фильтр, затем снять прежний.
-                *guard = Some(lock::NetworkLock::install(&verified.path)?);
+            checked_once = true;
+            if stopped() {
+                return Ok(None);
+            }
+            if let Some(g) = guard.as_mut() {
+                g.attach_tun("VIP-VPN")?;
                 stage("Фильтр включён");
             }
-            (current, delay) = control.choose(&plan, &settings.probe, current, false, cancel)?;
-        } else if settings.mode == Mode::System && proxy.is_none() {
-            stage("Настройка прокси…");
-            proxy = Some(SystemProxy::start(control.port)?);
-        }
+            stage("Проверка сервера…");
+            let (current, delay) = control.choose(&plan, &settings.probe, 0, false, cancel)?;
+            if stopped() {
+                return Ok(None);
+            }
+            (proc, current, delay)
+        } else {
+            stage("Проверка сервера…");
+            let probe_cache = (!test).then_some(cache_path.as_deref()).flatten();
+            let proc = control.start(
+                &verified.path,
+                &plan,
+                &settings,
+                false,
+                !checked_once,
+                0,
+                probe_cache,
+                cancel,
+            )?;
+            checked_once = true;
+            let (current, delay) = control.choose(&plan, &settings.probe, 0, false, cancel)?;
+            if stopped() {
+                return Ok(None);
+            }
+            if test {
+                let _ = tx.send(Event::Verified(delay));
+                return Ok(None);
+            }
+            if settings.mode == Mode::System && proxy.is_none() {
+                stage("Настройка прокси…");
+                proxy = Some(SystemProxy::start(control.port)?);
+            }
+            (proc, current, delay)
+        };
         if !stopped() {
             online(&control, current, delay);
+            established.store(true, Ordering::Release);
         }
         let started = Instant::now();
+        let pulse = Arc::new(traffic::TrafficPulse::new());
         let mut monitor = health::Monitor::new(&control, &plan, &settings, tun, tx, cancel);
+        monitor.set_pulse(Arc::clone(&pulse));
         monitor.dns(current);
         thread::scope(|scope| {
             let (done, stop) = mpsc::channel();
             let ctl = &control;
+            let pulse_bg = Arc::clone(&pulse);
             let meter = thread::Builder::new()
                 .name("vip-traffic".into())
-                .spawn_scoped(scope, move || ctl.watch_traffic(tx, stop));
+                .spawn_scoped(scope, move || {
+                    ctl.watch_traffic_with_pulse(tx, stop, Some(&pulse_bg))
+                });
             while !stopped() && proc.running() {
                 if let Some((index, ms)) = monitor.poll(current) {
                     current = index;

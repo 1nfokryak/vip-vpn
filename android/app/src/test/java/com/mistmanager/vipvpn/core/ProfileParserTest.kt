@@ -248,4 +248,96 @@ class ProfileParserTest {
             vmessOld.checkSecurity(strict = true)
         }
     }
+
+    @Test
+    fun parsesAnyTlsDefaultsAndRealityAndRejectsInvalidParams() {
+        val defaultEp = ProfileParser.parse("anytls://secret@example.org#Any")
+        assertEquals("AnyTLS", defaultEp.protocol)
+        assertEquals(443, defaultEp.port)
+        assertEquals("anytls", defaultEp.outbound["type"]!!.jsonPrimitive.content)
+        assertEquals("secret", defaultEp.outbound["password"]!!.jsonPrimitive.content)
+        assertEquals("30s", defaultEp.outbound["idle_session_check_interval"]!!.jsonPrimitive.content)
+        assertEquals("45s", defaultEp.outbound["idle_session_timeout"]!!.jsonPrimitive.content)
+        assertEquals(3, defaultEp.outbound["min_idle_session"]!!.jsonPrimitive.int)
+        assertTrue(defaultEp.outbound["tls"]!!.jsonObject["enabled"]!!.jsonPrimitive.boolean)
+        assertEquals("example.org", defaultEp.outbound["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content)
+        assertEquals("chrome", defaultEp.outbound["tls"]!!.jsonObject["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content)
+
+        val realityEp = ProfileParser.parse(
+            "anytls://secret@example.org:8443?sni=cdn.example.org&pbk=$validKey32B64&sid=01ab23cd" +
+                "&minIdle=5&idleCheck=20s&idleTimeout=60s#AnyR",
+        )
+        assertEquals("AnyTLS", realityEp.protocol)
+        assertEquals(8443, realityEp.port)
+        assertEquals(5, realityEp.outbound["min_idle_session"]!!.jsonPrimitive.int)
+        assertEquals("20s", realityEp.outbound["idle_session_check_interval"]!!.jsonPrimitive.content)
+        assertEquals("60s", realityEp.outbound["idle_session_timeout"]!!.jsonPrimitive.content)
+        val reality = realityEp.outbound["tls"]!!.jsonObject["reality"]!!.jsonObject
+        assertTrue(reality["enabled"]!!.jsonPrimitive.boolean)
+        assertEquals(validKey32B64, reality["public_key"]!!.jsonPrimitive.content)
+        assertEquals("01ab23cd", reality["short_id"]!!.jsonPrimitive.content)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileParser.parse("anytls://secret@example.org:443?minIdle=0")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileParser.parse("anytls://secret@example.org:443?minIdle=17")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileParser.parse(
+                "anytls://secret@example.org:443?sni=cdn.example.org&pbk=$validKey32B64&insecure=1",
+            )
+        }
+    }
+
+    @Test
+    fun parsesHysteria2PortHoppingBandwidthAndBbrProfile() {
+        val hy = ProfileParser.parse(
+            "hy2://pass@example.org:8443?mport=20000-50000&up_mbps=50&down_mbps=200&bbr_profile=aggressive" +
+                "&obfs=salamander&obfs-password=obfspw&sni=example.org#HyHop",
+        )
+        assertEquals("Hysteria 2", hy.protocol)
+        assertEquals(
+            listOf("20000:50000"),
+            hy.outbound["server_ports"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals("25s", hy.outbound["hop_interval"]!!.jsonPrimitive.content)
+        assertEquals("55s", hy.outbound["hop_interval_max"]!!.jsonPrimitive.content)
+        assertEquals(50, hy.outbound["up_mbps"]!!.jsonPrimitive.int)
+        assertEquals(200, hy.outbound["down_mbps"]!!.jsonPrimitive.int)
+        assertEquals("aggressive", hy.outbound["bbr_profile"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun dpiWarningsFlagRiskyRealityAndHysteria2Configs() {
+        val riskyVless = ProfileParser.parse(
+            "vless://$sampleUuid@example.org:443?security=reality&sni=www.google.com&pbk=$validKey32B64",
+        )
+        val vlessWarnings = riskyVless.dpiWarnings()
+        assertTrue(vlessWarnings.any { it.contains("xtls-rprx-vision") })
+        assertTrue(vlessWarnings.any { it.contains("short_id") })
+        assertTrue(vlessWarnings.any { it.contains("SNI REALITY") })
+
+        val riskyHy2 = ProfileParser.parse("hy2://pass@example.org:8443?sni=example.org")
+        assertTrue(riskyHy2.dpiWarnings().any { it.contains("salamander") })
+
+        val cleanVless = ProfileParser.parse(
+            "vless://$sampleUuid@example.org:443?security=reality&sni=cdn.example.org&pbk=$validKey32B64" +
+                "&sid=01ab23cd&flow=xtls-rprx-vision",
+        )
+        assertTrue(cleanVless.dpiWarnings().isEmpty())
+    }
+
+    @Test
+    fun settingsValidateRejectsIpv6DnsAndPrivateProbeAddresses() {
+        assertThrows(IllegalArgumentException::class.java) {
+            Settings(dns = "2606:4700:4700::1111").validate()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Settings(probe = "https://100.64.0.1/generate_204").validate()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Settings(probe = "https://[::ffff:127.0.0.1]/generate_204").validate()
+        }
+    }
 }

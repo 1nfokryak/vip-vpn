@@ -387,6 +387,17 @@ impl App {
                     "—".to_owned(),
                     "Можно отменить в любой момент",
                 )
+            } else if let Some(inst) = &self.update_install {
+                (
+                    format!("Установка VIP VPN {}", inst.version),
+                    "Проверка SHA-256, подписи и запуск новой версии…".to_owned(),
+                    0.0,
+                    true,
+                    "—".to_owned(),
+                    "Проверка…".to_owned(),
+                    "—".to_owned(),
+                    "Не закрывайте окно до завершения установки",
+                )
             } else {
                 let via = self.update_check.as_ref().is_some_and(|c| c.via_vpn);
                 (

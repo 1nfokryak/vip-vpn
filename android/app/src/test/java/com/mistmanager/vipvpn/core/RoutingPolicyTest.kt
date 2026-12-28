@@ -106,6 +106,10 @@ class RoutingPolicyTest {
         assertEquals(853, rules[1]["port"]!!.jsonPrimitive.content.toInt())
         assertEquals("vip", rules[1]["outbound"]!!.jsonPrimitive.content)
         assertEquals("reject", rules[2]["action"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("172.30.250.0/30", "fdfe:dcba:9876::/126"),
+            rules[2]["ip_cidr"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
 
         // Network (ip_cidr) rules appear before ip_is_private -> direct
         val privateIdx = rules.indexOfFirst { it["ip_is_private"]?.jsonPrimitive?.boolean == true }
@@ -125,9 +129,9 @@ class RoutingPolicyTest {
         assertEquals("reject", v6Reject["action"]!!.jsonPrimitive.content)
 
         assertEquals("sniff", rules[privateIdx + 2]["action"]!!.jsonPrimitive.content)
-        assertEquals("150ms", rules[privateIdx + 2]["timeout"]!!.jsonPrimitive.content)
+        assertEquals("60ms", rules[privateIdx + 2]["timeout"]!!.jsonPrimitive.content)
         assertEquals("sniff", rules[privateIdx + 3]["action"]!!.jsonPrimitive.content)
-        assertEquals("150ms", rules[privateIdx + 3]["timeout"]!!.jsonPrimitive.content)
+        assertEquals("60ms", rules[privateIdx + 3]["timeout"]!!.jsonPrimitive.content)
 
         // tun == false omits ::/0 reject, keeps Network rules before ip_is_private -> direct
         val noTunRules = policy.compile(tun = false, interactiveTag = null, blockQuic = false)
@@ -320,5 +324,49 @@ class RoutingPolicyTest {
         assertTrue(RoutingPolicy.isPrivateCidr(addr("fc00::"), 7))
         assertTrue(RoutingPolicy.isPrivateCidr(addr("fe80::"), 10))
         assertFalse(RoutingPolicy.isPrivateCidr(addr("2001:db8::"), 32))
+    }
+
+    @Test
+    fun rejectsOverlappingReservedCidrs() {
+        val policy = RoutingPolicy()
+        val overlapping = listOf(
+            "0.0.0.0/1",
+            "126.0.0.0/7",
+            "192.0.0.0/2",
+            "ff00::/7",
+            "fe00::/7",
+            "::/127",
+        )
+        for (cidr in overlapping) {
+            assertThrows("Expected rejection for overlapping CIDR: $cidr", IllegalArgumentException::class.java) {
+                policy.insert(cidr, RoutePath.Direct)
+            }
+            assertTrue(policy.rules.isEmpty())
+        }
+    }
+
+    @Test
+    fun skipsQuicSniffWhenBlockQuicEnabledDefaultVpnAndNoDirectDomains() {
+        fun hasQuicSniff(rules: List<kotlinx.serialization.json.JsonObject>): Boolean = rules.any {
+            it["action"]?.jsonPrimitive?.contentOrNull == "sniff" &&
+                it["network"]?.jsonPrimitive?.contentOrNull == "udp" &&
+                it["port"]?.jsonPrimitive?.contentOrNull == "443"
+        }
+
+        val vpnOnly = RoutingPolicy(default = RoutePath.Vpn)
+            .insert("vpn.example.org", RoutePath.Vpn).first
+        val vpnOnlyRules = vpnOnly.compile(tun = true, interactiveTag = null, blockQuic = true)
+        assertTrue(vpnOnlyRules.any {
+            it["action"]?.jsonPrimitive?.contentOrNull == "sniff" &&
+                it["network"]?.jsonPrimitive?.contentOrNull == "tcp"
+        })
+        assertFalse(hasQuicSniff(vpnOnlyRules))
+
+        // Если есть direct-домен, sniff UDP/443 нужен для его определения.
+        val withDirect = vpnOnly.insert("direct.example.org", RoutePath.Direct).first
+        assertTrue(hasQuicSniff(withDirect.compile(tun = true, interactiveTag = null, blockQuic = true)))
+
+        // При отключённой блокировке QUIC sniff UDP/443 также сохраняется.
+        assertTrue(hasQuicSniff(vpnOnly.compile(tun = true, interactiveTag = null, blockQuic = false)))
     }
 }

@@ -17,6 +17,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
@@ -67,6 +68,8 @@ class VipVpnService : VpnService() {
         Thread(r, "vip-vpn-screen-off-resume").apply { isDaemon = true }
     }
     private var screenOffResumeFuture: ScheduledFuture<*>? = null
+    private var screenOffWakeLock: PowerManager.WakeLock? = null
+    private var holdTunPfd: ParcelFileDescriptor? = null
 
     @Volatile
     private var usageMonitor: UsageStatsMonitor? = null
@@ -578,6 +581,7 @@ class VipVpnService : VpnService() {
             activeWorkerCount.decrementAndGet()
             activeWorkerRef.compareAndSet(session, null)
             closeSessionOnce(session, session.server, session.platform)
+            closeHoldTun()
             postForSession(session) {
                 workerRef.compareAndSet(session, null)
                 stopAutoPauseMonitor()
@@ -589,6 +593,38 @@ class VipVpnService : VpnService() {
                 stopSelf()
             }
         }
+    }
+
+    private fun isAlwaysOnNow(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            runCatching { isAlwaysOn }.getOrDefault(false)
+
+    private fun establishHoldTun() {
+        synchronized(coreStartLock) {
+            if (holdTunPfd != null) return
+            val pfd = runCatching {
+                Builder()
+                    .setSession("VIP VPN (ожидание)")
+                    .addAddress("172.30.250.1", 30)
+                    .addAddress("fdfe:dcba:9876::1", 126)
+                    .addRoute("0.0.0.0", 0)
+                    .addRoute("::", 0)
+                    .addDisallowedApplication(packageName)
+                    .establish()
+            }.getOrNull()
+            if (pfd != null) {
+                holdTunPfd = pfd
+            }
+        }
+    }
+
+    private fun closeHoldTun() {
+        val prev = synchronized(coreStartLock) {
+            val cur = holdTunPfd
+            holdTunPfd = null
+            cur
+        } ?: return
+        runCatching { prev.close() }
     }
 
     /**
@@ -608,6 +644,7 @@ class VipVpnService : VpnService() {
         var server: CommandServer? = null
         var trafficThread: Thread? = null
         val trafficStop = AtomicBoolean(false)
+        var willRetry = false
         // Сбрасываем флаг закрытия перед новой попыткой восстановления.
         session.started.set(false)
         session.resourcesClosed.set(false)
@@ -623,7 +660,7 @@ class VipVpnService : VpnService() {
             val configJson: String
             synchronized(coreStartLock) {
                 if (session.cancelled.get()) return false
-                ports = allocatePorts(settings.port)
+                ports = allocatePorts(settings.port, tun)
                 configJson = ConfigPlanner.buildConfig(
                     plan = plan,
                     settings = settings,
@@ -663,6 +700,8 @@ class VipVpnService : VpnService() {
             if (session.cancelled.get()) return false
             waitForApiReady(ports, session.cancelled)
             if (session.cancelled.get()) return false
+            // Новое ядро подняло свой tun0 и готово отвечать — отпускаем интерфейс ожидания.
+            closeHoldTun()
 
             postForSession(session) {
                 VpnEngineBus.setStatus(
@@ -699,7 +738,8 @@ class VipVpnService : VpnService() {
                 )
             }
 
-            trafficThread = startTrafficWatcher(session, ports, trafficStop)
+            val pulse = TrafficPulse()
+            trafficThread = startTrafficWatcher(session, ports, trafficStop, pulse)
 
             val monitor = HealthMonitor(
                 api = apiClient,
@@ -760,6 +800,7 @@ class VipVpnService : VpnService() {
                     }
                 }
             }
+            monitor.setPulse(pulse)
             activeMonitor = monitor
             monitor.checkInitialDns(currentIdx)
 
@@ -775,6 +816,7 @@ class VipVpnService : VpnService() {
                 }
                 if (monitor.unresponsive()) {
                     VpnEngineBus.appendLog("Ядро sing-box перестало отвечать. Перезапуск сеанса…")
+                    willRetry = true
                     return true
                 }
                 val sleepMs = monitor.nextDelayMs().coerceIn(250L, 60_000L)
@@ -787,6 +829,7 @@ class VipVpnService : VpnService() {
             if (session.cancelled.get()) return false
             val msg = LogRedactor.redact(e.message?.takeIf { it.isNotBlank() } ?: "Временный сбой VPN.")
             VpnEngineBus.appendLog("Сбой сеанса: $msg")
+            willRetry = true
             return true
         } finally {
             activeMonitor = null
@@ -794,6 +837,11 @@ class VipVpnService : VpnService() {
             VpnEngineBus.notifyTrafficWaiters()
             trafficThread?.interrupt()
             activeWorkerRef.compareAndSet(session, null)
+            // При переходе в backoff атомарно подменяем мёртвый tun0 на интерфейс ожидания,
+            // чтобы не было ни миллисекунды утечки трафика мимо VPN.
+            if (tun && !session.cancelled.get() && willRetry && (settings.retry || isAlwaysOnNow())) {
+                establishHoldTun()
+            }
             closeSessionOnce(session, server, platform)
         }
     }
@@ -802,6 +850,7 @@ class VipVpnService : VpnService() {
         session: WorkerSession,
         ports: EnginePorts,
         trafficStop: AtomicBoolean,
+        pulse: TrafficPulse,
     ): Thread = Thread({
         val isStopped = { session.cancelled.get() || trafficStop.get() }
         while (!isStopped()) {
@@ -812,6 +861,10 @@ class VipVpnService : VpnService() {
                 secret = ports.apiSecret,
                 isCancelled = { isStopped() || !VpnEngineBus.hasTrafficSubscribers },
                 onSample = { down, up ->
+                    pulse.record(down, up)
+                    if (pulse.isStalled()) {
+                        wakeWorker()
+                    }
                     postForSession(session) { VpnEngineBus.setTraffic(down, up) }
                 },
             )
@@ -994,7 +1047,10 @@ class VipVpnService : VpnService() {
                 synchronized(coreStartLock) {
                     closeIfStarted(current)
                 }
+                closeHoldTun()
             }
+        } else {
+            submitLifecycle { closeHoldTun() }
         }
         if (userInitiated) {
             VpnEngineBus.appendLog("Отключено пользователем.")
@@ -1081,32 +1137,41 @@ class VipVpnService : VpnService() {
                         ) {
                             autoPauseSm.onScreenOff(SystemClock.elapsedRealtime())
                             screenOffResumeFuture?.cancel(false)
-                            screenOffResumeFuture = runCatching {
+                            acquireScreenOffWakeLock()
+                            val scheduled = runCatching {
                                 screenOffResumeExecutor.schedule(
                                     {
-                                        val decision = synchronized(autoPauseLock) {
-                                            screenOffResumeFuture = null
-                                            if (usageMonitor !== monitor) {
-                                                AutoPauseDecision.None
-                                            } else {
-                                                autoPauseSm.onTick(SystemClock.elapsedRealtime())
-                                            }
-                                        }
-                                        if (decision is AutoPauseDecision.Resume) {
-                                            submitLifecycle {
-                                                val stillCurrent = synchronized(autoPauseLock) {
-                                                    usageMonitor === monitor
-                                                }
-                                                if (stillCurrent) {
-                                                    handleAutoPauseDecision(decision)
+                                        try {
+                                            val decision = synchronized(autoPauseLock) {
+                                                screenOffResumeFuture = null
+                                                if (usageMonitor !== monitor) {
+                                                    AutoPauseDecision.None
+                                                } else {
+                                                    autoPauseSm.onTick(SystemClock.elapsedRealtime())
                                                 }
                                             }
+                                            if (decision is AutoPauseDecision.Resume) {
+                                                main.post {
+                                                    val stillCurrent = synchronized(autoPauseLock) {
+                                                        usageMonitor === monitor
+                                                    }
+                                                    if (stillCurrent) {
+                                                        handleAutoPauseDecision(decision)
+                                                    }
+                                                }
+                                            }
+                                        } finally {
+                                            releaseScreenOffWakeLock()
                                         }
                                     },
                                     autoPauseSm.screenOffResumeDelayMs,
                                     TimeUnit.MILLISECONDS,
                                 )
                             }.getOrNull()
+                            screenOffResumeFuture = scheduled
+                            if (scheduled == null) {
+                                releaseScreenOffWakeLock()
+                            }
                         }
                     }
                 },
@@ -1124,6 +1189,23 @@ class VipVpnService : VpnService() {
         }
     }
 
+    private fun acquireScreenOffWakeLock() {
+        val wl = screenOffWakeLock ?: run {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vip-vpn:autopause-resume")?.apply {
+                setReferenceCounted(false)
+            }.also { screenOffWakeLock = it }
+        }
+        runCatching { wl?.acquire(SCREEN_OFF_WAKE_LOCK_MS) }
+    }
+
+    private fun releaseScreenOffWakeLock() {
+        val wl = synchronized(autoPauseLock) { screenOffWakeLock }
+        runCatching {
+            if (wl?.isHeld == true) wl.release()
+        }
+    }
+
     private fun cancelScreenOffResumeTimer() {
         val future = synchronized(autoPauseLock) {
             val current = screenOffResumeFuture
@@ -1131,6 +1213,7 @@ class VipVpnService : VpnService() {
             current
         }
         future?.cancel(false)
+        releaseScreenOffWakeLock()
     }
 
     private fun stopAutoPauseMonitor() {
@@ -1268,6 +1351,7 @@ class VipVpnService : VpnService() {
         private val RECOVERY_BACKOFFS_MS = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L)
         private const val WORKER_JOIN_TIMEOUT_MS = 2_000L
         private const val TRAFFIC_RETRY_MS = 3_000L
+        private const val SCREEN_OFF_WAKE_LOCK_MS = 20_000L
 
         const val ACTION_START = "com.mistmanager.vipvpn.action.START"
         const val ACTION_STOP = "com.mistmanager.vipvpn.action.STOP"
@@ -1335,18 +1419,18 @@ class VipVpnService : VpnService() {
             }
         }
 
-        private fun allocatePorts(preferredLocalPort: Int): EnginePorts {
-            val localPort = checkPortAvailable(preferredLocalPort)
+        private fun allocatePorts(preferredLocalPort: Int, tun: Boolean): EnginePorts {
+            val localPort = if (tun) 0 else checkPortAvailable(preferredLocalPort)
             var apiPort = checkPortAvailable(0)
-            while (apiPort == localPort) {
+            while (localPort != 0 && apiPort == localPort) {
                 apiPort = checkPortAvailable(0)
             }
             var healthPort = checkPortAvailable(0)
-            while (healthPort == localPort || healthPort == apiPort) {
+            while (healthPort == apiPort || (localPort != 0 && healthPort == localPort)) {
                 healthPort = checkPortAvailable(0)
             }
             var appProxyPort = checkPortAvailable(0)
-            while (appProxyPort == localPort || appProxyPort == apiPort || appProxyPort == healthPort) {
+            while (appProxyPort == apiPort || appProxyPort == healthPort || (localPort != 0 && appProxyPort == localPort)) {
                 appProxyPort = checkPortAvailable(0)
             }
             return EnginePorts(
@@ -1449,7 +1533,13 @@ class VipVpnService : VpnService() {
                     apiSecret = randomHex32(),
                     probeToken = randomHex32(),
                 )
-                val configJson = ConfigPlanner.buildConfig(plan, settings, tun = false, ports = ports).toString()
+                val configJson = ConfigPlanner.buildConfig(
+                    plan = plan,
+                    settings = settings,
+                    tun = false,
+                    ports = ports,
+                    cacheFilePath = null,
+                ).toString()
                 val platform = AndroidPlatformInterface(context.applicationContext, vpnService = null)
                 val handler = VipCommandServerHandler(onStopRequested = {})
                 val server = Libbox.newCommandServer(handler, platform)

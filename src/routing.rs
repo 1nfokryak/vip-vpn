@@ -425,8 +425,12 @@ impl Policy {
             rules.push(json!({"inbound":"vpn-in","port":53,"action":"hijack-dns"}));
             // Не даём DoT (порт 853) уйти напрямую, даже если маршрут по умолчанию Direct.
             rules.push(json!({"inbound":"vpn-in","port":853,"action":"route","outbound":"vip"}));
-            // Никогда не отправляем адрес собственного адаптера в direct.
-            rules.push(json!({"inbound":"vpn-in","ip_cidr":["172.30.250.0/30"],"action":"reject"}));
+            // Никогда не отправляем адреса собственного адаптера в direct.
+            rules.push(json!({
+                "inbound":"vpn-in",
+                "ip_cidr":["172.30.250.0/30","fdfe:dcba:9876::/126"],
+                "action":"reject"
+            }));
         }
         // Ставим блокировку QUIC и интерактивный UDP только перед соответствующим правилом VPN,
         // сохраняя все более приоритетные решения.
@@ -458,7 +462,7 @@ impl Policy {
             };
         // 2. Явные пользовательские частные сети важнее автоправила ip_is_private.
         push_groups(&mut rules, private_ip_groups);
-        // 3. Частные и локальные адреса идут напрямую ДО sniff, чтобы не ждать 150 мс
+        // 3. Частные и локальные адреса идут напрямую ДО sniff, чтобы не ждать 60 мс
         // на LAN-запросах и не дать правилам процессов перехватить локальный трафик.
         rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
         // 4. В TUN явные публичные IPv6-правила, затем блокировка остального IPv6.
@@ -470,6 +474,9 @@ impl Policy {
             rules.push(json!({"ip_cidr":["::/0"],"action":"reject"}));
         }
         // 5. Если есть доменные правила — sniff с учётом активных семейств адресов.
+        let has_direct_domains = self.rules.iter().any(|r| {
+            r.path == Path::Direct && matches!(r.target, Target::Domain(_) | Target::Exact(_))
+        });
         if domains {
             let sniff_cidr = if tun {
                 json!(["0.0.0.0/0"])
@@ -478,10 +485,12 @@ impl Policy {
             };
             rules.push(
                 json!({"ip_cidr":sniff_cidr,"network":"tcp","port":[80,443,8080,8443],
-                "action":"sniff","sniffer":["http","tls"],"timeout":"150ms"}),
+                "action":"sniff","sniffer":["http","tls"],"timeout":"60ms"}),
             );
-            rules.push(json!({"ip_cidr":sniff_cidr,"network":"udp","port":443,
-                "action":"sniff","sniffer":["quic"],"timeout":"150ms"}));
+            if !(block_quic && self.default == Path::Vpn && !has_direct_domains) {
+                rules.push(json!({"ip_cidr":sniff_cidr,"network":"udp","port":443,
+                    "action":"sniff","sniffer":["quic"],"timeout":"60ms"}));
+            }
         }
         // 6. Домены (Exact, затем Domain от самых глубоких) — строго ДО публичных IPv4-правил.
         push_groups(&mut rules, domain_groups);
@@ -492,7 +501,20 @@ impl Policy {
         }
         // 8. Правила процессов (File, затем Program).
         push_groups(&mut rules, proc_groups);
-        // 9. Хвост по умолчанию для VPN.
+        // 9. В раздельном режиме TUN направляем браузерный DoH через VPN, чтобы его не резал ТСПУ.
+        if tun && self.default == Path::Direct {
+            rules.push(json!({
+                "domain":[
+                    "dns.google",
+                    "cloudflare-dns.com",
+                    "dns.quad9.net",
+                    "mozilla.cloudflare-dns.com"
+                ],
+                "action":"route",
+                "outbound":"vip"
+            }));
+        }
+        // 10. Хвост по умолчанию для VPN.
         if self.default == Path::Vpn {
             if block_quic {
                 rules.push(json!({"network":"udp","port":443,"action":"reject"}));
@@ -586,7 +608,7 @@ mod tests {
             .collect();
         // Порядок: port 853 -> vip, частные ip_cidr (узкий vip, широкий direct),
         // ip_is_private -> direct, публичный IPv6 (vip), [::/0 reject],
-        // sniff (150ms, только 0.0.0.0/0 в TUN), домены (=exact vip, sub vip, example direct),
+        // sniff (60ms, только 0.0.0.0/0 в TUN), домены (=exact vip, sub vip, example direct),
         // публичный IPv4 (direct), процессы (path vip, name direct).
         assert_eq!(
             order,
@@ -599,6 +621,10 @@ mod tests {
         assert_eq!(rules[1]["port"], 853);
         assert_eq!(rules[1]["outbound"], "vip");
         assert_eq!(rules[2]["action"], "reject");
+        assert_eq!(
+            rules[2]["ip_cidr"],
+            json!(["172.30.250.0/30", "fdfe:dcba:9876::/126"])
+        );
         let priv_pos = rules
             .iter()
             .position(|r| r["ip_is_private"] == true)
@@ -623,7 +649,7 @@ mod tests {
         assert!(priv_pos < pub_v6_pos);
         assert!(pub_v6_pos < v6_reject_pos);
         assert!(v6_reject_pos < sniff_pos);
-        assert_eq!(rules[sniff_pos]["timeout"], "150ms");
+        assert_eq!(rules[sniff_pos]["timeout"], "60ms");
         assert_eq!(rules[sniff_pos]["ip_cidr"], json!(["0.0.0.0/0"]));
         assert!(domain_pos < pub_v4_pos);
         let split = policy.compile(true, Some("interactive"), false);
@@ -763,10 +789,33 @@ mod tests {
         assert!(tail_qr < tail_inter);
         assert!(!off.iter().any(is_quic_reject));
 
-        // При default == Direct в хвосте нет QUIC reject, но правило VPN его сохраняет.
+        // При default == Direct в хвосте нет QUIC reject, но правило VPN его сохраняет,
+        // и в TUN добавляется маршрут браузерного DoH через VPN.
         let mut direct_default = vpn_default.clone();
         direct_default.default = Path::Direct;
         let on_direct = direct_default.compile(true, None, true);
         assert_eq!(on_direct.iter().filter(|r| is_quic_reject(r)).count(), 1);
+        assert!(on_direct.iter().any(|r| {
+            r["domain"]
+                == json!([
+                    "dns.google",
+                    "cloudflare-dns.com",
+                    "dns.quad9.net",
+                    "mozilla.cloudflare-dns.com"
+                ])
+                && r["outbound"] == "vip"
+        }));
+
+        // При block_quic && default == Vpn && нет прямых доменов QUIC-sniff пропускается.
+        let mut vpn_only = Policy::default();
+        vpn_only.insert("vpn.example.org", Path::Vpn).unwrap();
+        let no_quic_sniff = vpn_only.compile(true, None, true);
+        assert!(!no_quic_sniff
+            .iter()
+            .any(|r| r["action"] == "sniff" && r["network"] == "udp"));
+        assert!(vpn_default
+            .compile(true, None, true)
+            .iter()
+            .any(|r| r["action"] == "sniff" && r["network"] == "udp"));
     }
 }

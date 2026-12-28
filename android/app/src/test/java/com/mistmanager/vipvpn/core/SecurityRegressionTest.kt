@@ -2,7 +2,7 @@ package com.mistmanager.vipvpn.core
 
 import com.mistmanager.vipvpn.ui.VpnStatus
 import com.mistmanager.vipvpn.ui.isPrefillableVpnText
-import com.mistmanager.vipvpn.ui.requestProxyPort
+import com.mistmanager.vipvpn.ui.requestProxyAuth
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -85,18 +85,27 @@ class SecurityRegressionTest {
 
     @Test
     fun onlyExplicitlyDisconnectedClientCanOmitProxy() {
-        val connected = VpnStatus.Connected(pingMs = 20, localPort = 39275, profileIndex = 0)
-        val proxy = requestProxy(connected.requestProxyPort())
-        assertEquals(Proxy.Type.HTTP, proxy.type())
-        assertEquals(InetSocketAddress("127.0.0.1", 39275), proxy.address())
-        val withAppPort = connected.copy(appProxyPort = 41234)
-        assertEquals(41234, withAppPort.requestProxyPort())
-        assertEquals(Proxy.NO_PROXY, requestProxy(VpnStatus.Disconnected.requestProxyPort()))
-        val unavailable = listOf(
-            VpnStatus.Paused("ru.example", "App"), VpnStatus.Degraded("offline"),
-            VpnStatus.Connecting("wait"), VpnStatus.Error("error"), connected.copy(localPort = 0),
+        val connected = VpnStatus.Connected(
+            pingMs = 20,
+            localPort = 39275,
+            profileIndex = 0,
+            appProxyPort = 41234,
+            appProxyToken = "tok",
         )
-        for (status in unavailable) assertThrows(IllegalStateException::class.java) { status.requestProxyPort() }
+        assertEquals(41234 to "tok", connected.requestProxyAuth())
+        val degradedWithApp = VpnStatus.Degraded("offline", appProxyPort = 41235, appProxyToken = "tok2")
+        assertEquals(41235 to "tok2", degradedWithApp.requestProxyAuth())
+        assertNull(VpnStatus.Disconnected.requestProxyAuth())
+        assertEquals(Proxy.NO_PROXY, requestProxy(null))
+        val unavailable = listOf(
+            VpnStatus.Paused("ru.example", "App"),
+            VpnStatus.Degraded("offline"),
+            VpnStatus.Connecting("wait"),
+            VpnStatus.Error("error"),
+            connected.copy(appProxyPort = 0),
+            connected.copy(appProxyToken = ""),
+        )
+        for (status in unavailable) assertThrows(IllegalStateException::class.java) { status.requestProxyAuth() }
         assertThrows(IllegalArgumentException::class.java) { requestProxy(0) }
         assertThrows(IllegalStateException::class.java) {
             SubscriptionClient.fetch("https://example.invalid/list", 39275) { true }

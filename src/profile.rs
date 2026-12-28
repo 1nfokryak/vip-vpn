@@ -117,6 +117,89 @@ fn required(s: &str) -> Result<&str> {
     ensure!(!s.is_empty(), "Не указан пароль или ключ.");
     Ok(s)
 }
+fn parse_duration_ms(raw: &str, label: &str) -> Result<(String, u64)> {
+    let s = raw.trim();
+    let digits_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    ensure!(
+        digits_len > 0 && digits_len <= 6 && s.is_ascii(),
+        "Неверный интервал {label}. Используйте формат вроде 30s, 1m или 500ms."
+    );
+    let value = s[..digits_len]
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .with_context(|| format!("Интервал {label} должен быть больше нуля."))?;
+    let unit = &s[digits_len..];
+    let mult = match unit {
+        "ms" => 1u64,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => bail!("Неверная единица времени в {label}. Доступны ms, s, m, h."),
+    };
+    let ms = value
+        .checked_mul(mult)
+        .with_context(|| format!("Слишком большой интервал {label}."))?;
+    Ok((format!("{value}{unit}"), ms))
+}
+fn parse_port_ranges(raw: &str) -> Result<Vec<String>> {
+    let mut ranges = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        ensure!(
+            !token.is_empty(),
+            "Пустой диапазон портов в параметре mport."
+        );
+        ensure!(
+            ranges.len() < 64,
+            "Слишком много диапазонов портов в параметре mport (максимум 64)."
+        );
+        if let Some((a, b)) = token.split_once(['-', ':']) {
+            let start = a
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .context("Начальный порт в mport должен быть от 1 до 65535.")?;
+            let end = b
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .context("Конечный порт в mport должен быть от 1 до 65535.")?;
+            ensure!(
+                start <= end,
+                "В диапазоне портов mport начало должно быть не больше конца."
+            );
+            ranges.push(format!("{start}:{end}"));
+        } else {
+            let port = token
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .context("Порт в mport должен быть от 1 до 65535.")?;
+            ranges.push(format!("{port}:{port}"));
+        }
+    }
+    ensure!(!ranges.is_empty(), "Не указаны порты в параметре mport.");
+    Ok(ranges)
+}
+fn parse_mbps(raw: &str, label: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    let num = if trimmed.len() >= 4
+        && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b"mbps")
+    {
+        trimmed[..trimmed.len() - 4].trim()
+    } else {
+        trimmed
+    };
+    let val = num
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| (1..=10_000).contains(&v))
+        .with_context(|| format!("Параметр {label} должен быть от 1 до 10000 Мбит/с."))?;
+    Ok(val)
+}
 
 #[derive(Default)]
 struct Params(BTreeMap<String, String>);
@@ -143,6 +226,55 @@ impl Endpoint {
             }
         }
         Ok(())
+    }
+
+    /// Возвращает некритические предупреждения о заметности профиля для DPI.
+    pub fn dpi_warnings(&self) -> Vec<&'static str> {
+        let mut warnings = Vec::new();
+        let tls = &self.outbound["tls"];
+        let reality = tls["reality"]["enabled"] == true;
+        let server_name = tls["server_name"].as_str().unwrap_or("");
+        if self.protocol == "VLESS"
+            && reality
+            && self.outbound.get("transport").is_none_or(Value::is_null)
+            && self.outbound["flow"].as_str().unwrap_or("").is_empty()
+        {
+            warnings.push(
+                "VLESS + REALITY поверх TCP без xtls-rprx-vision создаёт характерный TLS-in-TLS паттерн.",
+            );
+        }
+        if reality && tls["reality"]["short_id"].as_str().unwrap_or("").is_empty() {
+            warnings.push("У профиля REALITY пустой short_id — это может упростить фильтрацию.");
+        }
+        if self.protocol == "Hysteria 2"
+            && self.outbound["obfs"]["type"].as_str() != Some("salamander")
+        {
+            warnings
+                .push("Hysteria 2 без obfs=salamander передаёт немаскированные заголовки QUIC.");
+        }
+        if tls["enabled"] == true && !reality && server_name.parse::<std::net::IpAddr>().is_ok() {
+            warnings.push("В SNI указан IP-адрес вместо домена (нарушение RFC 6066).");
+        }
+        if reality {
+            let lc = server_name.trim_end_matches('.').to_ascii_lowercase();
+            const BLOCKED_SNIS: &[&str] = &[
+                "google.com",
+                "youtube.com",
+                "discord.com",
+                "cloudflare.com",
+                "instagram.com",
+                "facebook.com",
+            ];
+            if BLOCKED_SNIS.iter().any(|d| {
+                lc.strip_suffix(d)
+                    .is_some_and(|p| p.is_empty() || p.ends_with('.'))
+            }) {
+                warnings.push(
+                    "SNI REALITY указывает на популярный заблокированный/гиперскейл-домен (риск несоответствия ASN).",
+                );
+            }
+        }
+        warnings
     }
 
     #[cfg(test)]
@@ -197,7 +329,11 @@ impl Endpoint {
         let port = u
             .port_or_known_default()
             .or_else(|| {
-                matches!(scheme.as_str(), "hy2" | "hysteria2" | "trojan" | "tuic").then_some(443)
+                matches!(
+                    scheme.as_str(),
+                    "hy2" | "hysteria2" | "trojan" | "tuic" | "anytls"
+                )
+                .then_some(443)
             })
             .context("Укажите порт.")?;
         ensure!(port > 0, "Порт должен быть от 1 до 65535.");
@@ -234,10 +370,12 @@ impl Endpoint {
                 let pe = p.get("packetencoding");
                 if !pe.is_empty() {
                     ensure!(
-                        matches!(pe, "packetaddr" | "xudp"),
+                        matches!(pe, "packetaddr" | "xudp" | "none"),
                         "Неизвестное значение packetEncoding."
                     );
-                    ob["packet_encoding"] = json!(pe);
+                    if pe != "none" {
+                        ob["packet_encoding"] = json!(pe);
+                    }
                 }
                 ("VLESS", ob)
             }
@@ -272,8 +410,72 @@ impl Endpoint {
                     );
                     ob["obfs"] = json!({"type":"salamander","password":required(p.first(&["obfs-password","obfspassword"],""))?});
                 }
-                ensure!(p.get("mport").is_empty(), "Укажите один порт Hysteria 2.");
+                let mport = p.get("mport");
+                if !mport.is_empty() {
+                    ob["server_ports"] = json!(parse_port_ranges(mport)?);
+                    let custom_hop = p.first(&["hop_interval", "hopinterval"], "");
+                    let (hop_min, hop_min_ms) = if custom_hop.is_empty() {
+                        ("25s".to_owned(), 25_000u64)
+                    } else {
+                        parse_duration_ms(custom_hop, "hop_interval")?
+                    };
+                    ob["hop_interval"] = json!(hop_min);
+                    let custom_hop_max = p.first(&["hop_interval_max", "hopintervalmax"], "");
+                    if !custom_hop_max.is_empty() {
+                        let (hop_max, hop_max_ms) =
+                            parse_duration_ms(custom_hop_max, "hop_interval_max")?;
+                        ensure!(
+                            hop_max_ms >= hop_min_ms,
+                            "Параметр hop_interval_max должен быть не меньше hop_interval."
+                        );
+                        ob["hop_interval_max"] = json!(hop_max);
+                    } else if custom_hop.is_empty() {
+                        ob["hop_interval_max"] = json!("55s");
+                    }
+                }
+                let up = p.first(&["upmbps", "up_mbps", "up"], "");
+                if !up.is_empty() {
+                    ob["up_mbps"] = json!(parse_mbps(up, "up_mbps")?);
+                }
+                let down = p.first(&["downmbps", "down_mbps", "down"], "");
+                if !down.is_empty() {
+                    ob["down_mbps"] = json!(parse_mbps(down, "down_mbps")?);
+                }
+                let bbr = p.first(&["bbr", "bbr_profile"], "");
+                if !bbr.is_empty() {
+                    ensure!(
+                        matches!(bbr, "conservative" | "standard" | "aggressive"),
+                        "Неизвестный профиль BBR для Hysteria 2."
+                    );
+                    ob["bbr_profile"] = json!(bbr);
+                }
                 ("Hysteria 2", ob)
+            }
+            "anytls" => {
+                let (idle_check, _) =
+                    parse_duration_ms(p.first(&["idlecheck"], "30s"), "idleCheck")?;
+                let (idle_timeout, _) =
+                    parse_duration_ms(p.first(&["idletimeout"], "45s"), "idleTimeout")?;
+                let min_idle_raw = p.get("minidle");
+                let min_idle = if min_idle_raw.is_empty() {
+                    5u64
+                } else {
+                    min_idle_raw
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&v| (1..=16).contains(&v))
+                        .context("Параметр minIdle AnyTLS должен быть от 1 до 16.")?
+                };
+                (
+                    "AnyTLS",
+                    json!({
+                        "type":"anytls",
+                        "password":required(&auth)?,
+                        "idle_session_check_interval":idle_check,
+                        "idle_session_timeout":idle_timeout,
+                        "min_idle_session":min_idle
+                    }),
+                )
             }
             "tuic" => {
                 let cc = p.first(&["congestion_control", "congestion"], "cubic");
@@ -416,10 +618,13 @@ impl Endpoint {
                     "Неизвестный профиль uTLS (fp)."
                 );
             }
-            if sec == "reality" {
+            let use_reality =
+                sec == "reality" || (protocol == "AnyTLS" && !p.get("pbk").is_empty());
+            if use_reality {
                 let key = p.get("pbk");
                 ensure!(
-                    decode(key).is_ok_and(|v| v.len() == 32) && !p.get("sni").is_empty(),
+                    decode(key).is_ok_and(|v| v.len() == 32)
+                        && !p.first(&["sni", "servername", "peer"], "").is_empty(),
                     "Для REALITY укажите SNI и корректный публичный ключ."
                 );
                 let sid = p.get("sid");
@@ -456,14 +661,17 @@ impl Endpoint {
             );
             if p.enabled("insecure") || p.enabled("allowinsecure") || p.enabled("skip-cert-verify")
             {
-                ensure!(sec != "reality", "Нельзя отключить проверку REALITY.");
+                ensure!(!use_reality, "Нельзя отключить проверку REALITY.");
                 warning=Some("В ключе отключена проверка сертификата TLS. Подлинность сервера не проверяется. Используйте только доверенный профиль.");
                 tls["insecure"] = json!(true);
             }
             ob["tls"] = tls;
         } else {
             ensure!(
-                !matches!(protocol, "Hysteria 2" | "TUIC" | "HTTPS" | "Trojan"),
+                !matches!(
+                    protocol,
+                    "Hysteria 2" | "TUIC" | "HTTPS" | "Trojan" | "AnyTLS"
+                ),
                 "Этот протокол требует TLS."
             );
             if protocol == "VLESS" {
@@ -865,5 +1073,103 @@ mod tests {
             "[Interface]\nAddress = 10.1.1.1/32\nPrivateKey = {priv_k}\nMTU = 1501\n[Peer]\nPublicKey = {pub_k}\nEndpoint = example.org:51820\nAllowedIPs = 0.0.0.0/0"
         );
         assert!(Endpoint::parse(&huge_mtu).is_err());
+    }
+
+    #[test]
+    fn anytls_parses_defaults_reality_and_rejects_invalid() {
+        let pbk = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let e = Endpoint::parse("anytls://secret@example.org#MyAny").unwrap();
+        assert_eq!(e.protocol, "AnyTLS");
+        assert_eq!(e.port, 443);
+        assert_eq!(e.title, "MyAny");
+        assert_eq!(e.outbound["type"], "anytls");
+        assert_eq!(e.outbound["password"], "secret");
+        assert_eq!(e.outbound["idle_session_check_interval"], "30s");
+        assert_eq!(e.outbound["idle_session_timeout"], "45s");
+        assert_eq!(e.outbound["min_idle_session"], 5);
+        assert_eq!(e.outbound["tls"]["utls"]["fingerprint"], "chrome");
+
+        let r = Endpoint::parse(&format!(
+            "anytls://secret@example.org:8443?sni=cdn.example.org&pbk={pbk}&sid=a1b2&fp=firefox&idleCheck=20s&idleTimeout=1m&minIdle=8"
+        ))
+        .unwrap();
+        assert_eq!(r.outbound["idle_session_check_interval"], "20s");
+        assert_eq!(r.outbound["idle_session_timeout"], "1m");
+        assert_eq!(r.outbound["min_idle_session"], 8);
+        assert_eq!(r.outbound["tls"]["reality"]["enabled"], true);
+        assert_eq!(r.outbound["tls"]["reality"]["short_id"], "a1b2");
+        assert_eq!(r.outbound["tls"]["utls"]["fingerprint"], "firefox");
+
+        for bad in [
+            "anytls://@example.org:443",
+            "anytls://secret@example.org:443?security=none",
+            "anytls://secret@example.org:443?idleCheck=0s",
+            "anytls://secret@example.org:443?idleTimeout=abc",
+            "anytls://secret@example.org:443?minIdle=0",
+            "anytls://secret@example.org:443?minIdle=17",
+            &format!("anytls://secret@example.org:443?sni=a.org&pbk={pbk}&insecure=1"),
+        ] {
+            assert!(Endpoint::parse(bad).is_err(), "expected err for {bad}");
+        }
+    }
+
+    #[test]
+    fn hysteria2_port_hopping_bandwidth_and_bbr() {
+        let e = Endpoint::parse(
+            "hy2://pass@example.org:443?mport=20000-20010,30000:30005,40000&upmbps=50mbps&down=200&bbr=aggressive",
+        )
+        .unwrap();
+        assert_eq!(
+            e.outbound["server_ports"],
+            json!(["20000:20010", "30000:30005", "40000:40000"])
+        );
+        assert_eq!(e.outbound["hop_interval"], "25s");
+        assert_eq!(e.outbound["hop_interval_max"], "55s");
+        assert_eq!(e.outbound["up_mbps"], 50);
+        assert_eq!(e.outbound["down_mbps"], 200);
+        assert_eq!(e.outbound["bbr_profile"], "aggressive");
+        assert!(e.check_security(true).is_ok());
+
+        let custom_hop =
+            Endpoint::parse("hy2://pass@example.org:443?mport=5000-6000&hop_interval=90s").unwrap();
+        assert_eq!(custom_hop.outbound["hop_interval"], "90s");
+        assert!(custom_hop.outbound.get("hop_interval_max").is_none());
+
+        for bad in [
+            "hy2://pass@example.org:443?mport=3000-2000",
+            "hy2://pass@example.org:443?mport=0-100",
+            "hy2://pass@example.org:443?mport=100-70000",
+            "hy2://pass@example.org:443?mport=2000-3000&hop_interval=60s&hop_interval_max=30s",
+            "hy2://pass@example.org:443?up=0",
+            "hy2://pass@example.org:443?down=10001",
+            "hy2://pass@example.org:443?bbr=turbo",
+        ] {
+            assert!(Endpoint::parse(bad).is_err(), "expected err for {bad}");
+        }
+    }
+
+    #[test]
+    fn vless_packet_encoding_none_and_dpi_warnings() {
+        let pbk = URL_SAFE_NO_PAD.encode([3u8; 32]);
+        let pe_none = Endpoint::parse(&format!(
+            "vless://{ID}@example.org:443?security=tls&packetEncoding=none"
+        ))
+        .unwrap();
+        assert!(pe_none.outbound.get("packet_encoding").is_none());
+
+        let reality_no_flow = Endpoint::parse(&format!(
+            "vless://{ID}@example.org:443?security=reality&sni=sub.google.com&pbk={pbk}"
+        ))
+        .unwrap();
+        let w = reality_no_flow.dpi_warnings();
+        assert!(w.iter().any(|m| m.contains("xtls-rprx-vision")));
+        assert!(w.iter().any(|m| m.contains("short_id")));
+        assert!(w.iter().any(|m| m.contains("ASN")));
+
+        let hy2 = Endpoint::parse("hy2://pass@example.org:443").unwrap();
+        assert!(hy2.dpi_warnings().iter().any(|m| m.contains("salamander")));
+
+        let ip_sni = Endpoint::parse("trojan://secret@192.0.2.1:443").unwrap();
+        assert!(ip_sni.dpi_warnings().iter().any(|m| m.contains("RFC 6066")));
     }
 }

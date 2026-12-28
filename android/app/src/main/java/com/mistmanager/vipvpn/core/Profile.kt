@@ -672,6 +672,43 @@ data class Endpoint(
 
     fun address(): String = withPort(server, port)
 
+    fun dpiWarnings(): List<String> {
+        val warnings = ArrayList<String>()
+        val tls = outbound["tls"] as? JsonObject
+        val reality = tls?.get("reality") as? JsonObject
+        val realityEnabled = (reality?.get("enabled") as? JsonPrimitive)?.contentOrNull == "true"
+        val sni = (tls?.get("server_name") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+
+        if (protocol == "VLESS" && realityEnabled) {
+            val transportType = ((outbound["transport"] as? JsonObject)?.get("type") as? JsonPrimitive)
+                ?.contentOrNull.orEmpty()
+            val isRawTcp = transportType in setOf("", "tcp", "raw")
+            val flow = (outbound["flow"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            if (isRawTcp && flow.isEmpty()) {
+                warnings.add("VLESS + REALITY по TCP без xtls-rprx-vision легче распознаётся DPI.")
+            }
+        }
+        if (realityEnabled) {
+            val shortId = (reality?.get("short_id") as? JsonPrimitive)?.contentOrNull.orEmpty()
+            if (shortId.isEmpty()) {
+                warnings.add("REALITY без short_id снижает устойчивость к активному зондированию.")
+            }
+            val normSni = sni.trimEnd('.').lowercase(Locale.ROOT)
+            if (normSni.isNotEmpty() && REALITY_BLOCKED_SNI_DOMAINS.any { d -> normSni == d || normSni.endsWith(".$d") }) {
+                warnings.add("SNI REALITY указывает на популярный заблокированный ресурс — выберите нейтральный домен.")
+            }
+        } else if (tls != null && sni.isNotEmpty() && IpLiteral.parse(sni.removePrefix("[").removeSuffix("]")) != null) {
+            warnings.add("В TLS указан IP-адрес вместо доменного имени server_name.")
+        }
+        if (protocol == "Hysteria 2") {
+            val obfsType = ((outbound["obfs"] as? JsonObject)?.get("type") as? JsonPrimitive)?.contentOrNull
+            if (obfsType != "salamander") {
+                warnings.add("Hysteria 2 без маскировки obfs=salamander легче распознаётся DPI.")
+            }
+        }
+        return warnings
+    }
+
     override fun toString(): String =
         "Endpoint(title=$title, protocol=$protocol, server=$server, port=$port, warning=$warning)"
 }
@@ -762,17 +799,97 @@ private val SHADOWSOCKS_METHODS = setOf(
     "2022-blake3-chacha20-poly1305",
 )
 
-private val WIREGUARD_KEYS = setOf(
+private val WIREGUARD_INTERFACE_KEYS = setOf(
     "privatekey",
     "address",
     "mtu",
+    "dns",
+)
+
+private val WIREGUARD_PEER_KEYS = setOf(
     "endpoint",
     "publickey",
     "presharedkey",
     "allowedips",
     "persistentkeepalive",
-    "dns",
 )
+
+private val UTLS_FINGERPRINTS = setOf(
+    "chrome",
+    "firefox",
+    "edge",
+    "safari",
+    "360",
+    "qq",
+    "ios",
+    "android",
+    "random",
+    "randomized",
+)
+
+private val TUIC_CONGESTION_CONTROLS = setOf("cubic", "new_reno", "bbr")
+private val TUIC_UDP_RELAY_MODES = setOf("native", "quic")
+private val HY2_BBR_PROFILES = setOf("conservative", "standard", "aggressive")
+private val REALITY_BLOCKED_SNI_DOMAINS = setOf(
+    "google.com",
+    "youtube.com",
+    "discord.com",
+    "cloudflare.com",
+    "instagram.com",
+    "facebook.com",
+)
+private val GO_DURATION_REGEX = Regex("""^(?:\d+(?:ms|s|m|h))+$""")
+
+private fun isValidDuration(raw: String): Boolean =
+    raw.isNotEmpty() && raw.length <= 32 && GO_DURATION_REGEX.matches(raw)
+
+private fun parsePortRanges(mport: String): List<String> {
+    val parts = mport.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    require(parts.isNotEmpty() && parts.size <= 64) {
+        "Укажите корректные порты Hysteria 2 в mport."
+    }
+    val out = ArrayList<String>(parts.size)
+    for (part in parts) {
+        val sepIdx = part.indexOfFirst { it == '-' || it == ':' }
+        if (sepIdx == -1) {
+            val port = part.toIntOrNull()?.takeIf { it in 1..65535 }
+                ?: throw IllegalArgumentException("Неверный порт Hysteria 2 в mport.")
+            out.add("$port:$port")
+        } else {
+            val startStr = part.substring(0, sepIdx).trim()
+            val endStr = part.substring(sepIdx + 1).trim()
+            val start = startStr.toIntOrNull()?.takeIf { it in 1..65535 }
+                ?: throw IllegalArgumentException("Неверный диапазон портов Hysteria 2 в mport.")
+            val end = endStr.toIntOrNull()?.takeIf { it in 1..65535 && it >= start }
+                ?: throw IllegalArgumentException("Неверный диапазон портов Hysteria 2 в mport.")
+            out.add("$start:$end")
+        }
+    }
+    return out
+}
+
+private fun parseMbps(raw: String, label: String): Int {
+    val stripped = raw.trim().lowercase(Locale.ROOT).removeSuffix("mbps").trim()
+    return stripped.toIntOrNull()?.takeIf { it in 1..10000 }
+        ?: throw IllegalArgumentException("Параметр $label для Hysteria 2 должен быть от 1 до 10000.")
+}
+
+private fun checkWgCidr(s: String) {
+    val slashIdx = s.indexOf('/')
+    require(slashIdx != -1) { "Укажите адрес WireGuard с маской CIDR." }
+    val addr = s.substring(0, slashIdx)
+    val prefixStr = s.substring(slashIdx + 1)
+    val ip = IpLiteral.parse(addr)
+        ?: throw IllegalArgumentException("Неверный IP в конфигурации WireGuard.")
+    val prefix = if (prefixStr.isNotEmpty() && prefixStr.all { it in '0'..'9' }) {
+        prefixStr.toIntOrNull()
+    } else {
+        null
+    }
+    require(prefix != null && prefix in 0..ip.bits) {
+        "Неверная маска CIDR в конфигурации WireGuard."
+    }
+}
 
 private val PIN_KEYS = arrayOf(
     "pinsha256",
@@ -834,7 +951,7 @@ object ProfileParser {
 
         val server = checkHost(u.host)
         val port = u.portOrKnownDefault() ?: when (scheme) {
-            "hy2", "hysteria2", "trojan", "tuic" -> 443
+            "hy2", "hysteria2", "trojan", "tuic", "anytls" -> 443
             else -> throw IllegalArgumentException("Укажите порт.")
         }
         require(port in 1..65535) { "Порт должен быть от 1 до 65535." }
@@ -869,7 +986,10 @@ object ProfileParser {
                 ob["uuid"] = JsonPrimitive(parseUuid(user))
                 ob["flow"] = JsonPrimitive(flow.removeSuffix("-udp443"))
                 val packetEncoding = p.get("packetencoding")
-                if (packetEncoding.isNotEmpty()) {
+                if (packetEncoding.isNotEmpty() && packetEncoding != "none") {
+                    require(packetEncoding in setOf("packetaddr", "xudp")) {
+                        "Неизвестное значение packetEncoding."
+                    }
                     ob["packet_encoding"] = JsonPrimitive(packetEncoding)
                 }
             }
@@ -878,13 +998,46 @@ object ProfileParser {
                 ob["type"] = JsonPrimitive("vmess")
                 ob["uuid"] = JsonPrimitive(parseUuid(user))
                 ob["security"] = JsonPrimitive(p.first(arrayOf("scy"), "auto"))
-                val aid = p.get("aid").toLongOrNull()?.takeIf { it in 0..UInt.MAX_VALUE.toLong() } ?: 0L
+                val aidRaw = p.get("aid")
+                val aid = if (aidRaw.isEmpty()) {
+                    0L
+                } else {
+                    aidRaw.toLongOrNull()?.takeIf { it in 0..UInt.MAX_VALUE.toLong() }
+                        ?: throw IllegalArgumentException("Проверьте параметр aid VMess.")
+                }
+                if (aid > 0L) {
+                    warning = "VMess с alter_id > 0 использует устаревший режим безопасности. Рекомендуется alter_id = 0."
+                }
                 ob["alter_id"] = JsonPrimitive(aid)
             }
             "trojan" -> {
                 protocol = "Trojan"
                 ob["type"] = JsonPrimitive("trojan")
                 ob["password"] = JsonPrimitive(required(auth))
+            }
+            "anytls" -> {
+                protocol = "AnyTLS"
+                val idleCheck = p.first(
+                    arrayOf("idle_session_check_interval", "idlecheck", "idle-session-check-interval", "idle_check"),
+                    "30s",
+                )
+                val idleTimeout = p.first(
+                    arrayOf("idle_session_timeout", "idletimeout", "idle-session-timeout", "idle_timeout"),
+                    "45s",
+                )
+                require(isValidDuration(idleCheck)) { "Неверный параметр idleCheck для AnyTLS." }
+                require(isValidDuration(idleTimeout)) { "Неверный параметр idleTimeout для AnyTLS." }
+                val minIdleRaw = p.first(
+                    arrayOf("min_idle_session", "minidle", "min-idle-session", "min_idle"),
+                    "3",
+                )
+                val minIdle = minIdleRaw.toIntOrNull()?.takeIf { it in 1..16 }
+                    ?: throw IllegalArgumentException("Параметр minIdle для AnyTLS должен быть от 1 до 16.")
+                ob["type"] = JsonPrimitive("anytls")
+                ob["password"] = JsonPrimitive(required(auth))
+                ob["idle_session_check_interval"] = JsonPrimitive(idleCheck)
+                ob["idle_session_timeout"] = JsonPrimitive(idleTimeout)
+                ob["min_idle_session"] = JsonPrimitive(minIdle)
             }
             "hysteria2", "hy2" -> {
                 protocol = "Hysteria 2"
@@ -899,15 +1052,48 @@ object ProfileParser {
                         put("password", required(p.first(arrayOf("obfs-password", "obfspassword"), "")))
                     }
                 }
-                require(p.get("mport").isEmpty()) { "Укажите один порт Hysteria 2." }
+                val mport = p.get("mport")
+                if (mport.isNotEmpty()) {
+                    val ranges = parsePortRanges(mport)
+                    ob["server_ports"] = buildJsonArray { ranges.forEach { add(JsonPrimitive(it)) } }
+                    val hopInterval = p.first(arrayOf("hop_interval", "hopinterval"), "25s")
+                    val hopIntervalMax = p.first(arrayOf("hop_interval_max", "hopintervalmax"), "55s")
+                    require(isValidDuration(hopInterval)) { "Неверный параметр hop_interval для Hysteria 2." }
+                    require(isValidDuration(hopIntervalMax)) { "Неверный параметр hop_interval_max для Hysteria 2." }
+                    ob["hop_interval"] = JsonPrimitive(hopInterval)
+                    ob["hop_interval_max"] = JsonPrimitive(hopIntervalMax)
+                }
+                val upRaw = p.first(arrayOf("upmbps", "up_mbps", "up"), "")
+                if (upRaw.isNotEmpty()) {
+                    ob["up_mbps"] = JsonPrimitive(parseMbps(upRaw, "up_mbps"))
+                }
+                val downRaw = p.first(arrayOf("downmbps", "down_mbps", "down"), "")
+                if (downRaw.isNotEmpty()) {
+                    ob["down_mbps"] = JsonPrimitive(parseMbps(downRaw, "down_mbps"))
+                }
+                val bbr = p.first(arrayOf("bbr_profile", "bbr"), "").lowercase(Locale.ROOT)
+                if (bbr.isNotEmpty()) {
+                    require(bbr in HY2_BBR_PROFILES) {
+                        "Неизвестный профиль bbr_profile для Hysteria 2."
+                    }
+                    ob["bbr_profile"] = JsonPrimitive(bbr)
+                }
             }
             "tuic" -> {
+                val cc = p.first(arrayOf("congestion_control", "congestion"), "cubic")
+                require(cc in TUIC_CONGESTION_CONTROLS) {
+                    "Неизвестный алгоритм congestion_control для TUIC."
+                }
+                val relayMode = p.first(arrayOf("udp_relay_mode"), "native")
+                require(relayMode in TUIC_UDP_RELAY_MODES) {
+                    "Неизвестный режим udp_relay_mode для TUIC."
+                }
                 protocol = "TUIC"
                 ob["type"] = JsonPrimitive("tuic")
                 ob["uuid"] = JsonPrimitive(parseUuid(user))
                 ob["password"] = JsonPrimitive(required(pass ?: ""))
-                ob["congestion_control"] = JsonPrimitive(p.first(arrayOf("congestion_control", "congestion"), "cubic"))
-                ob["udp_relay_mode"] = JsonPrimitive(p.first(arrayOf("udp_relay_mode"), "native"))
+                ob["congestion_control"] = JsonPrimitive(cc)
+                ob["udp_relay_mode"] = JsonPrimitive(relayMode)
             }
             "ss" -> {
                 require(p.get("plugin").isEmpty()) { "Плагины Shadowsocks не поддерживаются." }
@@ -999,18 +1185,33 @@ object ProfileParser {
             "VLESS", "VMess", "SOCKS5", "Shadowsocks", "HTTP" -> "none"
             else -> "tls"
         }
-        val sec = p.first(arrayOf("security", "tls"), defaultSec)
-        require(sec in setOf("tls", "reality", "none", "1")) { "Неизвестный режим TLS." }
+        val rawSec = p.first(arrayOf("security", "tls"), defaultSec)
+        require(rawSec in setOf("tls", "reality", "none", "1")) { "Неизвестный режим TLS." }
+        val sec = if (
+            protocol == "AnyTLS" &&
+            rawSec != "none" &&
+            (p.get("pbk").isNotEmpty() || p.get("sid").isNotEmpty())
+        ) {
+            "reality"
+        } else {
+            rawSec
+        }
 
         if (sec != "none") {
             require(protocol !in setOf("HTTP", "SOCKS5", "Shadowsocks")) {
                 "Неверное сочетание протокола и TLS."
             }
-            val sni = p.first(arrayOf("sni", "servername", "peer"), server)
+            val explicitSni = p.first(arrayOf("sni", "servername", "peer"), "")
+            val sni = explicitSni.ifEmpty { server }
             val tls = LinkedHashMap<String, JsonElement>()
             tls["enabled"] = JsonPrimitive(true)
             tls["server_name"] = JsonPrimitive(sni)
             val fp = p.get("fp")
+            if (fp.isNotEmpty()) {
+                require(fp in UTLS_FINGERPRINTS) {
+                    "Неизвестный профиль uTLS (fp)."
+                }
+            }
             if (sec == "reality") {
                 val key = p.get("pbk")
                 val validKey = try {
@@ -1018,7 +1219,8 @@ object ProfileParser {
                 } catch (_: IllegalArgumentException) {
                     false
                 }
-                require(validKey && p.get("sni").isNotEmpty()) {
+                val hasSni = if (protocol == "AnyTLS") explicitSni.isNotEmpty() else p.get("sni").isNotEmpty()
+                require(validKey && hasSni) {
                     "Для REALITY укажите SNI и корректный публичный ключ."
                 }
                 val sid = p.get("sid")
@@ -1031,12 +1233,10 @@ object ProfileParser {
                     put("short_id", sid)
                 }
             }
-            if ((sec == "reality" || fp.isNotEmpty() || protocol in setOf("VLESS", "Trojan", "VMess")) &&
-                protocol !in setOf("TUIC", "Hysteria 2")
-            ) {
+            if (protocol !in setOf("TUIC", "Hysteria 2")) {
                 tls["utls"] = buildJsonObject {
                     put("enabled", true)
-                    put("fingerprint", p.first(arrayOf("fp"), "chrome"))
+                    put("fingerprint", if (fp.isEmpty()) "chrome" else fp)
                 }
             }
             val alpn = p.first(arrayOf("alpn"), if (protocol == "TUIC") "h3" else "")
@@ -1055,7 +1255,7 @@ object ProfileParser {
             }
             ob["tls"] = JsonObject(tls)
         } else {
-            require(protocol !in setOf("Hysteria 2", "TUIC", "HTTPS", "Trojan")) {
+            require(protocol !in setOf("Hysteria 2", "TUIC", "HTTPS", "Trojan", "AnyTLS")) {
                 "Этот протокол требует TLS."
             }
             if (protocol == "VLESS") {
@@ -1127,20 +1327,28 @@ object ProfileParser {
 
     private fun parseWireGuard(text: String): Endpoint {
         val sections = ArrayList<String>()
+        var currentSection = ""
         val items = LinkedHashMap<String, String>()
         for (rawLine in text.lineSequence()) {
             val line = rawLine.substringBefore('#').trim()
             if (line.isEmpty()) continue
             if (line.startsWith('[')) {
-                sections.add(line.lowercase(Locale.ROOT))
+                require(line.endsWith(']')) { "Проверьте заголовок секции WireGuard." }
+                currentSection = line.lowercase(Locale.ROOT)
+                sections.add(currentSection)
                 continue
             }
             val eq = line.indexOf('=')
             require(eq != -1) { "Неверная строка WireGuard." }
             val key = line.substring(0, eq).trim().lowercase(Locale.ROOT)
             val value = line.substring(eq + 1).trim()
-            require(key in WIREGUARD_KEYS) {
-                "В конфигурации WireGuard есть неподдерживаемые параметры."
+            val allowed = when (currentSection) {
+                "[interface]" -> key in WIREGUARD_INTERFACE_KEYS
+                "[peer]" -> key in WIREGUARD_PEER_KEYS
+                else -> false
+            }
+            require(allowed) {
+                "В конфигурации WireGuard есть неподдерживаемые параметры или неверная секция."
             }
             require(!items.containsKey(key)) {
                 "Укажите по одной строке для каждого поля WireGuard."
@@ -1171,11 +1379,13 @@ object ProfileParser {
             value(k).split(',').map { it.trim() }.filter { it.isNotEmpty() }
 
         val ips = list("allowedips")
+        ips.forEach(::checkWgCidr)
         require("0.0.0.0/0" in ips || "::/0" in ips) {
             "Требуется полная маршрутизация WireGuard (AllowedIPs)."
         }
         val addr = list("address")
         require(addr.isNotEmpty()) { "Укажите Address WireGuard." }
+        addr.forEach(::checkWgCidr)
 
         val peer = buildJsonObject {
             put("address", server)
@@ -1200,8 +1410,8 @@ object ProfileParser {
             put("peers", JsonArray(listOf(peer)))
             val mtu = value("mtu")
             if (mtu.isNotEmpty()) {
-                val n = mtu.toIntOrNull()?.takeIf { it in 0..65535 }
-                    ?: throw IllegalArgumentException("Проверьте MTU.")
+                val n = mtu.toIntOrNull()?.takeIf { it in 1280..1500 }
+                    ?: throw IllegalArgumentException("MTU WireGuard должен быть от 1280 до 1500.")
                 put("mtu", n)
             }
         }
