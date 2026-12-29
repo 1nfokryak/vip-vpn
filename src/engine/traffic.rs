@@ -59,7 +59,7 @@ impl Control {
                 if let Some((rx, sent)) = self.stats() {
                     down = rx;
                     up = sent;
-                    if tx.send(Event::Traffic(down, up)).is_err() {
+                    if tx.send(Event::Traffic(down, up, [0, 0])).is_err() {
                         return;
                     }
                 }
@@ -75,7 +75,10 @@ impl Control {
                     };
                     down = down.saturating_add(delta.down);
                     up = up.saturating_add(delta.up);
-                    if tx.send(Event::Traffic(down, up)).is_err() {
+                    if tx
+                        .send(Event::Traffic(down, up, [delta.down, delta.up]))
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -161,7 +164,7 @@ mod tests {
             for index in u64::from(initial.is_none())..=10 {
                 let event = rx.recv_timeout(D::from_secs(2)).unwrap();
                 assert!(
-                    matches!(event, Event::Traffic(d, u) if d == down + 57 * index && u == up + 17 * index)
+                    matches!(event, Event::Traffic(d, u, rate) if d == down + 57 * index && u == up + 17 * index && rate == if index == 0 {[0,0]} else {[57,17]})
                 );
             }
             drop(done);
@@ -213,9 +216,9 @@ mod tests {
         let events: Vec<_> = (0..3)
             .map(|_| rx.recv_timeout(D::from_secs(8)).unwrap())
             .collect();
-        assert!(matches!(events[0], Event::Traffic(100, 50)));
-        assert!(matches!(events[1], Event::Traffic(110, 55)));
-        assert!(matches!(events[2], Event::Traffic(117, 58)));
+        assert!(matches!(events[0], Event::Traffic(100, 50, [0, 0])));
+        assert!(matches!(events[1], Event::Traffic(110, 55, [10, 5])));
+        assert!(matches!(events[2], Event::Traffic(117, 58, [7, 3])));
         drop(done);
         worker.join().unwrap();
     }

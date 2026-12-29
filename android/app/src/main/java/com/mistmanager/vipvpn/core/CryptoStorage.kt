@@ -72,7 +72,11 @@ class EncryptedStore(
             }
             // На Android 7 доступен POSIX rename, а на Windows JVM renameTo
             // не заменяет существующий файл. Не удаляем предыдущий файл при сбое.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O || File.separatorChar == '\\') {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                moveReplacing(tmp, dest)
+            } else if (File.separatorChar == '\\') {
+                // Только локальные тесты JVM на Windows. На Android разделитель всегда '/'.
+                @Suppress("NewApi")
                 moveReplacing(tmp, dest)
             } else if (!tmp.renameTo(dest)) {
                 throw IOException("Не удалось сохранить файл профилей.")

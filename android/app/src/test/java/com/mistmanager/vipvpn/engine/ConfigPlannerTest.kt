@@ -84,13 +84,8 @@ class ConfigPlannerTest {
         assertEquals(true, optimistic["enabled"]!!.jsonPrimitive.booleanOrNull)
         assertEquals("1h", optimistic["timeout"]!!.jsonPrimitive.content)
 
-        // experimental.cache_file (with store_dns, no deprecated store_rdrc) & clash_api CORS hardening
         val exp = cfg["experimental"]!!.jsonObject
-        val cacheFile = exp["cache_file"]!!.jsonObject
-        assertEquals(true, cacheFile["enabled"]!!.jsonPrimitive.booleanOrNull)
-        assertEquals("cache.db", cacheFile["path"]!!.jsonPrimitive.content)
-        assertEquals(true, cacheFile["store_dns"]!!.jsonPrimitive.booleanOrNull)
-        assertNull(cacheFile["store_rdrc"])
+        assertNull(exp["cache_file"])
         val clashApi = exp["clash_api"]!!.jsonObject
         assertEquals(0, clashApi["access_control_allow_origin"]!!.jsonArray.size)
         assertEquals(false, clashApi["access_control_allow_private_network"]!!.jsonPrimitive.booleanOrNull)
@@ -161,14 +156,14 @@ class ConfigPlannerTest {
         // Single link gRPC (tlsRetry = false)
         val singlePlan = ConnectionPlan.build(primaryGrpc, null, settingsNoRetry)
         assertEquals(1, singlePlan.links.size)
-        assertFalse(singlePlan.sameServerGrpc())
+        assertFalse(singlePlan.hasPrimaryPair())
         assertTrue(singlePlan.supportsInteractiveSplit())
         assertTrue(singlePlan.separateDns(settingsNoRetry))
 
         // gRPC with reserve profile
         val reservePlan = ConnectionPlan.build(primaryGrpc, reserveTls, settingsNoRetry)
         assertEquals(2, reservePlan.links.size)
-        assertFalse(reservePlan.sameServerGrpc())
+        assertFalse(reservePlan.hasPrimaryPair())
         assertTrue(reservePlan.supportsInteractiveSplit())
         assertTrue(reservePlan.separateDns(settingsNoRetry))
         val cfgReserve = ConfigPlanner.buildConfig(reservePlan, settingsNoRetry, tun = true, ports = testPorts)
@@ -216,7 +211,7 @@ class ConfigPlannerTest {
         val plan = ConnectionPlan.build(primary, null, settings)
 
         assertEquals(2, plan.links.size)
-        assertTrue(plan.sameServerGrpc())
+        assertTrue(plan.hasPrimaryPair())
         assertTrue(plan.separateDns(settings))
 
         // Domain server gets bootstrap domain_resolver
@@ -427,9 +422,14 @@ class ConfigPlannerTest {
         }
         assertEquals("direct-dns", outbounds["direct"]!!.jsonObject["domain_resolver"]!!.jsonPrimitive.content)
 
-        // Порядок DNS-правил: localhost -> exact -> более глубокий суффикс -> широкий суффикс -> DoH via-vip -> .ru/.xn--p1ai/.su
-        val dnsRules = dns["rules"]!!.jsonArray.map { it.jsonObject }
-        assertEquals(6, dnsRules.size)
+        // Параметры ECH скрываются, затем идут правила сайтов в порядке специфичности.
+        val allRules = dns["rules"]!!.jsonArray.map { it.jsonObject }
+        val ech = allRules.single { it["action"] == JsonPrimitive("predefined") }
+        assertEquals(listOf("HTTPS", "SVCB"), ech["query_type"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("NOERROR", ech["rcode"]!!.jsonPrimitive.content)
+        assertEquals("direct-dns", dns["final"]!!.jsonPrimitive.content)
+        val dnsRules = allRules - ech
+        assertEquals(5, dnsRules.size)
         assertEquals("local-hosts", dnsRules[0]["server"]!!.jsonPrimitive.content)
         assertEquals(listOf("localhost"), dnsRules[0]["domain"]!!.jsonArray.map { it.jsonPrimitive.content })
         assertEquals("via-vip", dnsRules[1]["server"]!!.jsonPrimitive.content)
@@ -439,29 +439,118 @@ class ConfigPlannerTest {
         assertEquals("via-vip", dnsRules[3]["server"]!!.jsonPrimitive.content)
         assertEquals(listOf("example.org"), dnsRules[3]["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content })
         assertEquals("via-vip", dnsRules[4]["server"]!!.jsonPrimitive.content)
-        assertEquals(
-            listOf("dns.google", "cloudflare-dns.com", "dns.quad9.net", "mozilla.cloudflare-dns.com"),
-            dnsRules[4]["domain"]!!.jsonArray.map { it.jsonPrimitive.content },
-        )
-        assertEquals("direct-dns", dnsRules[5]["server"]!!.jsonPrimitive.content)
-        assertEquals(
-            listOf(".ru", ".xn--p1ai", ".su"),
-            dnsRules[5]["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content },
-        )
-
-        // При default = Vpn правило .ru/.xn--p1ai/.su не добавляется.
+        val protected = dnsRules[4]["domain"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue(protected.containsAll(listOf("dns.google", "cloudflare-dns.com", "dns.quad9.net", "cloudflare-ech.com")))
         val vpnDefaultSettings = settings.copy(routes = settings.routes.copy(default = RoutePath.Vpn))
         val vpnCfg = ConfigPlanner.buildConfig(plan, vpnDefaultSettings, tun = true, ports = testPorts)
         val vpnDnsRules = vpnCfg["dns"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
         assertEquals(4, vpnDnsRules.size)
+        assertEquals("via-vip", vpnCfg["dns"]!!.jsonObject["final"]!!.jsonPrimitive.content)
 
         // При secureDns = false direct-dns имеет type = local.
         val insecureSettings = settings.copy(secureDns = false)
         val insecureCfg = ConfigPlanner.buildConfig(plan, insecureSettings, tun = true, ports = testPorts)
+        assertEquals("via-vip", insecureCfg["dns"]!!.jsonObject["final"]!!.jsonPrimitive.content)
         val insecureDirectDns = insecureCfg["dns"]!!.jsonObject["servers"]!!.jsonArray
             .first { it.jsonObject["tag"]!!.jsonPrimitive.content == "direct-dns" }.jsonObject
         assertEquals("local", insecureDirectDns["type"]!!.jsonPrimitive.content)
         assertEquals("direct-dns", insecureDirectDns["tag"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun directDnsNeverExposesQueriesOfVpnAppsOrNetworks() {
+        for (target in listOf(RouteTarget.App("com.example.secure"), RouteTarget.Network("203.0.113.8", 32))) {
+            val settings = Settings(
+                secureDns = true,
+                routes = RoutingPolicy(
+                    default = RoutePath.Direct,
+                    rules = listOf(
+                        RouteRule(target, RoutePath.Vpn),
+                        RouteRule(RouteTarget.Domain("direct.example.ru"), RoutePath.Direct),
+                    ),
+                ),
+            )
+            val plan = ConnectionPlan.build(ProfileParser.parse(tlsKey), null, settings)
+            val dns = ConfigPlanner.buildConfig(plan, settings, true, testPorts)["dns"]!!.jsonObject
+            assertEquals("via-vip", dns["final"]!!.jsonPrimitive.content)
+            val rules = dns["rules"]!!.jsonArray.map { it.jsonObject }
+            assertTrue(rules.none { it["action"] == JsonPrimitive("predefined") })
+            val direct = rules.single { it["server"] == JsonPrimitive("direct-dns") }
+            assertEquals(listOf("direct.example.ru"), direct["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content })
+        }
+    }
+
+    @Test
+    fun uncachedDnsCheckIsSeparateFromExplicitSiteRuleAndAllRejectsAreImmediate() {
+        val settings = Settings(
+            secureDns = true,
+            blockQuic = true,
+            routes = RoutingPolicy(
+                default = RoutePath.Direct,
+                rules = listOf(
+                    RouteRule(RouteTarget.Exact("www.gstatic.com"), RoutePath.Direct),
+                    RouteRule(RouteTarget.Domain("private.example"), RoutePath.Vpn),
+                ),
+            ),
+        )
+        val plan = ConnectionPlan.build(ProfileParser.parse(realityGrpcKey), null, settings)
+        val cfg = ConfigPlanner.buildConfig(plan, settings, true, testPorts)
+        val rules = cfg["dns"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val probe = rules.single { it["disable_cache"] == JsonPrimitive(true) }
+        assertEquals("and", probe["mode"]!!.jsonPrimitive.content)
+        assertEquals("via-vip", probe["server"]!!.jsonPrimitive.content)
+        val sub = probe["rules"]!!.jsonArray.map { it.jsonObject }
+        assertEquals("www.gstatic.com", sub[0]["domain"]!!.jsonPrimitive.content)
+        assertEquals("A", sub[0]["query_type"]!!.jsonPrimitive.content)
+        assertEquals("vpn-in", sub[1]["inbound"]!!.jsonPrimitive.content)
+        assertEquals(true, sub[1]["invert"]!!.jsonPrimitive.booleanOrNull)
+        val site = rules.single { it["server"] == JsonPrimitive("direct-dns") }
+        assertEquals(listOf("www.gstatic.com"), site["domain"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertTrue(rules.indexOf(probe) < rules.indexOf(site))
+        val routes = cfg["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val rejects = routes.filter { it["action"] == JsonPrimitive("reject") }
+        assertTrue(rejects.size >= 7)
+        assertTrue(rejects.all { it["no_drop"] == JsonPrimitive(true) })
+        val ips = routes.filter { rule ->
+            rule["ip_cidr"]?.jsonArray?.contains(JsonPrimitive("1.1.1.1/32")) == true
+        }
+        assertEquals(2, ips.size)
+        assertTrue(ips.all { it["port"] == JsonPrimitive(443) })
+        assertEquals("udp", ips[0]["network"]!!.jsonPrimitive.content)
+        assertEquals("reject", ips[0]["action"]!!.jsonPrimitive.content)
+        assertEquals("vip", ips[1]["outbound"]!!.jsonPrimitive.content)
+        assertNull(ips[1]["network"])
+        assertTrue(ips[1]["ip_cidr"]!!.jsonArray.containsAll(listOf(JsonPrimitive("8.8.8.8/32"), JsonPrimitive("9.9.9.9/32"))))
+        assertTrue(routes.any { it["domain"]?.jsonArray?.contains(JsonPrimitive("cloudflare-ech.com")) == true &&
+            it["outbound"] == JsonPrimitive("vip") })
+    }
+
+    @Test
+    fun visionPairUsesSameRealityKeysAndSwitchesWithoutClosingStreams() {
+        val key = realityGrpcKey.replace("type=grpc&serviceName=vip", "type=tcp&flow=xtls-rprx-vision")
+        val settings = Settings(strict = true, tlsRetry = true, secureDns = true)
+        val primary = ProfileParser.parse(key)
+        val plan = ConnectionPlan.build(primary, null, settings)
+        assertTrue(plan.hasPrimaryPair())
+        assertFalse(plan.supportsInteractiveSplit())
+        assertEquals(1, plan.primarySibling(0))
+        assertFalse(ConnectionPlan.build(primary, null, settings.copy(tlsRetry = false)).hasPrimaryPair())
+        assertFalse(ConnectionPlan.build(primary, null, settings, bridge = ProfileParser.parse(wireGuardKey)).hasPrimaryPair())
+        val fingerprints = plan.links.map {
+            assertEquals("xtls-rprx-vision", it.outbound["flow"]!!.jsonPrimitive.content)
+            assertNull(it.outbound["transport"])
+            assertNull(it.outbound["packet_encoding"])
+            val tls = it.outbound["tls"]!!.jsonObject
+            assertEquals(plan.links.first().outbound["tls"]!!.jsonObject["reality"], tls["reality"])
+            tls["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content
+        }
+        assertEquals(listOf("chrome", "firefox"), fingerprints)
+        val cfg = ConfigPlanner.buildConfig(plan, settings, true, testPorts)
+        val vip = cfg["outbounds"]!!.jsonArray.map { it.jsonObject }.single { it["tag"] == JsonPrimitive("vip") }
+        assertEquals(false, vip["interrupt_exist_connections"]!!.jsonPrimitive.booleanOrNull)
+        val backup = ConnectionPlan.build(primary, ProfileParser.parse(tlsKey), settings)
+        assertTrue(backup.hasNestedPrimary())
+        assertNull(backup.primarySibling(2))
     }
 
     @Test
@@ -472,11 +561,11 @@ class ConfigPlannerTest {
         val plan = ConnectionPlan.build(primary, reserve, settings)
 
         assertEquals(3, plan.links.size)
-        assertTrue(plan.primaryGrpcPair())
+        assertTrue(plan.hasPrimaryPair())
         assertTrue(plan.hasNestedPrimary())
-        assertTrue(plan.isPrimaryGrpcIndex(0))
-        assertTrue(plan.isPrimaryGrpcIndex(1))
-        assertFalse(plan.isPrimaryGrpcIndex(2))
+        assertTrue(plan.isPrimaryIndex(0))
+        assertTrue(plan.isPrimaryIndex(1))
+        assertFalse(plan.isPrimaryIndex(2))
         assertEquals(1, plan.primarySibling(0))
         assertEquals(0, plan.primarySibling(1))
         assertNull(plan.primarySibling(2))
@@ -512,16 +601,15 @@ class ConfigPlannerTest {
     }
 
     @Test
-    fun cacheFilePathNullOmitsExperimentalCacheFile() {
+    fun localPlanDoesNotRestorePersistedSelectors() {
         val primary = ProfileParser.parse(tlsKey)
         val settings = Settings(strict = true, tlsRetry = false)
         val plan = ConnectionPlan.build(primary, null, settings)
         val cfg = ConfigPlanner.buildConfig(
             plan,
             settings,
-            tun = true,
+            tun = false,
             ports = testPorts,
-            cacheFilePath = null,
         )
 
         val exp = cfg["experimental"]!!.jsonObject
@@ -567,6 +655,21 @@ class ConfigPlannerTest {
         val bridgeCount = (grpcCfg["outbounds"]!!.jsonArray + grpcCfg["endpoints"]!!.jsonArray)
             .count { it.jsonObject["tag"]?.jsonPrimitive?.contentOrNull == "bridge-out" }
         assertEquals(1, bridgeCount)
+        val grpcOuts = grpcCfg["outbounds"]!!.jsonArray.map { it.jsonObject }
+        val grpcLinks = grpcOuts.filter { it["transport"]?.jsonObject?.get("type") == JsonPrimitive("grpc") }
+        assertEquals(4, grpcLinks.size)
+        grpcLinks.forEach { link ->
+            if ("detour" in link) {
+                assertNull(link["tcp_keep_alive"])
+                assertNull(link["tcp_keep_alive_interval"])
+            } else {
+                assertEquals("15s", link["tcp_keep_alive"]!!.jsonPrimitive.content)
+                assertEquals("2s", link["tcp_keep_alive_interval"]!!.jsonPrimitive.content)
+            }
+        }
+        val grpcBridge = ConnectionPlan.build(primary, null, settings, bridge = ProfileParser.parse(realityGrpcKey))
+        assertEquals("15s", grpcBridge.bridgeOutbound!!["tcp_keep_alive"]!!.jsonPrimitive.content)
+        assertNull(grpcBridge.links[1].outbound["tcp_keep_alive"])
     }
 
     @Test

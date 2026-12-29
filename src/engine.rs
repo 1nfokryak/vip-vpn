@@ -31,6 +31,7 @@ use std::{
 mod health;
 mod lock;
 mod plan;
+mod rtt;
 mod traffic;
 use plan::Plan;
 #[cfg(test)]
@@ -123,7 +124,7 @@ fn final_path_for_handle(file: &File) -> Result<PathBuf> {
 
 struct VerifiedCore {
     path: PathBuf,
-    _handle: File,
+    handle: File,
 }
 
 fn hash_file(file: &mut File) -> Result<String> {
@@ -147,7 +148,7 @@ fn open_verified(path: &Path) -> Result<Option<VerifiedCore>> {
     let canonical = final_path_for_handle(&file)?;
     Ok(Some(VerifiedCore {
         path: canonical,
-        _handle: file,
+        handle: file,
     }))
 }
 
@@ -418,7 +419,6 @@ impl Job {
 
 struct Process {
     process: RawHandle,
-    #[cfg(not(test))]
     pid: u32,
     exit_code: Option<u32>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -473,7 +473,6 @@ impl Process {
         ensure!(created != 0, "Не удалось запустить sing-box.");
         let process = RawHandle::new(pi.hProcess);
         let thread = RawHandle::new(pi.hThread);
-        #[cfg(not(test))]
         let pid = pi.dwProcessId;
         if unsafe { AssignProcessToJobObject(job.0.get(), process.get()) } == 0 {
             unsafe {
@@ -515,7 +514,6 @@ impl Process {
 
         let mut p = Self {
             process,
-            #[cfg(not(test))]
             pid,
             exit_code: None,
             stderr,
@@ -536,7 +534,6 @@ impl Process {
         drop(stdin_file);
         Ok(p)
     }
-    #[cfg(not(test))]
     fn id(&self) -> u32 {
         self.pid
     }
@@ -692,6 +689,13 @@ impl Control {
             agent: local_api(API_TIMEOUT),
         })
     }
+    fn after_preflight(self, probe: &mut Process) -> Result<Self> {
+        probe.stop();
+        // HTTP-пул проверки может содержать открытый PUT к уже остановленному
+        // процессу. Новому ядру нужны собственные сокеты и одноразовые пароли.
+        Self::new(self.port)
+    }
+
     fn ready(&self) -> bool {
         self.ready_with(&self.agent)
     }
@@ -717,10 +721,16 @@ impl Control {
         tun: bool,
         run_check: bool,
         initial: usize,
-        cache_file: Option<&Path>,
+        probe_only: bool,
         cancel: &AtomicBool,
     ) -> Result<Process> {
-        let cfg = self.config(plan, settings, tun, initial, cache_file);
+        ensure!(!cancel.load(Ordering::Acquire), "Запуск отменён.");
+        let mut cfg = self.config(plan, settings, tun, initial);
+        if probe_only {
+            // Проверку не должен нагружать трафик PAC/Telegram с обычного порта.
+            // Оставляем только защищённый одноразовым паролем вход проверки.
+            restrict_to_health(&mut cfg)?;
+        }
         if run_check {
             let mut check = Process::spawn(path, "check", &cfg)?;
             let deadline = Instant::now() + D::from_secs(8);
@@ -739,8 +749,8 @@ impl Control {
                 }
                 bail!("Ядро отклонило конфигурацию: {detail}");
             }
-            ensure!(!cancel.load(Ordering::Acquire), "Проверка отменена.");
         }
+        ensure!(!cancel.load(Ordering::Acquire), "Запуск отменён.");
         let mut p = Process::spawn(path, "run", &cfg)?;
         let deadline = Instant::now() + D::from_secs(10);
         // Если порт ещё не слушает, Windows может ждать отказа дольше,
@@ -769,6 +779,22 @@ impl Control {
             thread::sleep(D::from_millis(45));
         }
     }
+}
+
+fn restrict_to_health(cfg: &mut Value) -> Result<()> {
+    let inbounds = cfg["inbounds"]
+        .as_array_mut()
+        .context("Нет входа проверки.")?;
+    inbounds.retain(|i| i["tag"] == "health");
+    ensure!(
+        inbounds.len() == 1
+            && inbounds[0]["listen"] == "127.0.0.1"
+            && inbounds[0]["users"]
+                .as_array()
+                .is_some_and(|u| !u.is_empty()),
+        "Недоступен защищённый вход проверки."
+    );
+    Ok(())
 }
 
 struct PendingProbe {
@@ -809,29 +835,14 @@ impl PendingProbe {
     }
 
     fn wait(&self, cancel: &AtomicBool) -> Result<u64> {
-        self.wait_with(cancel, self.timeout + D::from_secs(1), || {})
-    }
-
-    fn wait_with(&self, cancel: &AtomicBool, delay: D, on_slow: impl FnOnce()) -> Result<u64> {
         let deadline = self.started + self.timeout + D::from_millis(250);
-        let mut trigger = Some(on_slow);
         while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
-            let period = D::from_millis(80);
-            let timeout = if trigger.is_some() {
-                period.min(delay.saturating_sub(self.started.elapsed()))
-            } else {
-                period
-            };
+            let timeout =
+                D::from_millis(80).min(deadline.saturating_duration_since(Instant::now()));
             match self.recv.recv_timeout(timeout) {
                 Ok((true, n)) => return Ok(n),
                 Ok((false, _)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if self.started.elapsed() >= delay && !cancel.load(Ordering::Acquire) {
-                        if let Some(start) = trigger.take() {
-                            start();
-                        }
-                    }
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
         bail!("Через сервер не прошёл запрос HTTPS. Проверьте ключ, доступность сервера и адрес проверки.")
@@ -854,7 +865,8 @@ pub enum Event {
         reserve: bool,
         retry: Option<&'static str>,
     },
-    Traffic(u64, u64),
+    Traffic(u64, u64, [u64; 2]),
+    Rtt(Option<u32>),
     Notice(String),
     Alert(String),
     Locked(String),
@@ -878,18 +890,10 @@ impl Worker {
         let flag = cancel.clone();
         let join = thread::spawn(move || {
             let mut lock = None;
-            let established = Arc::new(AtomicBool::new(false));
-            let result = run(
-                profile,
-                reserve,
-                settings,
-                test,
-                &send,
-                &flag,
-                &mut lock,
-                Arc::clone(&established),
-            );
-            if established.load(Ordering::Acquire) && !flag.load(Ordering::Acquire) {
+            let result = run(profile, reserve, settings, test, &send, &flag, &mut lock);
+            // Если WFP уже включён, ошибка первого подключения без сети столь
+            // же важна, как потеря связи. Явная отмена всегда снимает защиту.
+            if !flag.load(Ordering::Acquire) {
                 if let (Some(guard), Err(error)) = (&mut lock, &result) {
                     let _ = send.send(Event::AppProxy(None));
                     let mut message = error.to_string();
@@ -963,28 +967,70 @@ fn with_recovery(
     }
 }
 
-fn cache_file_path() -> Result<PathBuf> {
-    let dir = crate::store::app_dir()?;
-    std::fs::create_dir_all(&dir)?;
-    let name = match std::env::var("VIP_VPN_INSTANCE_SUFFIX") {
-        Ok(raw) => {
-            let sanitized: String = raw
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .take(24)
-                .collect();
-            if sanitized.is_empty() {
-                "cache.db".to_owned()
-            } else {
-                format!("cache-{sanitized}.db")
-            }
+fn wait_unless_cancelled(delay: D, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + delay;
+    while !cancel.load(Ordering::Acquire) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
         }
-        Err(_) => "cache.db".to_owned(),
-    };
-    Ok(dir.join(name))
+        thread::sleep(D::from_millis(100).min(left));
+    }
+    false
 }
 
-#[allow(clippy::too_many_arguments)]
+// При входе Windows физическая сеть нередко появляется позже приложения.
+// Повторяем только HTTPS на уже проверенном локальном ядре. Ошибки
+// конфигурации, занятый порт и остановка процесса не попадают в этот цикл.
+fn choose_at_start(
+    retry: bool,
+    mut choose: impl FnMut() -> Result<(usize, u64)>,
+    mut pause: impl FnMut(D, bool) -> bool,
+) -> Result<(usize, u64)> {
+    let mut attempt = 0;
+    loop {
+        match choose() {
+            Err(error) if retry => {
+                let delay = RETRY_BACKOFF
+                    .get(attempt)
+                    .copied()
+                    .unwrap_or(D::from_secs(30));
+                if !pause(delay, attempt == 0) {
+                    return Err(error);
+                }
+                attempt = attempt.saturating_add(1);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn flush_dns_cache() -> bool {
+    use windows_sys::Win32::{
+        Foundation::FreeLibrary,
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    };
+    // У некоторых версий Windows нет публичной декларации функции в SDK.
+    // Загружаем только системную DLL и сохраняем работу клиента без экспорта.
+    unsafe {
+        let module = LoadLibraryExW(
+            windows_sys::w!("dnsapi.dll"),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if module.is_null() {
+            return false;
+        }
+        let ok =
+            GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast()).is_some_and(|proc| {
+                let flush: unsafe extern "system" fn() -> i32 = std::mem::transmute(proc);
+                flush() != 0
+            });
+        FreeLibrary(module);
+        ok
+    }
+}
+
 fn run(
     profile: Profile,
     reserve: Option<Profile>,
@@ -993,7 +1039,6 @@ fn run(
     tx: &Sender<Event>,
     cancel: &AtomicBool,
     guard: &mut Option<lock::NetworkLock>,
-    established: Arc<AtomicBool>,
 ) -> Result<()> {
     settings.validate()?;
     let e = Endpoint::parse(&profile.key)?;
@@ -1029,7 +1074,6 @@ fn run(
     };
     let stopped = || cancel.load(Ordering::Acquire);
     let tun = !test && settings.mode == Mode::Tun;
-    let cache_path = (!test).then(cache_file_path).transpose()?;
     if tun {
         ensure!(
             unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0,
@@ -1042,7 +1086,15 @@ fn run(
     stage("Проверка ядра…");
     // Держим FILE_SHARE_READ дескриптор открытым на протяжении всех попыток session и NetworkLock.
     let verified = verify()?;
+    if stopped() {
+        return Ok(());
+    }
+    if tun && settings.network_lock {
+        *guard = Some(lock::NetworkLock::install_pre_tun(&verified)?);
+        stage("Фильтр включён (до TUN)…");
+    }
     let mut checked_once = false;
+    let mut established = false;
     // Системный прокси сохраняется между попытками. Прежние настройки
     // Windows возвращаем один раз при окончательном выходе из сеанса.
     let mut proxy = None;
@@ -1050,9 +1102,12 @@ fn run(
         if stopped() {
             return Ok(None);
         }
+        if let Some(g) = guard.as_mut() {
+            // Прежний интерфейс может получить тот же LUID при восстановлении.
+            g.detach_tun()?;
+        }
         stage("Проверка сервера…");
-        let control = Control::new(if test { 0 } else { settings.port })?;
-        let probe_cache = (!test && !tun).then_some(cache_path.as_deref()).flatten();
+        let mut control = Control::new(if test { 0 } else { settings.port })?;
         let mut proc = control.start(
             &verified.path,
             &plan,
@@ -1060,11 +1115,26 @@ fn run(
             false,
             !checked_once,
             0,
-            probe_cache,
+            test || tun,
             cancel,
         )?;
         checked_once = true;
-        let (mut current, mut delay) = control.choose(&plan, &settings.probe, 0, false, cancel)?;
+        let (mut current, mut delay) = choose_at_start(
+            !established && settings.auto && settings.retry && guard.is_some(),
+            || control.choose(&plan, &settings.probe, 0, false, cancel),
+            |delay, first| {
+                if stopped() || !proc.running() {
+                    return false;
+                }
+                if first {
+                    stage("Ожидание сети…");
+                    let _ = tx.send(Event::Notice(
+                        "Сервер пока не отвечает. Сеть закрыта до подключения. Чтобы снять защиту, нажмите «Отключить».".into()
+                    ));
+                }
+                wait_unless_cancelled(delay, cancel) && proc.running()
+            },
+        )?;
         if stopped() {
             return Ok(None);
         }
@@ -1073,11 +1143,7 @@ fn run(
             return Ok(None);
         }
         if tun {
-            proc.stop();
-            if settings.network_lock && guard.is_none() {
-                *guard = Some(lock::NetworkLock::install_pre_tun(&verified.path)?);
-                stage("Фильтр включён (до TUN)…");
-            }
+            control = control.after_preflight(&mut proc)?;
             stage("Запуск TUN…");
             // Повторный sing-box check при запуске TUN пропускаем: ядро само
             // проверит конфиг при старте и вернёт очищенный stderr при ошибке.
@@ -1088,9 +1154,27 @@ fn run(
                 true,
                 false,
                 current,
-                cache_path.as_deref(),
+                false,
                 cancel,
             )?;
+            if stopped() {
+                return Ok(None);
+            }
+            // Сначала синхронизируем оба селектора и проверяем фактически
+            // запущенное ядро. При отказе сервисов TUN остаётся закрытым.
+            control.select_link(&plan, current, None)?;
+            if plan.separate_dns(&settings) {
+                control.set_dns_path(None)?;
+            }
+            (current, delay) = control.choose(&plan, &settings.probe, current, false, cancel)?;
+            if stopped() {
+                return Ok(None);
+            }
+            if !flush_dns_cache() {
+                let _ = tx.send(Event::Notice(
+                    "Windows не очистила кэш DNS. Приложения могут временно использовать прежние адреса.".into()
+                ));
+            }
             if stopped() {
                 return Ok(None);
             }
@@ -1098,14 +1182,13 @@ fn run(
                 g.attach_tun("VIP-VPN")?;
                 stage("Фильтр включён");
             }
-            (current, delay) = control.choose(&plan, &settings.probe, current, false, cancel)?;
         } else if settings.mode == Mode::System && proxy.is_none() {
             stage("Настройка прокси…");
             proxy = Some(SystemProxy::start(control.port)?);
         }
         if !stopped() {
             online(&control, current, delay);
-            established.store(true, Ordering::Release);
+            established = true;
         }
         let started = Instant::now();
         let mut monitor = health::Monitor::new(&control, &plan, &settings, tun, tx, cancel);
@@ -1116,9 +1199,21 @@ fn run(
             let meter = thread::Builder::new()
                 .name("vip-traffic".into())
                 .spawn_scoped(scope, move || ctl.watch_traffic(tx, stop));
+            let mut next_rtt = Instant::now();
             while !stopped() && proc.running() {
+                if Instant::now() >= next_rtt {
+                    let endpoint = if plan.0[current].reserve {
+                        backup.as_ref()
+                    } else {
+                        Some(&e)
+                    };
+                    let rtt = endpoint.and_then(|e| rtt::tcp_rtt(proc.id(), e));
+                    let _ = tx.send(Event::Rtt(rtt));
+                    next_rtt = Instant::now() + D::from_secs(8);
+                }
                 if let Some((index, ms)) = monitor.poll(current) {
                     current = index;
+                    next_rtt = Instant::now();
                     online(&control, current, ms);
                     monitor.dns(current);
                 }
@@ -1140,14 +1235,7 @@ fn run(
     let result = with_recovery(settings.retry, session, |delay| {
         let _ = tx.send(Event::AppProxy(None));
         stage("Переподключение…");
-        let deadline = Instant::now() + delay;
-        while Instant::now() < deadline {
-            if stopped() {
-                return false;
-            }
-            thread::sleep(D::from_millis(100));
-        }
-        !stopped()
+        wait_unless_cancelled(delay, cancel)
     });
     if let Some(mut guard) = proxy {
         guard

@@ -576,12 +576,19 @@ impl App {
                     if sel { WHITE } else { BLUE },
                 );
                 if let Some(Some(protocol)) = self.protocols.get(i) {
-                    let delay = self
-                        .delays
-                        .get(&i)
-                        .map(|v| format!("   ·   {v} мс"))
-                        .unwrap_or_default();
-                    let line = format!("{protocol}{delay}");
+                    let line = match (self.delays.get(&i), self.tcp_rtt.filter(|_| burning)) {
+                        (Some(ms), Some(rtt)) => format!("RTT {rtt} · HTTPS {ms} мс"),
+                        (Some(ms), None) => {
+                            let name = match *protocol {
+                                "Shadowsocks" => "SS",
+                                "WireGuard" => "WG",
+                                "Hysteria 2" => "Hy2",
+                                name => name,
+                            };
+                            format!("{name} · HTTPS {ms} мс")
+                        }
+                        _ => protocol.to_string(),
+                    };
                     if burning {
                         for (dx, dy) in [(-1, 0), (1, 0), (0, 1), (0, -1), (1, 1)] {
                             d.text(29 + dx, y + 19 + dy, w - 34, 17, &line, 2, 0);

@@ -256,26 +256,19 @@ struct Button {
 #[derive(Default)]
 struct Traffic {
     start: Option<Instant>,
-    last: Option<Instant>,
     totals: [u64; 2],
     sample: [Vec<u64>; 2],
 }
 impl Traffic {
-    fn update(&mut self, down: u64, up: u64) {
-        let now = Instant::now();
-        for (i, total) in [down, up].into_iter().enumerate() {
-            let speed = self.last.map_or(0, |t| {
-                ((total.saturating_sub(self.totals[i]) as f64)
-                    / now.duration_since(t).as_secs_f64().max(0.1)) as u64
-            });
-            self.totals[i] = total;
-            let v = &mut self.sample[i];
+    fn update(&mut self, down: u64, up: u64, rates: [u64; 2]) {
+        self.totals = [down, up];
+        // /traffic уже выдаёт байты за секунду, время перерисовки окна не участвует.
+        for (v, speed) in self.sample.iter_mut().zip(rates) {
             if v.len() >= 61 {
                 v.remove(0);
             }
             v.push(speed);
         }
-        self.last = Some(now);
     }
     fn elapsed(&self) -> String {
         let n = self.start.map_or(0, |t| t.elapsed().as_secs());
@@ -429,6 +422,7 @@ struct App {
     logs: Vec<String>,
     status: String,
     delays: HashMap<usize, u64>,
+    tcp_rtt: Option<u32>,
     worker: Option<Worker>,
     app_proxy: Option<Zeroizing<String>>,
     testing: bool,
@@ -483,6 +477,7 @@ impl App {
             logs: vec![],
             status: "Отключено".to_owned(),
             delays: HashMap::new(),
+            tcp_rtt: None,
             worker: None,
             app_proxy: None,
             testing: false,

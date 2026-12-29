@@ -1,5 +1,6 @@
 package com.mistmanager.vipvpn.engine
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -43,8 +44,6 @@ import java.net.ServerSocket
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -63,10 +62,7 @@ class VipVpnService : VpnService() {
     private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vip-vpn-lifecycle").apply { isDaemon = true }
     }
-    private val screenOffResumeExecutor = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "vip-vpn-screen-off-resume").apply { isDaemon = true }
-    }
-    private var screenOffResumeFuture: ScheduledFuture<*>? = null
+    private var screenOffResume: ScreenOffResume? = null
     private var screenOffWakeLock: PowerManager.WakeLock? = null
 
     @Volatile
@@ -216,7 +212,6 @@ class VipVpnService : VpnService() {
             VpnEngineBus.setTraffic(0L, 0L)
             VpnEngineBus.setStatus(VpnStatus.Disconnected, "Отключено", null)
         }
-        screenOffResumeExecutor.shutdownNow()
         lifecycleExecutor.shutdown()
         super.onDestroy()
     }
@@ -234,9 +229,20 @@ class VipVpnService : VpnService() {
     private fun registerScreenReceiver() {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         screenInteractive = runCatching { pm?.isInteractive ?: true }.getOrDefault(true)
+        var wasIdle = pm?.isDeviceIdleMode == true
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 when (intent?.action) {
+                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                        val idle = pm?.isDeviceIdleMode == true
+                        if (wasIdle && !idle) {
+                            workerRef.get()?.checkAfterIdle?.set(true)
+                            activeMonitor?.scheduleImmediateCheck()
+                            wakeWorker()
+                            wakeRetry()
+                        }
+                        wasIdle = idle
+                    }
                     Intent.ACTION_SCREEN_OFF -> screenInteractive = false
                     Intent.ACTION_SCREEN_ON -> {
                         screenInteractive = true
@@ -248,6 +254,7 @@ class VipVpnService : VpnService() {
             }
         }
         val filter = IntentFilter().apply {
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
         }
@@ -611,6 +618,8 @@ class VipVpnService : VpnService() {
         val trafficStop = AtomicBoolean(false)
         // Сбрасываем флаг закрытия перед новой попыткой восстановления.
         session.started.set(false)
+        session.resetRequested.set(false)
+        session.checkAfterIdle.set(false)
         session.resourcesClosed.set(false)
         session.server = null
         session.platform = null
@@ -637,10 +646,13 @@ class VipVpnService : VpnService() {
                 val p = AndroidPlatformInterface(
                     context = applicationContext,
                     vpnService = if (tun) this else null,
-                    onPhysicalNetworkChanged = {
-                        activeMonitor?.scheduleImmediateCheck()
-                        wakeWorker()
-                        wakeRetry()
+                    onPhysicalNetworkChanged = { reset ->
+                        if (!session.cancelled.get() && !session.resourcesClosed.get() && workerRef.get() === session) {
+                            if (reset) session.resetRequested.set(true)
+                            activeMonitor?.scheduleImmediateCheck()
+                            wakeWorker()
+                            wakeRetry()
+                        }
                     },
                 )
                 platform = p
@@ -765,7 +777,16 @@ class VipVpnService : VpnService() {
             monitor.checkInitialDns(currentIdx)
 
             while (!session.cancelled.get()) {
-                val switched = monitor.poll(currentIdx)
+                // ResetNetwork разрывает все потоки. Не дублируем автоматический
+                // сброс libbox при смене интерфейса и не рвём живой VPN после Doze.
+                val reset = session.resetRequested.getAndSet(false)
+                val afterIdle = session.checkAfterIdle.getAndSet(false)
+                if (reset) resetNetwork(session)
+                val switched = monitor.poll(currentIdx, force = reset || afterIdle)
+                if (afterIdle && !reset && monitor.hasFailedProbe()) {
+                    resetNetwork(session)
+                    monitor.scheduleImmediateCheck()
+                }
                 if (switched != null) {
                     val changed = switched.first != currentIdx
                     currentIdx = switched.first
@@ -778,8 +799,7 @@ class VipVpnService : VpnService() {
                     VpnEngineBus.appendLog("Ядро sing-box перестало отвечать. Перезапуск сеанса…")
                     return true
                 }
-                val sleepMs = monitor.nextDelayMs().coerceIn(250L, 60_000L)
-                if (!sleepInterruptible(sleepMs, session.cancelled)) break
+                if (!waitForNextCheck(monitor, session)) break
             }
             return false
         } catch (e: IllegalArgumentException) {
@@ -886,18 +906,30 @@ class VipVpnService : VpnService() {
         }
     }
 
-    private fun sleepInterruptible(ms: Long, cancelled: AtomicBoolean): Boolean {
-        if (cancelled.get()) return false
-        if (ms <= 0L) return true
+    private fun resetNetwork(session: WorkerSession) {
+        synchronized(session) {
+            if (session.cancelled.get() || session.resourcesClosed.get() || !session.started.get()) return
+            runCatching { session.server?.resetNetwork() }.onFailure {
+                VpnEngineBus.appendLog("Не удалось обновить сетевые соединения. Проверяем VPN…")
+            }
+        }
+    }
+
+    private fun waitForNextCheck(monitor: HealthMonitor, session: WorkerSession): Boolean {
         synchronized(workerWakeLock) {
-            if (cancelled.get()) return false
+            if (session.cancelled.get()) return false
+            // Проверяем флаги под той же блокировкой, что и notifyAll:
+            // не потеряем смену сети во время предыдущего запроса.
+            if (session.resetRequested.get() || session.checkAfterIdle.get()) return true
+            val ms = monitor.nextDelayMs()
+            if (ms <= 0L) return true
             try {
                 workerWakeLock.wait(ms)
             } catch (_: InterruptedException) {
                 return false
             }
         }
-        return !cancelled.get()
+        return !session.cancelled.get()
     }
 
     private fun postForSession(session: WorkerSession, action: () -> Unit) {
@@ -1077,60 +1109,69 @@ class VipVpnService : VpnService() {
                 onScreenOff = {
                     synchronized(autoPauseLock) {
                         if (usageMonitor === monitor &&
-                            autoPauseSm.mode == AutoPauseMode.AutoPaused &&
-                            !screenOffResumeExecutor.isShutdown
+                            autoPauseSm.mode == AutoPauseMode.AutoPaused && screenOffResume == null
                         ) {
-                            autoPauseSm.onScreenOff(SystemClock.elapsedRealtime())
-                            screenOffResumeFuture?.cancel(false)
+                            val now = SystemClock.elapsedRealtime()
+                            autoPauseSm.onScreenOff(now)
+                            val timer = ScreenOffResume(monitor, now + autoPauseSm.screenOffResumeDelayMs)
+                            screenOffResume = timer
                             acquireScreenOffWakeLock()
-                            val scheduled = runCatching {
-                                screenOffResumeExecutor.schedule(
-                                    {
-                                        try {
-                                            val decision = synchronized(autoPauseLock) {
-                                                screenOffResumeFuture = null
-                                                if (usageMonitor !== monitor) {
-                                                    AutoPauseDecision.None
-                                                } else {
-                                                    autoPauseSm.onTick(SystemClock.elapsedRealtime())
-                                                }
-                                            }
-                                            if (decision is AutoPauseDecision.Resume) {
-                                                main.post {
-                                                    val stillCurrent = synchronized(autoPauseLock) {
-                                                        usageMonitor === monitor
-                                                    }
-                                                    if (stillCurrent) {
-                                                        handleAutoPauseDecision(decision)
-                                                    }
-                                                }
-                                            }
-                                        } finally {
-                                            releaseScreenOffWakeLock()
-                                        }
-                                    },
-                                    autoPauseSm.screenOffResumeDelayMs,
-                                    TimeUnit.MILLISECONDS,
-                                )
-                            }.getOrNull()
-                            screenOffResumeFuture = scheduled
-                            if (scheduled == null) {
-                                releaseScreenOffWakeLock()
-                            }
+                            timer.schedule()
                         }
                     }
                 },
                 onScreenUnlocked = {
-                    synchronized(autoPauseLock) {
-                        cancelScreenOffResumeTimer()
-                        if (usageMonitor === monitor) {
-                            autoPauseSm.onScreenUnlocked()
+                    val decision = synchronized(autoPauseLock) {
+                        if (usageMonitor !== monitor) return@synchronized AutoPauseDecision.None
+                        // Таймер мог быть отложен прошивкой до разблокировки.
+                        val due = if (screenOffResume != null) {
+                            autoPauseSm.onTick(SystemClock.elapsedRealtime())
+                        } else {
+                            AutoPauseDecision.None
                         }
+                        cancelScreenOffResumeTimer()
+                        autoPauseSm.onScreenUnlocked()
+                        due
                     }
+                    handleAutoPauseDecision(decision)
                 },
             )
             usageMonitor = monitor
             monitor.start()
+        }
+    }
+
+    // ELAPSED_REALTIME учитывает глубокий сон. Короткий WakeLock и локальная
+    // задача сохраняют обычную задержку 15 с без права на точные будильники.
+    private inner class ScreenOffResume(
+        val monitor: UsageStatsMonitor,
+        val deadline: Long,
+    ) : Runnable, AlarmManager.OnAlarmListener {
+        private val alarms = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+
+        fun schedule() {
+            main.postDelayed(this, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            runCatching {
+                alarms?.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, deadline, "vip:resume", this, main)
+            }
+        }
+
+        fun cancel() {
+            main.removeCallbacks(this)
+            runCatching { alarms?.cancel(this) }
+        }
+
+        override fun onAlarm() = run()
+
+        override fun run() {
+            val decision = synchronized(autoPauseLock) {
+                if (screenOffResume !== this || usageMonitor !== monitor) return
+                val now = SystemClock.elapsedRealtime()
+                if (now < deadline) return
+                cancelScreenOffResumeTimer()
+                autoPauseSm.onTick(now)
+            }
+            handleAutoPauseDecision(decision)
         }
     }
 
@@ -1152,13 +1193,11 @@ class VipVpnService : VpnService() {
     }
 
     private fun cancelScreenOffResumeTimer() {
-        val future = synchronized(autoPauseLock) {
-            val current = screenOffResumeFuture
-            screenOffResumeFuture = null
-            current
+        synchronized(autoPauseLock) {
+            screenOffResume?.cancel()
+            screenOffResume = null
+            releaseScreenOffWakeLock()
         }
-        future?.cancel(false)
-        releaseScreenOffWakeLock()
     }
 
     private fun stopAutoPauseMonitor() {
@@ -1267,17 +1306,23 @@ class VipVpnService : VpnService() {
         fallbackServer: CommandServer?,
         fallbackPlatform: AndroidPlatformInterface?,
     ) {
-        if (!session.resourcesClosed.compareAndSet(false, true)) return
-        val srv = session.server ?: fallbackServer
-        val plt = session.platform ?: fallbackPlatform
-        session.server = null
-        session.platform = null
+        val srv: CommandServer?
+        val plt: AndroidPlatformInterface?
+        synchronized(session) {
+            if (!session.resourcesClosed.compareAndSet(false, true)) return
+            srv = session.server ?: fallbackServer
+            plt = session.platform ?: fallbackPlatform
+            session.server = null
+            session.platform = null
+        }
         closeSessionResources(srv, plt)
     }
 
     private class WorkerSession(val cancelled: AtomicBoolean) {
         val started = AtomicBoolean(false)
         val resourcesClosed = AtomicBoolean(false)
+        val resetRequested = AtomicBoolean(false)
+        val checkAfterIdle = AtomicBoolean(false)
 
         @Volatile
         var thread: Thread? = null
@@ -1483,7 +1528,6 @@ class VipVpnService : VpnService() {
                     settings = settings,
                     tun = false,
                     ports = ports,
-                    cacheFilePath = null,
                 ).toString()
                 val platform = AndroidPlatformInterface(context.applicationContext, vpnService = null)
                 val handler = VipCommandServerHandler(onStopRequested = {})

@@ -18,7 +18,6 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HandshakeCompletedListener
 import javax.net.ssl.HostnameVerifier
@@ -29,12 +28,11 @@ import kotlin.concurrent.thread
 
 class HealthMonitorTest {
     @Test
-    fun worthSwitchingRequiresClearImprovement() {
-        assertTrue(HealthMonitor.worthSwitching(1900, 180))
-        assertFalse(HealthMonitor.worthSwitching(1900, 1000))
-        assertFalse(HealthMonitor.worthSwitching(6000, 2000))
-        assertFalse(HealthMonitor.worthSwitching(1200, 1200))
-        assertTrue(HealthMonitor.worthSwitching(2000, 1000))
+    fun healthChecksHaveBoundedActiveAndBackgroundIntervals() {
+        repeat(128) {
+            assertTrue(HealthMonitor.regularIntervalMs(interactive = true) in 13_000L..19_000L)
+            assertTrue(HealthMonitor.regularIntervalMs(interactive = false) in 120_000L..240_000L)
+        }
     }
 
     @Test
@@ -110,7 +108,7 @@ class HealthMonitorTest {
             assertTrue(api.checkDns(port, "test-secret", Settings(probe = "https://www.gstatic.com/generate_204")))
 
             assertTrue(received.any { it.startsWith("PUT /proxies/vip ") && it.contains("Bearer test-secret") && it.contains("link-1") })
-            assertTrue(received.any { it.startsWith("GET /dns/query?name=www.gstatic.com&type=A") })
+            assertTrue(received.any { it.startsWith("GET /dns/query?name=www.gstatic.com&type=A ") })
         } finally {
             running.set(false)
             server.close()
@@ -225,8 +223,8 @@ class HealthMonitorTest {
         assertEquals(null, monitor.poll(0))
         assertTrue(events.isEmpty())
 
-        // Advance past regular interval (15s)
-        fakeNow = HealthMonitor.REGULAR_INTERVAL_MS
+        // Даже самый длинный интервал проверки в активном режиме истёк.
+        fakeNow = 19_000L
         monitor.poll(0)
         assertTrue(events.any { it is HealthEvent.Degraded })
         assertTrue(events.any { it is HealthEvent.Alert })
@@ -303,33 +301,6 @@ class HealthMonitorTest {
     }
 
     @Test
-    fun pendingProbeWaitWithTriggersLazyBackupOnlyWhenSlow() {
-        val q = LinkedBlockingQueue<Result<Long>>(1)
-        q.offer(Result.success(42L))
-        var fakeNow = 0L
-        val fast = PendingProbe(q, startedMs = 0L, timeoutMs = 2_000L, clockMs = { fakeNow })
-        val res = fast.waitWith(isCancelled = { false }, afterMs = 100L) {
-            throw AssertionError("Backup should not start for fast probe")
-        }
-        assertEquals(42L, res)
-
-        val slowQ = LinkedBlockingQueue<Result<Long>>(1)
-        var slowNow = 0L
-        var triggered = false
-        val slow = PendingProbe(slowQ, startedMs = 0L, timeoutMs = 2_000L, clockMs = {
-            val cur = slowNow
-            slowNow += 150L
-            cur
-        })
-        val slowRes = slow.waitWith(isCancelled = { false }, afterMs = 100L) {
-            triggered = true
-            slowQ.offer(Result.success(2_400L))
-        }
-        assertTrue(triggered)
-        assertEquals(2_400L, slowRes)
-    }
-
-    @Test
     fun healthMonitorScreenOffBackoffAndUnresponsiveDetection() {
         var fakeNow = 0L
         var interactive = false
@@ -348,26 +319,20 @@ class HealthMonitorTest {
             onEvent = {},
         )
         assertFalse(monitor.unresponsive())
-        // Failures >= 2 + unreachable API twice -> unresponsive()
-        fakeNow = HealthMonitor.REGULAR_INTERVAL_MS
-        monitor.poll(0) // failure 1 -> checkApi resets apiFailures = 0
-        assertFalse(monitor.unresponsive())
-        fakeNow += HealthMonitor.CONFIRM_INTERVAL_MS
-        monitor.poll(0) // failure 2 -> apiFailures = 1
-        assertFalse(monitor.unresponsive())
-        fakeNow += 10_000L
-        monitor.poll(0) // failure 3 -> apiFailures = 2
-        assertTrue(monitor.unresponsive())
-
-        // Schedule immediate check wakes immediately
+        repeat(3) { index ->
+            assertTrue(monitor.nextDelayMs() in 120_000L..240_000L)
+            fakeNow += monitor.nextDelayMs()
+            monitor.poll(0)
+            assertTrue(monitor.nextDelayMs() in 120_000L..240_000L)
+            assertEquals(index == 2, monitor.unresponsive())
+        }
+        interactive = true
         monitor.scheduleImmediateCheck()
         assertEquals(0L, monitor.nextDelayMs())
-        interactive = true
     }
 
     @Test
-    fun screenOffIntervalIsFiveMinutesAndAppliedWhenHealthy() {
-        assertEquals(300_000L, HealthMonitor.SCREEN_OFF_INTERVAL_MS)
+    fun healthyMonitorAdaptsToScreenState() {
 
         val proxyServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val apiServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
@@ -433,7 +398,7 @@ class HealthMonitorTest {
             val link0 = PlanLink("link-0", reserve = false, retryNote = null, outbound = JsonObject(emptyMap()))
             val plan = ConnectionPlan(listOf(link0))
             val ports = EnginePorts(20808, proxyServer.localPort, apiServer.localPort, "sec", "tok")
-            var fakeNow = HealthMonitor.REGULAR_INTERVAL_MS
+            var fakeNow = 0L
             var interactive = false
 
             val monitor = HealthMonitor(
@@ -448,15 +413,15 @@ class HealthMonitorTest {
                 onEvent = {},
             )
 
-            // Screen off + healthy probe -> 5 min (300_000 ms) backoff
+            // Дисплей выключен.
             monitor.poll(0, force = true)
-            assertEquals(300_000L, monitor.nextDelayMs())
+            assertTrue(monitor.nextDelayMs() in 120_000L..240_000L)
 
-            // Screen on + healthy probe -> regular 15 s interval
+            // После пробуждения не ждём окончания фонового интервала.
             interactive = true
-            fakeNow += 300_000L
-            monitor.poll(0, force = true)
-            assertEquals(HealthMonitor.REGULAR_INTERVAL_MS, monitor.nextDelayMs())
+            monitor.scheduleImmediateCheck()
+            monitor.poll(0)
+            assertTrue(monitor.nextDelayMs() in 13_000L..19_000L)
         } finally {
             running.set(false)
             proxyServer.close()
@@ -620,7 +585,7 @@ class HealthMonitorTest {
             enqueue("link-0", 502)
             enqueue("link-0", 502)
             enqueue("link-1", 204)
-            var fakeNow = HealthMonitor.REGULAR_INTERVAL_MS
+            var fakeNow = 0L
             val monitor1 = HealthMonitor(
                 api = api,
                 plan = plan,
@@ -638,12 +603,11 @@ class HealthMonitorTest {
             assertTrue(requests.none { it.startsWith("PUT /proxies/vip ") })
             assertFalse(proxyUsers.contains("link-2"))
 
-            // 4. Медленный link-0 (>= 1200 мс) + отказ link-1: slow-path никогда не переключается на резерв link-2.
+            // 4. Два медленных успеха не вызывают дополнительных проб.
             requests.clear()
             proxyUsers.clear()
             enqueue("link-0", 204, delayMs = 1_300L)
             enqueue("link-0", 204, delayMs = 1_300L)
-            enqueue("link-1", 502)
             val realClockStart = System.nanoTime()
             val monitor2 = HealthMonitor(
                 api = api,
@@ -657,7 +621,7 @@ class HealthMonitorTest {
             )
             assertNull(monitor2.poll(0, force = true))
             assertNull(monitor2.poll(0, force = true))
-            assertTrue("Expected slow-path to probe sibling link-1", proxyUsers.contains("link-1"))
+            assertEquals(listOf("link-0", "link-0"), proxyUsers.toList())
             assertFalse(proxyUsers.contains("link-2"))
             assertTrue(requests.none { it.startsWith("PUT /proxies/vip ") })
 
@@ -668,7 +632,7 @@ class HealthMonitorTest {
             enqueue("link-0", 502)
             enqueue("link-1", 502)
             enqueue("link-2", 204)
-            var failNow = HealthMonitor.REGULAR_INTERVAL_MS
+            var failNow = 0L
             val monitor3 = HealthMonitor(
                 api = api,
                 plan = plan,
@@ -806,8 +770,8 @@ class HealthMonitorTest {
             assertEquals(1, dnsCalls.get())
             assertTrue(dnsSelectBodies.last().contains(""""name":"vip""""))
 
-            // После COOLDOWN_MS poll повторно проверяет DNS и снова включает vip-interactive.
-            fakeNow = HealthMonitor.COOLDOWN_MS
+            // После максимального интервала poll повторно проверяет DNS и снова включает vip-interactive.
+            fakeNow = 70_000L
             assertNull(monitor.poll(0))
             assertEquals(2, dnsCalls.get())
             assertTrue(monitor.isDnsActive)

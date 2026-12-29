@@ -246,7 +246,18 @@ impl App {
             0,
             if self.burning() { GOOD } else { INK },
         );
-        d.group(13, 69, 424, 75, "Трафик");
+        let caption = self
+            .active_server
+            .filter(|_| self.burning())
+            .and_then(|i| self.delays.get(&i))
+            .map(|ms| match self.tcp_rtt {
+                Some(rtt) => {
+                    format!("Трафик    ·    RTT до сервера {rtt} мс    ·    HTTPS {ms} мс")
+                }
+                None => format!("Трафик    ·    HTTPS {ms} мс"),
+            })
+            .unwrap_or_else(|| "Трафик".to_owned());
+        d.group(13, 69, 424, 75, &caption);
         d.sunken(25, 83, 145, 49);
         d.fill(27, 85, 141, 45, 0x001d22);
         for i in 0..14 {

@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$Isolated
 )
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -27,14 +28,16 @@ try {
     $coreName = 'sing-box-1.14.11-windows-amd64'
     $archive = "target\$coreName.zip"
     $name = 'VIP VPN by mistmanager'
-    $dir = "dist\$name"
+    # Не трогаем установленный клиент в dist при выпуске обновления из активной сети.
+    $stage = if ($Isolated) { "target\release-stage-$ver" } else { 'dist' }
+    $dir = "$stage\$name"
     $exe = "$dir\$name.exe"
     $stagingResolved = [System.IO.Path]::GetFullPath((Join-Path $root $dir))
-    $distRoot = [System.IO.Path]::GetFullPath((Join-Path $root 'dist'))
+    $distRoot = [System.IO.Path]::GetFullPath((Join-Path $root $stage))
     if ($stagingResolved.StartsWith($distRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $stagingResolved)) {
         Remove-Item -LiteralPath $stagingResolved -Recurse -Force
     }
-    New-Item -ItemType Directory -Force -Path 'core','target',"$dir\core" | Out-Null
+    New-Item -ItemType Directory -Force -Path 'core','target','dist',"$dir\core" | Out-Null
     if (!(Test-Path -LiteralPath $core)) {
         if (!(Test-Path -LiteralPath $archive)) {
             Invoke-WebRequest "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/$coreName.zip" -UseBasicParsing -OutFile $archive
@@ -86,7 +89,7 @@ try {
         $packageZip = [System.IO.Compression.ZipArchive]::new($stream,[System.IO.Compression.ZipArchiveMode]::Create)
         try {
             foreach ($file in $files) {
-                $rel = $file.Substring(5).Replace('\','/')
+                $rel = $file.Substring($stage.Length + 1).Replace('\','/')
                 [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($packageZip, (Join-Path $root $file),$rel,[System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
             }
         } finally { $packageZip.Dispose() }

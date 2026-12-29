@@ -562,10 +562,14 @@ impl Endpoint {
                     ob["transport"] = tr;
                 }
                 "grpc" => {
+                    // gRPC-lite использует ReadIdleTimeout HTTP/2. Короткий PING
+                    // нарушает лимит Xray даже при живом, но молчащем потоке.
+                    ob["tcp_keep_alive"] = json!("15s");
+                    ob["tcp_keep_alive_interval"] = json!("2s");
                     ob["transport"] = json!({
                         "type":"grpc",
                         "service_name":p.first(&["servicename","service_name","path"],"").trim_start_matches('/'),
-                        "idle_timeout":"15s",
+                        "idle_timeout":"5m15s",
                         "ping_timeout":"10s",
                         "permit_without_stream":false
                     });
@@ -1017,7 +1021,7 @@ mod tests {
         .unwrap();
         assert_eq!(ok.outbound["packet_encoding"], "xudp");
         assert_eq!(ok.outbound["tls"]["utls"]["fingerprint"], "chrome");
-        assert_eq!(ok.outbound["transport"]["idle_timeout"], "15s");
+        assert_eq!(ok.outbound["transport"]["idle_timeout"], "5m15s");
         assert_eq!(ok.outbound["transport"]["ping_timeout"], "10s");
         assert_eq!(ok.outbound["transport"]["permit_without_stream"], false);
         let tuic = Endpoint::parse(&format!(

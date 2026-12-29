@@ -29,28 +29,32 @@ class ConnectionPlan(
     val bridgeOutbound: JsonObject? = null,
 ) {
     /**
-     * У gRPC все потоки одного выхода делят одно TCP-соединение.
      * Мягкая смена допустима только между двумя проверенными вариантами
-     * основного профиля. При наличии резервного VPS основная пара выделяется
+     * основного профиля gRPC или REALITY + Vision. При наличии резерва пара выделяется
      * вложенным селектором vip-primary без прерывания соединений.
      */
-    fun primaryGrpcPair(): Boolean =
+    fun hasPrimaryPair(): Boolean =
         bridgeOutbound == null &&
             links.size >= 2 && (0..1).all { idx ->
                 val link = links[idx]
+                val ob = link.outbound
                 !link.reserve &&
-                    link.outbound.nestedString("transport", "type") == "grpc" &&
-                    link.outbound.nestedBoolean("tls", "enabled") == true &&
-                    link.outbound.nestedBoolean("tls", "insecure") != true
+                    ob.nestedBoolean("tls", "enabled") == true &&
+                    ob.nestedBoolean("tls", "insecure") != true &&
+                    (ob.nestedString("transport", "type") == "grpc" || (
+                        ob.stringField("type") == "vless" && ob["transport"] == null &&
+                            ob.stringField("flow") == "xtls-rprx-vision" &&
+                            ob.nestedBoolean("tls", "reality", "enabled") == true
+                        ))
+            } && listOf("type", "server", "server_port", "transport", "flow", "uuid").all {
+                links[0].outbound[it] == links[1].outbound[it]
             }
 
-    fun hasNestedPrimary(): Boolean = primaryGrpcPair() && links.size > 2
+    fun hasNestedPrimary(): Boolean = hasPrimaryPair() && links.size > 2
 
-    fun isPrimaryGrpcIndex(index: Int): Boolean = primaryGrpcPair() && index in 0..1
+    fun isPrimaryIndex(index: Int): Boolean = hasPrimaryPair() && index in 0..1
 
-    fun primarySibling(index: Int): Int? = if (isPrimaryGrpcIndex(index)) 1 - index else null
-
-    fun sameServerGrpc(): Boolean = primaryGrpcPair()
+    fun primarySibling(index: Int): Int? = if (isPrimaryIndex(index)) 1 - index else null
 
     fun supportsInteractiveSplit(): Boolean =
         links.any(::isInteractive)
@@ -93,7 +97,7 @@ class ConnectionPlan(
                         tls.withField("min_version", JsonPrimitive("1.2"))
                     }
                 }
-                out
+                out.withGrpcKeepAlive()
             }
 
             val entries = listOf(false to primary, true to reserve)
@@ -149,7 +153,7 @@ class ConnectionPlan(
                 val attempts = if (canRetry) 2 else 1
                 for (attempt in 0 until attempts) {
                     val tag = "link-${links.size}"
-                    var attemptOutbound = baseOutbound.withField("tag", JsonPrimitive(tag))
+                    var attemptOutbound = baseOutbound.withField("tag", JsonPrimitive(tag)).withGrpcKeepAlive()
                     val retryNote: String?
 
                     if (attempt == 0) {
@@ -283,7 +287,7 @@ object ConfigPlanner {
         }
     }
 
-    private fun buildDnsRules(settings: Settings, tun: Boolean): JsonArray {
+    private fun buildDnsRules(settings: Settings, tun: Boolean, checkHost: String?): JsonArray {
         val domainGroups = java.util.TreeMap<DnsGroupKey, MutableList<String>>()
         for (rule in settings.routes.rules) {
             when (val t = rule.target) {
@@ -303,6 +307,37 @@ object ConfigPlanner {
                 put("domain", buildJsonArray { add(JsonPrimitive("localhost")) })
                 put("server", "local-hosts")
             })
+            if (checkHost != null) {
+                // /dns/query не разбирает disable_cache. У запроса Clash нет inbound.
+                // Переход пользователя на тот же сайт из TUN сохраняет собственное правило.
+                add(buildJsonObject {
+                    put("type", "logical")
+                    put("mode", "and")
+                    put("rules", buildJsonArray {
+                        add(buildJsonObject {
+                            put("domain", checkHost)
+                            put("query_type", "A")
+                        })
+                        add(buildJsonObject {
+                            put("inbound", "vpn-in")
+                            put("invert", true)
+                        })
+                    })
+                    put("server", "via-vip")
+                    put("disable_cache", true)
+                })
+            }
+            if (tun && settings.routes.protectDomainRules()) {
+                // Не выдаём параметры ECH браузеру в режиме разделения по сайтам.
+                add(buildJsonObject {
+                    put("query_type", buildJsonArray {
+                        add(JsonPrimitive("HTTPS"))
+                        add(JsonPrimitive("SVCB"))
+                    })
+                    put("action", "predefined")
+                    put("rcode", "NOERROR")
+                })
+            }
             for ((key, values) in domainGroups) {
                 add(buildJsonObject {
                     put(key.field, buildJsonArray { values.forEach { add(JsonPrimitive(it)) } })
@@ -312,22 +347,9 @@ object ConfigPlanner {
             if (tun && settings.routes.default == RoutePath.Direct) {
                 add(buildJsonObject {
                     put("domain", buildJsonArray {
-                        add(JsonPrimitive("dns.google"))
-                        add(JsonPrimitive("cloudflare-dns.com"))
-                        add(JsonPrimitive("dns.quad9.net"))
-                        add(JsonPrimitive("mozilla.cloudflare-dns.com"))
+                        settings.routes.protectedNames().forEach { add(JsonPrimitive(it)) }
                     })
                     put("server", "via-vip")
-                })
-            }
-            if (settings.routes.default == RoutePath.Direct) {
-                add(buildJsonObject {
-                    put("domain_suffix", buildJsonArray {
-                        add(JsonPrimitive(".ru"))
-                        add(JsonPrimitive(".xn--p1ai"))
-                        add(JsonPrimitive(".su"))
-                    })
-                    put("server", "direct-dns")
                 })
             }
         }
@@ -339,7 +361,6 @@ object ConfigPlanner {
         tun: Boolean,
         ports: EnginePorts,
         initialLinkIndex: Int = 0,
-        cacheFilePath: String? = "cache.db",
     ): JsonObject {
         require(plan.links.isNotEmpty()) { "План подключения пуст." }
 
@@ -397,6 +418,7 @@ object ConfigPlanner {
         rules.add(buildJsonObject {
             put("inbound", "health")
             put("action", "reject")
+            put("no_drop", true)
         })
 
         // Внутренний прокси приложения (обновление/подписки) доступен только с токеном
@@ -411,6 +433,7 @@ object ConfigPlanner {
             rules.add(buildJsonObject {
                 put("inbound", "app-vpn")
                 put("action", "reject")
+                put("no_drop", true)
             })
         }
 
@@ -452,7 +475,7 @@ object ConfigPlanner {
                 put("tag", "vip")
                 put("outbounds", buildJsonArray { tags.forEach { add(JsonPrimitive(it)) } })
                 put("default", defaultTag)
-                put("interrupt_exist_connections", !plan.primaryGrpcPair())
+                put("interrupt_exist_connections", !plan.hasPrimaryPair())
             })
         }
         servers.add(buildJsonObject {
@@ -479,7 +502,7 @@ object ConfigPlanner {
             val paths = ArrayList<String>(plan.links.size + 1)
             paths.add("vip")
 
-        for (link in plan.links) {
+            for (link in plan.links) {
                 if (!ConnectionPlan.isInteractive(link)) continue
                 val tag = "interactive-${link.tag}"
                 servers.add(link.outbound.withField("tag", JsonPrimitive(tag)))
@@ -547,6 +570,12 @@ object ConfigPlanner {
         val hasDomainRules = settings.routes.rules.any { r ->
             r.target is RouteTarget.Domain || r.target is RouteTarget.Exact
         }
+        // Резолвер Android может выполнять запрос от имени приложения. Заранее
+        // определить владельца запроса и адрес назначения получается не всегда.
+        val directDnsDefault = tun && settings.secureDns && settings.routes.default == RoutePath.Direct &&
+            settings.routes.rules.none {
+                it.path == RoutePath.Vpn && (it.target is RouteTarget.App || it.target is RouteTarget.Network)
+            }
         val localHosts = buildJsonObject {
             put("type", "hosts")
             put("tag", "local-hosts")
@@ -560,13 +589,8 @@ object ConfigPlanner {
                 put("disabled", true)
             })
             put("experimental", buildJsonObject {
-                if (cacheFilePath != null) {
-                    put("cache_file", buildJsonObject {
-                        put("enabled", true)
-                        put("path", cacheFilePath)
-                        put("store_dns", true)
-                    })
-                }
+                // Дисковый cache_file восстанавливает старые селекторы до первой
+                // проверки. DNS остаётся в памяти, стартовый маршрут задаёт план.
                 put("clash_api", buildJsonObject {
                     put("external_controller", "127.0.0.1:${ports.apiPort}")
                     put("secret", ports.apiSecret)
@@ -591,8 +615,8 @@ object ConfigPlanner {
                     add(localHosts)
                     wgDnsServers.forEach { add(it) }
                 })
-                put("rules", buildDnsRules(settings, tun))
-                put("final", "via-vip")
+                put("rules", buildDnsRules(settings, tun, if (interactive != null) probeHost(settings) else null))
+                put("final", if (directDnsDefault) "direct-dns" else "via-vip")
                 put("strategy", "ipv4_only")
                 put("reverse_mapping", tun && hasDomainRules)
                 put("cache_capacity", 4096)
@@ -604,6 +628,14 @@ object ConfigPlanner {
             })
         }
     }
+}
+
+// Быстрый контроль состояния TCP не расходует лимит HTTP/2 PING.
+// При detour физический сокет принадлежит самому мосту.
+private fun JsonObject.withGrpcKeepAlive(): JsonObject {
+    if ("detour" in this || nestedString("transport", "type") != "grpc") return this
+    return withField("tcp_keep_alive", JsonPrimitive("15s"))
+        .withField("tcp_keep_alive_interval", JsonPrimitive("2s"))
 }
 
 private fun JsonObject.withField(key: String, value: JsonElement): JsonObject {

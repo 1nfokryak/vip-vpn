@@ -453,6 +453,7 @@ data class RoutingPolicy(
                         put("port", 443)
                         put(key.field, buildJsonArray { values.forEach { add(JsonPrimitive(it)) } })
                         put("action", "reject")
+                        put("no_drop", true)
                     })
                 }
                 if (interactiveTag != null && key.path == RoutePath.Vpn) {
@@ -486,6 +487,7 @@ data class RoutingPolicy(
                     add(JsonPrimitive("fdfe:dcba:9876::/126"))
                 })
                 put("action", "reject")
+                put("no_drop", true)
             })
         }
         // Явные пользовательские частные сети важнее автоправила ip_is_private.
@@ -502,6 +504,7 @@ data class RoutingPolicy(
             out.add(buildJsonObject {
                 put("ip_cidr", buildJsonArray { add(JsonPrimitive("::/0")) })
                 put("action", "reject")
+                put("no_drop", true)
             })
         }
         if (domains) {
@@ -546,17 +549,23 @@ data class RoutingPolicy(
         }
         pushGroups(appGroups)
         if (tun && default == RoutePath.Direct) {
-            // Защищаем известные DoH-резолверы от ухода в прямой маршрут по умолчанию.
-            out.add(buildJsonObject {
-                put("domain", buildJsonArray {
-                    add(JsonPrimitive("dns.google"))
-                    add(JsonPrimitive("cloudflare-dns.com"))
-                    add(JsonPrimitive("dns.quad9.net"))
-                    add(JsonPrimitive("mozilla.cloudflare-dns.com"))
+            // После явных правил защищаем DoH по имени и IP, включая HTTP/3.
+            // Скрытый за общим SNI сайт нельзя надёжно отнести к Direct.
+            for ((field, values) in listOf("domain" to protectedNames(), "ip_cidr" to DOH_ADDRESSES)) {
+                if (blockQuic) out.add(buildJsonObject {
+                    put(field, buildJsonArray { values.forEach { add(JsonPrimitive(it)) } })
+                    put("port", 443)
+                    put("network", "udp")
+                    put("action", "reject")
+                    put("no_drop", true)
                 })
-                put("action", "route")
-                put("outbound", "vip")
-            })
+                out.add(buildJsonObject {
+                    put(field, buildJsonArray { values.forEach { add(JsonPrimitive(it)) } })
+                    if (field == "ip_cidr") put("port", 443)
+                    put("action", "route")
+                    put("outbound", "vip")
+                })
+            }
         }
         if (default == RoutePath.Vpn) {
             if (blockQuic) {
@@ -564,6 +573,7 @@ data class RoutingPolicy(
                     put("network", "udp")
                     put("port", 443)
                     put("action", "reject")
+                    put("no_drop", true)
                 })
             }
             if (interactiveTag != null) {
@@ -573,8 +583,22 @@ data class RoutingPolicy(
         return out
     }
 
+    internal fun protectDomainRules(): Boolean = default == RoutePath.Direct && rules.any {
+        it.path == RoutePath.Vpn && (it.target is RouteTarget.Domain || it.target is RouteTarget.Exact)
+    }
+
+    internal fun protectedNames(): List<String> =
+        if (protectDomainRules()) DOH_NAMES + "cloudflare-ech.com" else DOH_NAMES
+
     companion object {
         const val MAX_RULES = 4096
+        private val DOH_NAMES = listOf(
+            "dns.google", "cloudflare-dns.com", "dns.quad9.net", "mozilla.cloudflare-dns.com",
+            "chrome.cloudflare-dns.com", "dns.cloudflare.com", "one.one.one.one",
+        )
+        private val DOH_ADDRESSES = listOf(
+            "1.1.1.1/32", "1.0.0.1/32", "8.8.8.8/32", "8.8.4.4/32", "9.9.9.9/32", "149.112.112.112/32",
+        )
 
         fun isPrivateCidr(ip: InetAddress, prefix: Int): Boolean {
             val bytes = ip.address

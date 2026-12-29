@@ -1155,7 +1155,8 @@ object ProfileParser {
                     ob["transport"] = buildJsonObject {
                         put("type", "grpc")
                         put("service_name", serviceName)
-                        put("idle_timeout", "15s")
+                        // PING чаще пяти минут приводит к GOAWAY у Xray.
+                        put("idle_timeout", "5m15s")
                         put("ping_timeout", "10s")
                         put("permit_without_stream", false)
                     }

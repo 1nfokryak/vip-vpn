@@ -91,7 +91,8 @@ class VipQuickTileService : TileService() {
                         ),
                     )
                 } else {
-                    @Suppress("DEPRECATION")
+                    // До API 34 перегрузки с PendingIntent нет.
+                    @Suppress("DEPRECATION", "StartActivityAndCollapseDeprecated")
                     startActivityAndCollapse(openMain)
                 }
             }

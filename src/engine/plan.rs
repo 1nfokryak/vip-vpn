@@ -53,6 +53,11 @@ impl Plan {
                     let tag = format!("link-{}", links.len());
                     bridged["tag"] = json!(tag);
                     bridged["detour"] = json!("bridge-out");
+                    if let Some(fields) = bridged.as_object_mut() {
+                        // Физический сокет открывает сам мост.
+                        fields.remove("tcp_keep_alive");
+                        fields.remove("tcp_keep_alive_interval");
+                    }
                     links.push(Link {
                         tag,
                         reserve: false,
@@ -116,31 +121,35 @@ impl Plan {
         Self(links)
     }
 
-    // У gRPC все потоки одного выхода делят одно TCP-соединение.
+    // Для gRPC и VLESS Vision разрешаем менять uTLS для новых потоков.
     // Мягкая смена допустима только между двумя проверенными вариантами
     // одного профиля. Переход на резервный сервер выделен во внешний селектор.
-    pub(super) fn primary_grpc_pair(&self) -> bool {
+    pub(super) fn primary_soft_pair(&self) -> bool {
         self.0.len() >= 2
             && !self.0[0].reserve
             && !self.0[1].reserve
             && self.0[0].bridge_outbound.is_none() == self.0[1].bridge_outbound.is_none()
             && self.0[..2].iter().all(|link| {
-                link.outbound["transport"]["type"] == "grpc"
+                (link.outbound["transport"]["type"] == "grpc"
+                    || (link.outbound["type"] == "vless"
+                        && link.outbound["transport"].is_null()
+                        && link.outbound["flow"] == "xtls-rprx-vision"
+                        && link.outbound["tls"]["reality"]["enabled"] == true))
                     && link.outbound["tls"]["enabled"] == true
                     && link.outbound["tls"]["insecure"] != true
             })
     }
 
     pub(super) fn has_nested_primary(&self) -> bool {
-        self.primary_grpc_pair() && self.0.len() > 2
+        self.primary_soft_pair() && self.0.len() > 2
     }
 
-    pub(super) fn is_primary_grpc_index(&self, index: usize) -> bool {
-        self.primary_grpc_pair() && index < 2
+    pub(super) fn is_primary_soft_index(&self, index: usize) -> bool {
+        self.primary_soft_pair() && index < 2
     }
 
     pub(super) fn primary_sibling(&self, index: usize) -> Option<usize> {
-        self.is_primary_grpc_index(index).then_some(1 - index)
+        self.is_primary_soft_index(index).then(|| 1 - index)
     }
 
     pub(super) fn supports_interactive(&self) -> bool {
@@ -220,7 +229,6 @@ impl Control {
         settings: &Settings,
         tun: bool,
         initial: usize,
-        cache_file: Option<&Path>,
     ) -> Value {
         let mut servers = vec![];
         let mut endpoints = vec![];
@@ -272,10 +280,22 @@ impl Control {
         }
         // Выделенный пользователь для внутренних HTTPS-запросов самого клиента.
         users.push(json!({"username":"app","password":self.probe_token.as_str()}));
+        // Подписки и обновления разрешаем внутри VPN, проверяем полученный IP
+        // до соединения. Локальные сети и служебные адреса не являются источниками.
+        rules.push(
+            json!({"inbound":"health","auth_user":"app","action":"resolve",
+            "server":"via-vip","strategy":"ipv4_only","disable_optimistic_cache":true}),
+        );
+        rules.push(json!({"inbound":"health","auth_user":"app","ip_cidr":[
+            "0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16",
+            "172.16.0.0/12","192.0.0.0/24","192.0.2.0/24","192.168.0.0/16",
+            "198.18.0.0/15","198.51.100.0/24","203.0.113.0/24","224.0.0.0/3",
+            "::/128","::1/128","fc00::/7","fe80::/10","ff00::/8"
+        ],"action":"reject","no_drop":true}));
         rules.push(json!({"inbound":"health","auth_user":"app","action":"route","outbound":"vip"}));
         // Тестовый HTTP-вход недоступен без одноразового пароля. Его трафик никогда
         // не совпадает с пользовательскими маршрутами, даже если default = direct.
-        rules.push(json!({"inbound":"health","action":"reject"}));
+        rules.push(json!({"inbound":"health","action":"reject","no_drop":true}));
         let interactive = (tun && plan.separate_dns(settings)).then_some("vip-interactive");
         rules.extend(
             settings
@@ -307,7 +327,7 @@ impl Control {
             );
         } else {
             servers.push(json!({"type":"selector","tag":"vip","outbounds":tags,
-                "default":tags[default_index],"interrupt_exist_connections":!plan.primary_grpc_pair()}));
+                "default":tags[default_index],"interrupt_exist_connections":!plan.primary_soft_pair()}));
         }
         servers.push(json!({"type":"direct","tag":"direct","domain_resolver":"direct-dns"}));
         if let Some(group) = interactive {
@@ -353,35 +373,70 @@ impl Control {
             )
         });
         let mut dns_rules = vec![json!({"domain":["localhost"],"server":"local-hosts"})];
-        dns_rules.extend(settings.routes.compile_dns());
-        if settings.routes.default == crate::routing::Path::Direct {
-            dns_rules
-                .push(json!({"domain_suffix":[".ru",".xn--p1ai",".su"],"server":"direct-dns"}));
-            if tun {
-                dns_rules.push(json!({
-                    "domain":[
-                        "dns.google",
-                        "cloudflare-dns.com",
-                        "dns.quad9.net",
-                        "mozilla.cloudflare-dns.com"
-                    ],
-                    "server":"via-vip"
-                }));
+        let split = settings.routes.default == crate::routing::Path::Direct;
+        if tun {
+            // Отрицательный ответ с SOA можно кэшировать (RFC 2308).
+            // Для IPv4-only TUN не оставляем Windows пустой ответ AAAA без TTL.
+            let mut types = vec!["AAAA"];
+            if split && settings.routes.has_vpn_domains() {
+                // На общих CDN браузер может отправить лишь внешнее имя ECH.
+                types.extend(["HTTPS", "SVCB"]);
+            }
+            dns_rules.push(
+                json!({"query_type":types,"action":"predefined","rcode":"NOERROR",
+                "ns":[". 60 IN SOA localhost. hostmaster.invalid. 1 60 60 60 60"]}),
+            );
+            if interactive.is_some() {
+                if let Some(host) = probe_host(settings) {
+                    // /dns/query не имеет inbound и игнорирует параметр disable_cache.
+                    // Правило не перехватывает обращение к тому же сайту из TUN.
+                    dns_rules.push(json!({"type":"logical","mode":"and",
+                        "rules":[{"query_type":"A","domain":[host]},
+                                 {"inbound":"vpn-in","invert":true}],
+                        "server":"via-vip","disable_cache":true}));
+                }
             }
         }
-        let mut experimental = json!({"clash_api":{
+        dns_rules.extend(settings.routes.compile_dns());
+        if split {
+            if tun {
+                dns_rules
+                    .push(json!({"domain":crate::routing::SECURE_DNS_HOSTS,"server":"via-vip"}));
+            }
+            if !settings.routes.needs_private_dns() {
+                let mut suffixes = vec![".ru", ".xn--p1ai", ".su"];
+                if settings.secure_dns {
+                    suffixes.extend([
+                        ".by",
+                        ".kz",
+                        "vk.com",
+                        "vkuseraudio.net",
+                        "userapi.com",
+                        "yandex.com",
+                        "yandex.net",
+                        "yastatic.net",
+                        "steamcontent.com",
+                        "steamstatic.com",
+                        "steampowered.com",
+                        "steamcommunity.com",
+                        "epicgames.com",
+                        "unrealengine.com",
+                        "windowsupdate.com",
+                        "update.microsoft.com",
+                        "delivery.mp.microsoft.com",
+                    ]);
+                }
+                dns_rules.push(json!({"domain_suffix":suffixes,"server":"direct-dns"}));
+            }
+        }
+        // cache_file хранит также селекторы и при запуске может отменить
+        // проверенный default. Оставляем кэш DNS в памяти этого сеанса.
+        let experimental = json!({"clash_api":{
             "external_controller":format!("127.0.0.1:{}",self.api),
             "secret":self.secret.as_str(),
             "access_control_allow_origin":[],
             "access_control_allow_private_network":false
         }});
-        if let Some(path) = cache_file {
-            experimental["cache_file"] = json!({
-                "enabled": true,
-                "path": path.to_string_lossy(),
-                "store_dns": true
-            });
-        }
         json!({
             "log":{"disabled":true},
             "experimental":experimental,
@@ -457,7 +512,6 @@ impl Control {
             .set("Authorization", &format!("Bearer {}", self.secret.as_str()))
             .query("name", &host)
             .query("type", "A")
-            .query("disable_cache", "true")
             .timeout(D::from_secs(3))
             .call();
         if cancel.load(Ordering::Acquire) {
@@ -502,7 +556,7 @@ impl Control {
 
     /// Проверяем другие пути только после отказа. Активный не переключается
     /// до успешного HTTPS-ответа от кандидата. Всегда синхронизируем селектор
-    /// (в том числе при выборе preferred), чтобы cache.db сохранял актуальный путь.
+    /// (в том числе при выборе preferred) до открытия доступа через TUN.
     pub(super) fn choose(
         &self,
         plan: &Plan,
@@ -600,14 +654,19 @@ mod tests {
             plan.0[2].outbound["domain_resolver"]["server"],
             "direct-dns"
         );
-        let cfg = ctl.config(&plan, &s, true, 0, Some(Path::new("cache.db")));
+        let cfg = ctl.config(&plan, &s, true, 0);
         for out in cfg["outbounds"].as_array().unwrap() {
             assert!(out.get("connect_timeout").is_none());
             assert!(out.get("udp_fragment").is_none());
-            assert!(out.get("tcp_keep_alive").is_none());
-            assert!(out.get("tcp_keep_alive_interval").is_none());
+            if out["transport"]["type"] == "grpc" && out["detour"].is_null() {
+                assert_eq!(out["tcp_keep_alive"], "15s");
+                assert_eq!(out["tcp_keep_alive_interval"], "2s");
+            } else {
+                assert!(out.get("tcp_keep_alive").is_none());
+                assert!(out.get("tcp_keep_alive_interval").is_none());
+            }
         }
-        assert_eq!(cfg["experimental"]["cache_file"]["store_dns"], true);
+        assert!(cfg["experimental"].get("cache_file").is_none());
         assert_eq!(cfg["dns"]["cache_capacity"], 4096);
         let tun = cfg["inbounds"]
             .as_array()

@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.VipVpn" parent="android:Theme.NoTitleBar">
+    <style name="VipVpnBase" parent="android:Theme.NoTitleBar">
         <item name="android:windowBackground">@color/qip_face</item>
         <item name="android:statusBarColor">@color/qip_title_start</item>
         <item name="android:navigationBarColor">@color/qip_face</item>
         <item name="android:colorAccent">@color/qip_blue</item>
         <item name="android:textColorPrimary">#101010</item>
-        <item name="android:forceDarkAllowed">false</item>
     </style>
+    <style name="Theme.VipVpn" parent="VipVpnBase" />
 </resources>

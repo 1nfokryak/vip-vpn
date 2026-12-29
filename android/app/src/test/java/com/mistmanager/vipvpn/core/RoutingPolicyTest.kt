@@ -298,17 +298,19 @@ class RoutingPolicyTest {
             },
         )
 
-        // При default = Direct и только direct-правилах QUIC не блокируется вообще.
+        // При default = Direct исключение касается только защищённых резолверов.
         val directPolicy = RoutingPolicy(default = RoutePath.Direct)
             .insert("direct.example.org", RoutePath.Direct).first
         val directCompiled = directPolicy.compile(tun = true, interactiveTag = null, blockQuic = true)
-        assertTrue(
-            directCompiled.none {
-                it["network"]?.jsonPrimitive?.contentOrNull == "udp" &&
-                    it["port"]?.jsonPrimitive?.contentOrNull == "443" &&
-                    it["action"]?.jsonPrimitive?.contentOrNull == "reject"
-            },
-        )
+        val protected = directCompiled.filter {
+            it["network"] == JsonPrimitive("udp") && it["port"] == JsonPrimitive(443) &&
+                it["action"] == JsonPrimitive("reject")
+        }
+        assertEquals(2, protected.size)
+        assertTrue(protected[0]["domain"]!!.jsonArray.contains(JsonPrimitive("dns.google")))
+        assertFalse(protected[0]["domain"]!!.jsonArray.contains(JsonPrimitive("direct.example.org")))
+        assertTrue(protected[1]["ip_cidr"]!!.jsonArray.contains(JsonPrimitive("9.9.9.9/32")))
+        assertTrue(protected.all { it["no_drop"] == JsonPrimitive(true) })
     }
 
     @Test

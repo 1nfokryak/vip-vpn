@@ -121,35 +121,58 @@ impl Settings {
 }
 
 fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
     !ip.is_private()
         && !ip.is_loopback()
         && !ip.is_link_local()
-        && !ip.is_multicast()
-        && !ip.is_broadcast()
-        && !ip.is_unspecified()
-        && !(ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
+        && !ip.is_documentation()
+        && a != 0
+        && a < 224
+        && !(a == 100 && (64..=127).contains(&b))
+        && !(a == 192 && b == 0 && c == 0)
+        && !(a == 198 && matches!(b, 18 | 19))
+}
+
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(v4);
+            }
+            let seg = v6.segments();
+            // Глобальные unicast, без переходных туннелей и документации.
+            (seg[0] & 0xe000) == 0x2000
+                && seg[0] != 0x2002
+                && !(seg[0] == 0x2001 && matches!(seg[1], 0 | 0xdb8))
+        }
+    }
 }
 
 fn is_public_probe_host(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => is_public_ipv4(ip),
-        Some(url::Host::Ipv6(ip)) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return is_public_ipv4(v4);
-            }
-            let seg0 = ip.segments()[0];
-            !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && (seg0 & 0xfe00) != 0xfc00
-                && (seg0 & 0xffc0) != 0xfe80
-        }
+        Some(url::Host::Ipv6(ip)) => public_ip(ip.into()),
         Some(url::Host::Domain(host)) => {
-            let lc = host.trim_end_matches('.').to_ascii_lowercase();
-            lc != "localhost" && !lc.ends_with(".localhost") && !lc.ends_with(".local")
+            let name = host.trim_end_matches('.');
+            name.contains('.')
+                && !name.split('.').any(str::is_empty)
+                && !["localhost", "local", "internal", "lan", "home.arpa"]
+                    .iter()
+                    .any(|suffix| name == *suffix || name.ends_with(&format!(".{suffix}")))
         }
         None => false,
     }
+}
+
+fn resolve_public(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    // Проверяем те же адреса, к которым подключится ureq, без повторного DNS.
+    let addresses: Vec<_> = netloc.to_socket_addrs()?.collect();
+    if addresses.is_empty() || addresses.iter().any(|a| !public_ip(a.ip())) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(addresses)
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -564,6 +587,10 @@ pub fn subscription(link: &str, proxy: Option<&str>) -> Result<Vec<Profile>> {
             && url.password().is_none(),
         "Подписка требует HTTPS."
     );
+    ensure!(
+        is_public_probe_host(&url),
+        "Подписка требует публичного HTTPS-адреса."
+    );
     let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(14))
         .redirects(0)
@@ -573,6 +600,8 @@ pub fn subscription(link: &str, proxy: Option<&str>) -> Result<Vec<Profile>> {
     if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy_cfg = ureq::Proxy::new(p).context("Некорректный адрес прокси для подписки.")?;
         builder = builder.proxy(proxy_cfg);
+    } else {
+        builder = builder.resolver(resolve_public);
     }
     let agent = builder.build();
     let response = agent
@@ -625,6 +654,39 @@ mod tests {
         assert_eq!(s.merge(vec![p.clone(), p]).unwrap(), 1);
         assert_eq!(s.profiles.len(), 1);
     }
+    #[test]
+    fn subscription_rejects_non_public_targets_before_request() {
+        for host in [
+            "localhost.",
+            "local",
+            "router.lan",
+            "host.internal",
+            "127.1",
+            "0x7f000001",
+            "0.0.0.0",
+            "100.64.0.1",
+            "169.254.169.254",
+            "192.168.1.1",
+            "198.18.0.1",
+            "[::ffff:127.0.0.1]",
+            "[::1]",
+            "[fc00::1]",
+            "[64:ff9b::a9fe:a9fe]",
+        ] {
+            let link = format!("https://{host}/subscription");
+            assert!(!is_public_probe_host(&url::Url::parse(&link).unwrap()));
+            for proxy in [None, Some("http://127.0.0.1:1")] {
+                assert!(subscription(&link, proxy)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("публичного"));
+            }
+        }
+        assert!(resolve_public("127.0.0.1:443").is_err());
+        assert_eq!(resolve_public("9.9.9.9:443").unwrap().len(), 1);
+    }
+
     #[test]
     fn verify_settings() {
         let mut s = Settings {

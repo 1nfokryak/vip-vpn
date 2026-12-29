@@ -82,7 +82,7 @@ class ClashApiClient(
         }
 
         val activeSocket = AtomicReference<Socket?>(null)
-        val cancelTask = probeCancelExecutor.scheduleAtFixedRate(
+        val cancelTask = probeCancelExecutor.scheduleWithFixedDelay(
             {
                 if (isCancelled()) {
                     activeSocket.get()?.let { sock -> runCatching { sock.close() } }
@@ -246,7 +246,7 @@ class ClashApiClient(
         val obj = queryApi(
             apiPort,
             secret,
-            "/dns/query?name=$encodedHost&type=A&disable_cache=true",
+            "/dns/query?name=$encodedHost&type=A",
             MAX_DNS_RESPONSE_BYTES,
             DNS_TIMEOUT_MS,
         ) ?: return false
@@ -405,7 +405,7 @@ class ClashApiClient(
 
     companion object {
         const val DEFAULT_PROBE_TIMEOUT_MS = 10_000
-        const val FAST_GRPC_TIMEOUT_MS = 4_000
+        const val PRIMARY_PAIR_TIMEOUT_MS = 4_000
         const val API_TIMEOUT_MS = 2_000
         const val TRAFFIC_READ_TIMEOUT_MS = 3_000
         const val DNS_TIMEOUT_MS = 4_000

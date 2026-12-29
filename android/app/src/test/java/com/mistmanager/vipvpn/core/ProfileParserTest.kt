@@ -52,7 +52,7 @@ class ProfileParserTest {
         val grpc = ProfileParser.parse("vless://$sampleUuid@example.org:443?security=tls&sni=example.org&type=grpc&serviceName=/my.svc")
         val grpcTr = grpc.outbound["transport"]!!.jsonObject
         assertEquals("my.svc", grpcTr["service_name"]!!.jsonPrimitive.content)
-        assertEquals("15s", grpcTr["idle_timeout"]!!.jsonPrimitive.content)
+        assertEquals("5m15s", grpcTr["idle_timeout"]!!.jsonPrimitive.content)
         assertEquals("10s", grpcTr["ping_timeout"]!!.jsonPrimitive.content)
         assertFalse(grpcTr["permit_without_stream"]!!.jsonPrimitive.boolean)
         // Default uTLS chrome on TCP TLS when fp omitted

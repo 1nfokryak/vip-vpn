@@ -7,6 +7,30 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use url::{Host, Url};
 
+pub(crate) const SECURE_DNS_HOSTS: &[&str] = &[
+    "dns.google",
+    "cloudflare-dns.com",
+    "dns.quad9.net",
+    "mozilla.cloudflare-dns.com",
+    "one.one.one.one",
+    "security.cloudflare-dns.com",
+    "family.cloudflare-dns.com",
+    "chrome.cloudflare-dns.com",
+    "cloudflare-ech.com",
+];
+const SECURE_DNS_IPS: &[&str] = &[
+    "1.1.1.1/32",
+    "1.0.0.1/32",
+    "1.1.1.2/32",
+    "1.0.0.2/32",
+    "1.1.1.3/32",
+    "1.0.0.3/32",
+    "8.8.8.8/32",
+    "8.8.4.4/32",
+    "9.9.9.9/32",
+    "149.112.112.112/32",
+];
+
 const MAX_RULES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, Debug)]
@@ -348,6 +372,23 @@ impl Policy {
         Ok(last)
     }
 
+    pub fn needs_private_dns(&self) -> bool {
+        // Windows может передавать запросы разных программ от имени службы DNS.
+        // Пока неизвестен IP или процесс, отправлять их в прямой DNS нельзя.
+        self.rules.iter().any(|r| {
+            r.path == Path::Vpn
+                && matches!(
+                    r.target,
+                    Target::Program(_) | Target::File(_) | Target::Network(_, _)
+                )
+        })
+    }
+    pub fn has_vpn_domains(&self) -> bool {
+        self.rules.iter().any(|r| {
+            r.path == Path::Vpn && matches!(r.target, Target::Domain(_) | Target::Exact(_))
+        })
+    }
+
     pub fn compile_dns(&self) -> Vec<Value> {
         let mut groups: BTreeMap<(u8, u8, &'static str, Path), Vec<String>> = BTreeMap::new();
         for r in &self.rules {
@@ -429,7 +470,7 @@ impl Policy {
             rules.push(json!({
                 "inbound":"vpn-in",
                 "ip_cidr":["172.30.250.0/30","fdfe:dcba:9876::/126"],
-                "action":"reject"
+                "action":"reject","no_drop":true
             }));
         }
         // Ставим блокировку QUIC и интерактивный UDP только перед соответствующим правилом VPN,
@@ -448,7 +489,7 @@ impl Policy {
                                 "network":"udp",
                                 "port":443,
                                 (field):values,
-                                "action":"reject"
+                                "action":"reject","no_drop":true
                             }));
                         }
                         if let Some(tag) = interactive {
@@ -471,7 +512,7 @@ impl Policy {
             if let Some(groups) = public_v6_ip_groups.take() {
                 push_groups(&mut rules, groups);
             }
-            rules.push(json!({"ip_cidr":["::/0"],"action":"reject"}));
+            rules.push(json!({"ip_cidr":["::/0"],"action":"reject","no_drop":true}));
         }
         // 5. Если есть доменные правила — sniff с учётом активных семейств адресов.
         let has_direct_domains = self.rules.iter().any(|r| {
@@ -501,23 +542,20 @@ impl Policy {
         }
         // 8. Правила процессов (File, затем Program).
         push_groups(&mut rules, proc_groups);
-        // 9. В раздельном режиме TUN направляем браузерный DoH через VPN, чтобы его не резал ТСПУ.
+        // Общее имя ECH и известные браузерные резолверы. Явные исключения
+        // владельца применены выше. Отдельные правила нужны для запросов без SNI.
         if tun && self.default == Path::Direct {
-            rules.push(json!({
-                "domain":[
-                    "dns.google",
-                    "cloudflare-dns.com",
-                    "dns.quad9.net",
-                    "mozilla.cloudflare-dns.com"
-                ],
-                "action":"route",
-                "outbound":"vip"
-            }));
+            for (field, values) in [("domain", SECURE_DNS_HOSTS), ("ip_cidr", SECURE_DNS_IPS)] {
+                if block_quic {
+                    rules.push(json!({(field):values,"network":"udp","port":443,"action":"reject","no_drop":true}));
+                }
+                rules.push(json!({(field):values,"port":443,"action":"route","outbound":"vip"}));
+            }
         }
         // 10. Хвост по умолчанию для VPN.
         if self.default == Path::Vpn {
             if block_quic {
-                rules.push(json!({"network":"udp","port":443,"action":"reject"}));
+                rules.push(json!({"network":"udp","port":443,"action":"reject","no_drop":true}));
             }
             if let Some(tag) = interactive {
                 rules.push(udp(tag));
@@ -794,17 +832,29 @@ mod tests {
         let mut direct_default = vpn_default.clone();
         direct_default.default = Path::Direct;
         let on_direct = direct_default.compile(true, None, true);
-        assert_eq!(on_direct.iter().filter(|r| is_quic_reject(r)).count(), 1);
-        assert!(on_direct.iter().any(|r| {
-            r["domain"]
-                == json!([
-                    "dns.google",
-                    "cloudflare-dns.com",
-                    "dns.quad9.net",
-                    "mozilla.cloudflare-dns.com"
-                ])
+        assert!(on_direct
+            .iter()
+            .any(|r| r["domain"] == json!(SECURE_DNS_HOSTS)
                 && r["outbound"] == "vip"
-        }));
+                && r["port"] == 443));
+        assert!(on_direct
+            .iter()
+            .any(|r| r["ip_cidr"] == json!(SECURE_DNS_IPS)
+                && r["outbound"] == "vip"
+                && r["port"] == 443));
+        for rules in [&on_direct, &on, &off] {
+            assert!(rules
+                .iter()
+                .filter(|r| r["action"] == "reject")
+                .all(|r| r["no_drop"] == true));
+        }
+        let no_block = direct_default.compile(true, None, false);
+        assert!(no_block
+            .iter()
+            .any(|r| r["ip_cidr"] == json!(SECURE_DNS_IPS)
+                && r["network"].is_null()
+                && r["outbound"] == "vip"));
+        assert!(!no_block.iter().any(is_quic_reject));
 
         // При block_quic && default == Vpn && нет прямых доменов QUIC-sniff пропускается.
         let mut vpn_only = Policy::default();

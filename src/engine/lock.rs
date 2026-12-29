@@ -210,6 +210,9 @@ pub(super) struct NetworkLock {
     sublayer_key: GUID,
     app_ids: Vec<u64>,
     tun_ids: Vec<u64>,
+    // AppId в WFP привязан к пути. Удерживаем проверенный файл от подмены
+    // до закрытия сеанса, в том числе если отзыв разрешений вернул ошибку.
+    _core_file: File,
 }
 
 impl Drop for NetworkLock {
@@ -537,8 +540,9 @@ unsafe fn add_spec(
 impl NetworkLock {
     /// Первая фаза фильтра: до запуска sing-box в режиме TUN блокируем весь
     /// трафик кроме самого ядра, loopback, DHCP и NDP.
-    pub fn install_pre_tun(exe: &std::path::Path) -> Result<Self> {
-        let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    pub fn install_pre_tun(core: &VerifiedCore) -> Result<Self> {
+        let file = core.handle.try_clone()?;
+        let path: Vec<u16> = core.path.as_os_str().encode_wide().chain([0]).collect();
         let mut title = display_title();
         let display = display_data(&mut title);
         let session = FWPM_SESSION0 {
@@ -578,6 +582,7 @@ impl NetworkLock {
                 sublayer_key,
                 app_ids: Vec::new(),
                 tun_ids: Vec::new(),
+                _core_file: file,
             };
             check(FwpmTransactionBegin0(handle, 0))?;
             let result = (|| -> Result<()> {
@@ -644,23 +649,26 @@ impl NetworkLock {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn install(exe: &std::path::Path) -> Result<Self> {
-        let mut lock = Self::install_pre_tun(exe)?;
-        lock.attach_tun("VIP-VPN")?;
-        Ok(lock)
+    /// Возврат к первой фазе для повторного запуска, без открытия внешней сети.
+    pub fn detach_tun(&mut self) -> Result<()> {
+        self.revoke(false)
     }
 
     /// Строгая блокировка при падении ядра: удаляем разрешения для sing-box.exe
     /// и мёртвого TUN-адаптера. Остаются только loopback, DHCP и link-local NDP.
     pub fn lock_down(&mut self) -> Result<()> {
-        if self.app_ids.is_empty() && self.tun_ids.is_empty() {
+        self.revoke(true)
+    }
+
+    fn revoke(&mut self, remove_app: bool) -> Result<()> {
+        let apps: &[u64] = if remove_app { &self.app_ids } else { &[] };
+        if apps.is_empty() && self.tun_ids.is_empty() {
             return Ok(());
         }
         unsafe {
             check(FwpmTransactionBegin0(self.engine, 0))?;
             let result = (|| -> Result<()> {
-                for &id in self.app_ids.iter().chain(self.tun_ids.iter()) {
+                for &id in apps.iter().chain(self.tun_ids.iter()) {
                     check(FwpmFilterDeleteById0(self.engine, id))?;
                 }
                 check(FwpmTransactionCommit0(self.engine))?;
@@ -670,7 +678,9 @@ impl NetworkLock {
                 let _ = FwpmTransactionAbort0(self.engine);
                 return result;
             }
-            self.app_ids.clear();
+            if remove_app {
+                self.app_ids.clear();
+            }
             self.tun_ids.clear();
             Ok(())
         }

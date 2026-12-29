@@ -1236,7 +1236,7 @@ impl App {
                     && (!self.state.settings.network_lock || self.state.settings.mode != Mode::Tun)
                 {
                     self.queue_prompt(
-                        "После запуска TUN временный фильтр Windows заблокирует выход приложений мимо VPN, в том числе в локальную сеть. Прямые правила внутри VIP VPN продолжат работать. При сбое ядра нажмите «Отключить», чтобы снять блокировку. При выходе из клиента фильтр снимается.\n\nВключить эту функцию при следующем подключении TUN?",
+                        "Ещё до проверки сервера временный фильтр Windows заблокирует выход приложений мимо VPN, в том числе в локальную сеть. Прямые правила внутри VIP VPN продолжат работать. Если подключение не удастся, нажмите «Отключить», чтобы снять блокировку. При выходе из клиента фильтр снимается.\n\nВключить эту функцию при следующем подключении TUN?",
                         move |a| a.apply_settings(next),
                     );
                     return Ok(());
@@ -1267,7 +1267,7 @@ impl App {
     }
 
     pub(super) fn drain_worker_events(&mut self) {
-        let mut latest_traffic: Option<(u64, u64)> = None;
+        let mut redraw_traffic = false;
         while let Some(w) = &self.worker {
             let e = match w.recv.try_recv() {
                 Ok(e) => e,
@@ -1276,28 +1276,17 @@ impl App {
                     Event::End(Some("Сетевой процесс остановился.".into()))
                 }
             };
-            // Сохраняем только последний замер трафика за пакет событий,
-            // чтобы после закрытия модального окна не делить секундную дельту на 0.1 с.
-            if let Event::Traffic(down, up) = e {
+            if let Event::Traffic(down, up, rates) = e {
                 if !self.stopping {
-                    latest_traffic = Some((down, up));
+                    self.traffic.update(down, up, rates);
+                    redraw_traffic = true;
                 }
                 continue;
             }
-            if matches!(e, Event::End(_))
-                || matches!(e, Event::Stage(msg) if msg.starts_with("Переподключение"))
-            {
-                latest_traffic = None;
-            }
             self.on_event(e);
         }
-        if let Some((down, up)) = latest_traffic {
-            if !self.stopping && self.worker.is_some() {
-                self.traffic.update(down, up);
-                if self.page == Page::Log && !self.tray {
-                    self.invalidate_dialog();
-                }
-            }
+        if redraw_traffic && self.page == Page::Log && !self.tray {
+            self.invalidate_dialog();
         }
     }
     fn on_event(&mut self, event: Event) {
@@ -1354,6 +1343,7 @@ impl App {
                 } else {
                     self.state.selected
                 };
+                self.tcp_rtt = None;
                 self.active_server = Some(i);
                 self.send(LIST, LB_SETCURSEL, i, 0);
                 self.status = if reserve {
@@ -1378,12 +1368,20 @@ impl App {
                 }
                 self.refresh(LIST);
             }
-            Event::Traffic(_, _) => return,
+            Event::Traffic(..) => return,
+            Event::Rtt(ms) => {
+                if self.tcp_rtt != ms {
+                    self.tcp_rtt = ms;
+                    self.refresh_active_row();
+                }
+                return;
+            }
             Event::Notice(msg) => {
                 self.log(&msg);
                 return;
             }
             Event::Alert(err) => {
+                self.tcp_rtt = None;
                 if let Some(i) = self.active_server {
                     self.delays.remove(&i);
                 }
