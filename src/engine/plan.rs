@@ -121,23 +121,46 @@ impl Plan {
         Self(links)
     }
 
-    // Для gRPC и VLESS Vision разрешаем менять uTLS для новых потоков.
-    // Мягкая смена допустима только между двумя проверенными вариантами
-    // одного профиля. Переход на резервный сервер выделен во внешний селектор.
+    // У обычного TLS повтор меняет разбиение записей, у REALITY — отпечаток.
+    // Оставляем старые потоки только при смене варианта того же профиля.
+    // Переход на резервный сервер выделен во внешний селектор.
     pub(super) fn primary_soft_pair(&self) -> bool {
-        self.0.len() >= 2
-            && !self.0[0].reserve
-            && !self.0[1].reserve
-            && self.0[0].bridge_outbound.is_none() == self.0[1].bridge_outbound.is_none()
-            && self.0[..2].iter().all(|link| {
-                (link.outbound["transport"]["type"] == "grpc"
-                    || (link.outbound["type"] == "vless"
-                        && link.outbound["transport"].is_null()
-                        && link.outbound["flow"] == "xtls-rprx-vision"
-                        && link.outbound["tls"]["reality"]["enabled"] == true))
+        let [first, second, ..] = self.0.as_slice() else {
+            return false;
+        };
+        let (a, b) = (&first.outbound, &second.outbound);
+        (a["transport"]["type"] == "grpc"
+            || (a["type"] == "vless"
+                && a["transport"].is_null()
+                && a["flow"] == "xtls-rprx-vision"))
+            && [first, second].iter().all(|link| {
+                !link.reserve
+                    && link.bridge_outbound.is_none()
+                    && link.outbound["detour"].is_null()
                     && link.outbound["tls"]["enabled"] == true
                     && link.outbound["tls"]["insecure"] != true
             })
+            && [
+                "type",
+                "server",
+                "server_port",
+                "transport",
+                "flow",
+                "uuid",
+                "password",
+            ]
+            .into_iter()
+            .all(|key| a[key] == b[key])
+            && a["tls"]["server_name"] == b["tls"]["server_name"]
+            && a["tls"]["reality"] == b["tls"]["reality"]
+    }
+
+    // Не сокращаем прежние 10 с для TCP Vision с обычным TLS и не
+    // переключаем его из-за медленных, но успешных ответов.
+    pub(super) fn uses_fast_probes(&self, index: usize) -> bool {
+        self.is_primary_soft_index(index)
+            && (self.0[index].outbound["transport"]["type"] == "grpc"
+                || self.0[index].outbound["tls"]["reality"]["enabled"] == true)
     }
 
     pub(super) fn has_nested_primary(&self) -> bool {

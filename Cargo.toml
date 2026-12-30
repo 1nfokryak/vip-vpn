@@ -1,6 +1,6 @@
 [package]
 name = "vip-vpn"
-version = "1.3.9"
+version = "1.3.10"
 default-run = "vip-vpn"
 edition = "2021"
 authors = ["mistmanager"]

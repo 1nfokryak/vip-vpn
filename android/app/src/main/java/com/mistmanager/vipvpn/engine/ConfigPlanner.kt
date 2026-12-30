@@ -30,25 +30,35 @@ class ConnectionPlan(
 ) {
     /**
      * Мягкая смена допустима только между двумя проверенными вариантами
-     * основного профиля gRPC или REALITY + Vision. При наличии резерва пара выделяется
+     * основного профиля gRPC или VLESS TCP Vision с TLS либо REALITY. При наличии резерва пара выделяется
      * вложенным селектором vip-primary без прерывания соединений.
      */
-    fun hasPrimaryPair(): Boolean =
-        bridgeOutbound == null &&
-            links.size >= 2 && (0..1).all { idx ->
-                val link = links[idx]
-                val ob = link.outbound
-                !link.reserve &&
-                    ob.nestedBoolean("tls", "enabled") == true &&
-                    ob.nestedBoolean("tls", "insecure") != true &&
-                    (ob.nestedString("transport", "type") == "grpc" || (
-                        ob.stringField("type") == "vless" && ob["transport"] == null &&
-                            ob.stringField("flow") == "xtls-rprx-vision" &&
-                            ob.nestedBoolean("tls", "reality", "enabled") == true
-                        ))
-            } && listOf("type", "server", "server_port", "transport", "flow", "uuid").all {
-                links[0].outbound[it] == links[1].outbound[it]
-            }
+    fun hasPrimaryPair(): Boolean {
+        if (bridgeOutbound != null || links.size < 2) return false
+        for (i in 0..1) {
+            val link = links[i]
+            val ob = link.outbound
+            if (link.reserve || "detour" in ob || ob.nestedBoolean("tls", "enabled") != true ||
+                ob.nestedBoolean("tls", "insecure") == true
+            ) return false
+        }
+        val first = links[0].outbound
+        val second = links[1].outbound
+        val vision = first.stringField("type") == "vless" && first["transport"] == null &&
+            first.stringField("flow") == "xtls-rprx-vision"
+        if (!vision && first.nestedString("transport", "type") != "grpc") return false
+        return PRIMARY_FIELDS.all { first[it] == second[it] } &&
+            first.nestedString("tls", "server_name") == second.nestedString("tls", "server_name") &&
+            first.getValue("tls").jsonObject["reality"] == second.getValue("tls").jsonObject["reality"]
+    }
+
+    // У обычного TLS Vision сохраняем прежние 10 с для обоих вариантов,
+    // чтобы медленная мобильная сеть не вызывала лишних переключений.
+    internal fun usesShortPrimaryProbe(index: Int): Boolean {
+        if (!isPrimaryIndex(index)) return false
+        val ob = links[index].outbound
+        return ob.nestedString("transport", "type") == "grpc" || ob.nestedBoolean("tls", "reality", "enabled") == true
+    }
 
     fun hasNestedPrimary(): Boolean = hasPrimaryPair() && links.size > 2
 
@@ -63,6 +73,8 @@ class ConnectionPlan(
         settings.secureDns && supportsInteractiveSplit() && ConfigPlanner.probeHost(settings) != null
 
     companion object {
+        private val PRIMARY_FIELDS = listOf("type", "server", "server_port", "transport", "flow", "uuid", "password")
+
         const val NOTE_REALITY_UTLS_RETRY = "Подключено с резервным профилем uTLS для REALITY."
         const val NOTE_TLS_RECORD_FRAGMENT = "Установлено соединение с разделением записей TLS."
         const val NOTE_DNS_FALLBACK_RETRY = "Подключено через резервный DNS (direct-dns)."
@@ -307,6 +319,19 @@ object ConfigPlanner {
                 put("domain", buildJsonArray { add(JsonPrimitive("localhost")) })
                 put("server", "local-hosts")
             })
+            if (tun) {
+                // TUN использует DNS-стратегию ipv4_only. SOA позволяет клиентскому
+                // резолверу кэшировать отсутствие AAAA на 60 с; запросы ядра не перехватываем.
+                add(buildJsonObject {
+                    put("inbound", "vpn-in")
+                    put("query_type", "AAAA")
+                    put("action", "predefined")
+                    put("rcode", "NOERROR")
+                    put("ns", buildJsonArray {
+                        add(JsonPrimitive(". 60 IN SOA localhost. hostmaster.invalid. 1 60 60 60 60"))
+                    })
+                })
+            }
             if (checkHost != null) {
                 // /dns/query не разбирает disable_cache. У запроса Clash нет inbound.
                 // Переход пользователя на тот же сайт из TUN сохраняет собственное правило.

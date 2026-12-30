@@ -8,6 +8,14 @@ const CONFIRM: D = D::from_secs(3);
 const SLOW_MS: u64 = 1200;
 const PAIR_TIMEOUT: D = D::from_secs(4);
 
+fn probe_timeout(fast: bool) -> D {
+    if fast {
+        PAIR_TIMEOUT
+    } else {
+        D::from_secs(10)
+    }
+}
+
 fn idle_for_two_minutes(tick: u32, last: u32) -> bool {
     // Оба счётчика 32-битные. При переполнении разность остаётся корректной.
     // Будущая отметка ввода считается активностью, а не долгим простоем.
@@ -155,7 +163,8 @@ impl<'a> Monitor<'a> {
                 .ok();
         };
         let link = &self.plan.0[sibling];
-        let probe_res = self.ctl.timed_probe(link, url, self.cancel, PAIR_TIMEOUT);
+        let timeout = probe_timeout(self.plan.uses_fast_probes(sibling));
+        let probe_res = self.ctl.timed_probe(link, url, self.cancel, timeout);
         if self.stopped() {
             return None;
         }
@@ -207,8 +216,8 @@ impl<'a> Monitor<'a> {
         if now < self.next {
             return None;
         }
-        let pair = self.plan.primary_sibling(current).is_some();
-        let timeout = if pair { PAIR_TIMEOUT } else { D::from_secs(10) };
+        let fast = self.plan.uses_fast_probes(current);
+        let timeout = probe_timeout(fast);
         // Короткое ожидание само по себе не повод для ещё одного соединения.
         // Оцениваем только завершённые проверки, без параллельной пробы.
         let result = self.ctl.timed_probe(
@@ -231,7 +240,7 @@ impl<'a> Monitor<'a> {
                 }
                 self.failures = 0;
                 self.alerted = false;
-                let slow = pair && ms >= SLOW_MS && Instant::now() >= self.compare_after;
+                let slow = fast && ms >= SLOW_MS && Instant::now() >= self.compare_after;
                 if slow && self.slow {
                     online = self.candidate(current, Some(ms));
                     self.compare_after = Instant::now() + cooldown();

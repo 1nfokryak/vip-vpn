@@ -106,13 +106,17 @@ class HealthMonitor(
         }
     }
 
-    private fun probe(link: PlanLink, timeoutMs: Int): Long? = try {
+    private fun probe(index: Int): Long? = try {
         api.probeLink(
-            link = link,
+            link = plan.links[index],
             probeUrl = settings.probe,
             healthPort = ports.healthPort,
             probeToken = ports.probeToken,
-            timeoutMs = timeoutMs,
+            timeoutMs = if (plan.usesShortPrimaryProbe(index)) {
+                ClashApiClient.PRIMARY_PAIR_TIMEOUT_MS
+            } else {
+                ClashApiClient.DEFAULT_PROBE_TIMEOUT_MS
+            },
             isCancelled = isCancelled,
         )
     } catch (_: Exception) {
@@ -136,7 +140,7 @@ class HealthMonitor(
                 null
             }
         }
-        val ms = probe(plan.links[sibling], ClashApiClient.PRIMARY_PAIR_TIMEOUT_MS)
+        val ms = probe(sibling)
         if (ms != null && !isCancelled()) {
             return try {
                 api.selectLink(ports.apiPort, ports.apiSecret, plan, sibling, previousIndex = current)
@@ -173,13 +177,8 @@ class HealthMonitor(
         if (!force && !requested && clockMs() < nextCheckMs) return null
         if (isCancelled()) return null
 
-        val timeoutMs = if (plan.isPrimaryIndex(current)) {
-            ClashApiClient.PRIMARY_PAIR_TIMEOUT_MS
-        } else {
-            ClashApiClient.DEFAULT_PROBE_TIMEOUT_MS
-        }
         // Даже два долгих, но успешных ответа не создают второе соединение.
-        val ms = probe(plan.links[current], timeoutMs)
+        val ms = probe(current)
         if (isCancelled()) return null
 
         var online: Pair<Int, Long>? = null

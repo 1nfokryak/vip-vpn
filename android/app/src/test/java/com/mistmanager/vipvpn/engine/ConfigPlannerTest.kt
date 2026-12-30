@@ -42,6 +42,8 @@ class ConfigPlannerTest {
         "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443" +
             "?encryption=none&security=tls&sni=cdn.example.org&type=ws&path=/ws#TLS"
 
+    private val tlsVisionKey = tlsKey.replace("type=ws&path=/ws", "type=tcp&flow=xtls-rprx-vision")
+
     private val wireGuardKey = """
         [Interface]
         PrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
@@ -424,11 +426,11 @@ class ConfigPlannerTest {
 
         // Параметры ECH скрываются, затем идут правила сайтов в порядке специфичности.
         val allRules = dns["rules"]!!.jsonArray.map { it.jsonObject }
-        val ech = allRules.single { it["action"] == JsonPrimitive("predefined") }
+        val ech = allRules.single { it["action"] == JsonPrimitive("predefined") && it["query_type"] is JsonArray }
         assertEquals(listOf("HTTPS", "SVCB"), ech["query_type"]!!.jsonArray.map { it.jsonPrimitive.content })
         assertEquals("NOERROR", ech["rcode"]!!.jsonPrimitive.content)
         assertEquals("direct-dns", dns["final"]!!.jsonPrimitive.content)
-        val dnsRules = allRules - ech
+        val dnsRules = allRules - ech - allRules.single { it["query_type"] == JsonPrimitive("AAAA") }
         assertEquals(5, dnsRules.size)
         assertEquals("local-hosts", dnsRules[0]["server"]!!.jsonPrimitive.content)
         assertEquals(listOf("localhost"), dnsRules[0]["domain"]!!.jsonArray.map { it.jsonPrimitive.content })
@@ -444,7 +446,8 @@ class ConfigPlannerTest {
         val vpnDefaultSettings = settings.copy(routes = settings.routes.copy(default = RoutePath.Vpn))
         val vpnCfg = ConfigPlanner.buildConfig(plan, vpnDefaultSettings, tun = true, ports = testPorts)
         val vpnDnsRules = vpnCfg["dns"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
-        assertEquals(4, vpnDnsRules.size)
+        assertEquals(5, vpnDnsRules.size)
+        assertEquals("AAAA", vpnDnsRules.single { it["action"] == JsonPrimitive("predefined") }["query_type"]!!.jsonPrimitive.content)
         assertEquals("via-vip", vpnCfg["dns"]!!.jsonObject["final"]!!.jsonPrimitive.content)
 
         // При secureDns = false direct-dns имеет type = local.
@@ -474,7 +477,7 @@ class ConfigPlannerTest {
             val dns = ConfigPlanner.buildConfig(plan, settings, true, testPorts)["dns"]!!.jsonObject
             assertEquals("via-vip", dns["final"]!!.jsonPrimitive.content)
             val rules = dns["rules"]!!.jsonArray.map { it.jsonObject }
-            assertTrue(rules.none { it["action"] == JsonPrimitive("predefined") })
+            assertEquals("AAAA", rules.single { it["action"] == JsonPrimitive("predefined") }["query_type"]!!.jsonPrimitive.content)
             val direct = rules.single { it["server"] == JsonPrimitive("direct-dns") }
             assertEquals(listOf("direct.example.ru"), direct["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content })
         }
@@ -526,6 +529,101 @@ class ConfigPlannerTest {
     }
 
     @Test
+    fun tunAaaaHasLocalNegativeTtlWithoutOverridingHostsOrChangingProxyDns() {
+        val settings = Settings(
+            routes = RoutingPolicy(default = RoutePath.Direct)
+                .insert("vpn.example.org", RoutePath.Vpn).first
+                .insert("direct.example.org", RoutePath.Direct).first,
+        )
+        val plan = ConnectionPlan.build(ProfileParser.parse(tlsVisionKey), null, settings)
+        fun rules(tun: Boolean) = ConfigPlanner.buildConfig(plan, settings, tun, testPorts)
+            .getValue("dns").jsonObject.getValue("rules").jsonArray.map { it.jsonObject }
+        val tunRules = rules(true)
+        val aaaa = tunRules.single { it["query_type"] == JsonPrimitive("AAAA") }
+        assertEquals("vpn-in", aaaa.getValue("inbound").jsonPrimitive.content)
+        assertEquals("predefined", aaaa.getValue("action").jsonPrimitive.content)
+        assertEquals("NOERROR", aaaa.getValue("rcode").jsonPrimitive.content)
+        assertNull(aaaa["answer"])
+        assertNull(aaaa["server"])
+        assertEquals(". 60 IN SOA localhost. hostmaster.invalid. 1 60 60 60 60", aaaa.getValue("ns").jsonArray.single().jsonPrimitive.content)
+        assertEquals("local-hosts", tunRules.first().getValue("server").jsonPrimitive.content)
+        assertTrue(tunRules.indexOf(aaaa) < tunRules.indexOfFirst { "domain_suffix" in it })
+        assertTrue(rules(false).none { it["action"] == JsonPrimitive("predefined") })
+    }
+
+    @Test
+    fun tlsVisionPairPreservesVerifiedIdentityWithLiteralAndDynamicServer() {
+        val settings = Settings(strict = true, tlsRetry = true, secureDns = true)
+        for (host in listOf("198.51.100.10", "vpn.example.org")) {
+            val primary = ProfileParser.parse(tlsVisionKey.replace("198.51.100.10", host))
+            val plan = ConnectionPlan.build(primary, null, settings)
+            assertTrue(plan.hasPrimaryPair())
+            assertEquals(1, plan.primarySibling(0))
+            assertEquals(0, plan.primarySibling(1))
+            assertFalse(plan.usesShortPrimaryProbe(0))
+            assertFalse(plan.usesShortPrimaryProbe(1))
+            assertFalse(plan.supportsInteractiveSplit())
+            for ((index, link) in plan.links.withIndex()) {
+                val ob = link.outbound
+                assertEquals(host, ob.getValue("server").jsonPrimitive.content)
+                assertEquals("xtls-rprx-vision", ob.getValue("flow").jsonPrimitive.content)
+                val tls = ob.getValue("tls").jsonObject
+                assertEquals("cdn.example.org", tls.getValue("server_name").jsonPrimitive.content)
+                assertEquals("1.2", tls.getValue("min_version").jsonPrimitive.content)
+                assertNull(tls["insecure"])
+                assertEquals(if (index == 0) null else JsonPrimitive(true), tls["record_fragment"])
+                if (host == "vpn.example.org") {
+                    val resolver = ob.getValue("domain_resolver").jsonObject
+                    assertEquals(if (index == 0) "bootstrap" else "direct-dns", resolver.getValue("server").jsonPrimitive.content)
+                } else {
+                    assertNull(ob["domain_resolver"])
+                }
+            }
+            val cfg = ConfigPlanner.buildConfig(plan, settings, true, testPorts, initialLinkIndex = 1)
+            val vip = cfg.getValue("outbounds").jsonArray.map { it.jsonObject }.single { it["tag"] == JsonPrimitive("vip") }
+            assertEquals(JsonPrimitive("link-1"), vip["default"])
+            assertEquals(listOf("link-0", "link-1"), vip.getValue("outbounds").jsonArray.map { it.jsonPrimitive.content })
+            assertEquals(JsonPrimitive(false), vip["interrupt_exist_connections"])
+            val backup = ConnectionPlan.build(primary, ProfileParser.parse(tlsKey), settings)
+            assertTrue(backup.hasNestedPrimary())
+            assertNull(backup.primarySibling(2))
+            assertFalse(ConnectionPlan.build(primary, null, settings.copy(tlsRetry = false)).hasPrimaryPair())
+            assertFalse(ConnectionPlan.build(primary, null, settings, bridge = ProfileParser.parse(wireGuardKey)).hasPrimaryPair())
+        }
+    }
+
+    @Test
+    fun tlsVisionNeverPairsWithDifferentIdentityOrLegacyTransport() {
+        val settings = Settings(strict = true, tlsRetry = true)
+        fun plan(key: String) = ConnectionPlan.build(ProfileParser.parse(key), null, settings)
+        val original = plan(tlsVisionKey)
+        assertFalse(plan(tlsKey).hasPrimaryPair())
+        assertFalse(plan(tlsVisionKey.replace("&flow=xtls-rprx-vision", "")).hasPrimaryPair())
+        val first = original.links.first()
+        val retry = original.links.last()
+        fun matches(link: PlanLink) = ConnectionPlan(listOf(first, link)).hasPrimaryPair()
+        assertFalse(matches(retry.copy(reserve = true)))
+        for ((key, replacement) in listOf(
+            "server" to JsonPrimitive("198.51.100.11"),
+            "server_port" to JsonPrimitive(8443),
+            "uuid" to JsonPrimitive("other"),
+            "detour" to JsonPrimitive("bridge-out"),
+        )) {
+            assertFalse(matches(retry.copy(outbound = JsonObject(retry.outbound + (key to replacement)))))
+        }
+        val tls = retry.outbound.getValue("tls").jsonObject
+        for ((key, replacement) in listOf(
+            "server_name" to JsonPrimitive("other.example.org"),
+            "insecure" to JsonPrimitive(true),
+            "enabled" to JsonPrimitive(false),
+            "reality" to JsonObject(mapOf("enabled" to JsonPrimitive(true))),
+        )) {
+            val changed = JsonObject(tls + (key to replacement))
+            assertFalse(matches(retry.copy(outbound = JsonObject(retry.outbound + ("tls" to changed)))))
+        }
+    }
+
+    @Test
     fun visionPairUsesSameRealityKeysAndSwitchesWithoutClosingStreams() {
         val key = realityGrpcKey.replace("type=grpc&serviceName=vip", "type=tcp&flow=xtls-rprx-vision")
         val settings = Settings(strict = true, tlsRetry = true, secureDns = true)
@@ -533,6 +631,8 @@ class ConfigPlannerTest {
         val plan = ConnectionPlan.build(primary, null, settings)
         assertTrue(plan.hasPrimaryPair())
         assertFalse(plan.supportsInteractiveSplit())
+        assertTrue(plan.usesShortPrimaryProbe(0))
+        assertTrue(plan.usesShortPrimaryProbe(1))
         assertEquals(1, plan.primarySibling(0))
         assertFalse(ConnectionPlan.build(primary, null, settings.copy(tlsRetry = false)).hasPrimaryPair())
         assertFalse(ConnectionPlan.build(primary, null, settings, bridge = ProfileParser.parse(wireGuardKey)).hasPrimaryPair())
@@ -563,6 +663,8 @@ class ConfigPlannerTest {
         assertEquals(3, plan.links.size)
         assertTrue(plan.hasPrimaryPair())
         assertTrue(plan.hasNestedPrimary())
+        assertTrue(plan.usesShortPrimaryProbe(0))
+        assertFalse(plan.usesShortPrimaryProbe(2))
         assertTrue(plan.isPrimaryIndex(0))
         assertTrue(plan.isPrimaryIndex(1))
         assertFalse(plan.isPrimaryIndex(2))

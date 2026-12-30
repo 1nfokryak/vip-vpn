@@ -352,12 +352,27 @@ fn relay_process(exe: &std::path::Path, rules: Value) -> (Process, Endpoint) {
 
 #[test]
 fn switching_grpc_selector_keeps_existing_tcp_stream() {
+    let key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=test");
+    check_open_stream(&Endpoint::parse(&key).unwrap());
+}
+
+fn tls_vision(server: &str) -> Endpoint {
+    Endpoint::parse(&format!(
+        "vless://{ID}@{server}:443?type=tcp&security=tls&sni=www.example.org&flow=xtls-rprx-vision"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn switching_tls_vision_selector_keeps_existing_tcp_stream() {
+    check_open_stream(&tls_vision("127.0.0.1"));
+}
+
+fn check_open_stream(endpoint: &Endpoint) {
     let exe = verify().unwrap();
     let ctl = Control::new(0).unwrap();
-    let key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=test");
-    let endpoint = Endpoint::parse(&key).unwrap();
     let settings = Settings::default();
-    let plan = Plan::new(&endpoint, None, &settings);
+    let plan = Plan::new(endpoint, None, &settings);
     let mut cfg = ctl.config(&plan, &settings, false, 0);
     // Проверяем поведение селектора реального ядра без внешнего трафика.
     // Вместо двух удалённых выходов используются два локальных приёмника.
@@ -1642,13 +1657,21 @@ fn first_slow_failure_alerts_without_speculation_and_keeps_dns_on_reset_err() {
 
 #[test]
 fn switching_primary_grpc_with_reserve_keeps_existing_tcp_stream() {
+    let key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=test");
+    check_open_stream_with_reserve(&Endpoint::parse(&key).unwrap());
+}
+
+#[test]
+fn switching_primary_tls_vision_with_reserve_keeps_existing_tcp_stream() {
+    check_open_stream_with_reserve(&tls_vision("127.0.0.1"));
+}
+
+fn check_open_stream_with_reserve(endpoint: &Endpoint) {
     let exe = verify().unwrap();
     let ctl = Control::new(0).unwrap();
-    let key = sample_keys()[0].replace("flow=xtls-rprx-vision", "type=grpc&serviceName=test");
-    let endpoint = Endpoint::parse(&key).unwrap();
     let reserve = local_endpoint(9011);
     let settings = Settings::default();
-    let plan = Plan::new(&endpoint, Some(&reserve), &settings);
+    let plan = Plan::new(endpoint, Some(&reserve), &settings);
     assert!(plan.has_nested_primary());
     assert_eq!(plan.0.len(), 3);
     let mut cfg = ctl.config(&plan, &settings, false, 0);
@@ -1820,6 +1843,93 @@ fn bootstrap_and_direct_dns_use_utls_and_ru_rules() {
 }
 
 #[test]
+fn tls_vision_preserves_identity_dns_and_probe_policy() {
+    let ctl = Control::new(0).unwrap();
+    let settings = Settings::default();
+    let reserve = local_endpoint(9011);
+    let core = verify().unwrap();
+    for (server, literal) in [("vpn.example.org", false), ("192.0.2.1", true)] {
+        let endpoint = tls_vision(server);
+        endpoint.check_security(true).unwrap();
+        for backup in [None, Some(&reserve)] {
+            let plan = Plan::new(&endpoint, backup, &settings);
+            assert!(plan.primary_soft_pair());
+            assert!(!plan.supports_interactive());
+            assert_eq!(plan.primary_sibling(0), Some(1));
+            assert_eq!(plan.primary_sibling(1), Some(0));
+            assert_eq!(plan.primary_sibling(2), None);
+            assert!(!(0..3).any(|i| plan.uses_fast_probes(i)));
+            let cfg = ctl.config(&plan, &settings, true, 1);
+            let outputs = cfg["outbounds"].as_array().unwrap();
+            let find = |tag: &str| outputs.iter().find(|ob| ob["tag"] == tag).unwrap();
+            let vip = find("vip");
+            let pair = if backup.is_some() {
+                assert_eq!(vip["interrupt_exist_connections"], true);
+                assert_eq!(vip["outbounds"], json!(["vip-primary", "link-2"]));
+                assert_eq!(vip["default"], "vip-primary");
+                find("vip-primary")
+            } else {
+                vip
+            };
+            assert_eq!(pair["outbounds"], json!(["link-0", "link-1"]));
+            assert_eq!(pair["interrupt_exist_connections"], false);
+            assert_eq!(pair["default"], "link-1");
+            assert_eq!(cfg["dns"]["servers"][1]["detour"], "vip");
+            for (tag, resolver) in [("link-0", "bootstrap"), ("link-1", "direct-dns")] {
+                let ob = find(tag);
+                assert_eq!(ob["type"], "vless");
+                assert_eq!(ob["server"], server);
+                assert_eq!(ob["server_port"], 443);
+                assert_eq!(ob["flow"], "xtls-rprx-vision");
+                assert!(ob["uuid"] == endpoint.outbound["uuid"]);
+                assert_eq!(ob["tls"]["enabled"], true);
+                assert_eq!(ob["tls"]["server_name"], "www.example.org");
+                assert_eq!(ob["tls"]["min_version"], "1.2");
+                assert_ne!(ob["tls"]["insecure"], true);
+                assert!(ob["tls"]["reality"].is_null());
+                if literal {
+                    assert!(ob.get("domain_resolver").is_none());
+                } else {
+                    assert_eq!(ob["domain_resolver"]["server"], resolver);
+                }
+            }
+            assert!(find("link-0")["tls"]["record_fragment"].is_null());
+            assert_eq!(find("link-1")["tls"]["record_fragment"], true);
+            let mut check = Process::spawn(&core.path, "check", &cfg).unwrap();
+            assert!(check.wait().unwrap());
+        }
+    }
+}
+
+#[test]
+fn tls_vision_excludes_insecure_legacy_bridge_and_other_profiles() {
+    let settings = Settings::default();
+    let endpoint = tls_vision("vpn.example.org");
+    let other = tls_vision("other.example.org");
+    let no_retry = Settings {
+        tls_retry: false,
+        ..Settings::default()
+    };
+    assert!(!Plan::new(&endpoint, Some(&other), &no_retry).primary_soft_pair());
+    assert!(!Plan::new_with_bridge(&endpoint, None, Some(&other), &settings).primary_soft_pair());
+    let mut mixed = Plan::new(&endpoint, None, &settings);
+    mixed.0[1] = Plan::new(&other, None, &settings).0.remove(1);
+    assert!(!mixed.primary_soft_pair());
+    for params in [
+        "security=tls",
+        "security=none&flow=xtls-rprx-vision",
+        "security=tls&flow=xtls-rprx-vision&insecure=1",
+        "security=tls&flow=xtls-rprx-vision&type=ws",
+    ] {
+        let key = format!("vless://{ID}@vpn.example.org:443?{params}");
+        let excluded = Endpoint::parse(&key).unwrap();
+        let plan = Plan::new(&excluded, None, &settings);
+        assert_eq!(plan.0.len(), 2);
+        assert!(!plan.primary_soft_pair());
+    }
+}
+
+#[test]
 fn vision_soft_pair_uses_verified_default_without_persisted_selector() {
     let ctl = Control::new(0).unwrap();
     let main = Endpoint::parse(&sample_keys()[0]).unwrap();
@@ -1827,6 +1937,8 @@ fn vision_soft_pair_uses_verified_default_without_persisted_selector() {
     let s = Settings::default();
     let plan = Plan::new(&main, Some(&reserve), &s);
     assert!(plan.primary_soft_pair());
+    assert!(plan.uses_fast_probes(0) && plan.uses_fast_probes(1));
+    assert!(!plan.uses_fast_probes(2));
     assert_eq!(plan.primary_sibling(0), Some(1));
     assert_eq!(plan.primary_sibling(1), Some(0));
     assert_eq!(plan.primary_sibling(2), None);

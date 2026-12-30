@@ -81,6 +81,12 @@ extern "system" {
 #[cfg(not(test))]
 static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
 
+// Тесты запускают несколько экземпляров ядра параллельно. Наследуемые
+// дескрипторы каналов одного запуска не должны попадать в другой: иначе
+// читатель stderr не получит EOF после остановки процесса.
+#[cfg(test)]
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
 fn retry_delay(attempt: usize) -> D {
     RETRY_BACKOFF[attempt.saturating_sub(1).min(RETRY_BACKOFF.len() - 1)]
 }
@@ -433,6 +439,10 @@ impl Process {
         ensure!(!exe_str.contains('"'), "Недопустимый путь к sing-box.exe.");
         let parent = exe.parent().context("Нет папки sing-box.exe.")?;
         let job = Job::new()?;
+        #[cfg(test)]
+        let spawn_guard = SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (stdin_r, stdin_w) = create_pipe_pair()?;
         let (stderr_r, stderr_w) = create_pipe_pair()?;
         let stdout_w = open_inheritable_nul()?;
@@ -470,6 +480,8 @@ impl Process {
         drop(stdin_r);
         drop(stderr_w);
         drop(stdout_w);
+        #[cfg(test)]
+        drop(spawn_guard);
         ensure!(created != 0, "Не удалось запустить sing-box.");
         let process = RawHandle::new(pi.hProcess);
         let thread = RawHandle::new(pi.hThread);
