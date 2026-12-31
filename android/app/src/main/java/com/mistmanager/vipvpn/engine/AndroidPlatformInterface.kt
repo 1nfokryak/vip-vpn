@@ -62,11 +62,16 @@ internal data class PhysicalPath(
     fun needsResetAfter(previous: PhysicalPath?): Boolean {
         if (previous == null || name != previous.name || index != previous.index) return false
         if (networkHandle != previous.networkHandle) return true
-        // Смена набора временных IPv6-адресов не мешает соединениям,
-        // пока прежний адрес соответствующего семейства всё ещё доступен.
-        return previous.addresses.any { old ->
-            addresses.none { it.javaClass == old.javaClass && it in previous.addresses }
-        } && addresses.isNotEmpty()
+        if (addresses.isEmpty()) return false
+        // В dual-stack сети ротация или потеря IPv6 не должна сбрасывать активные
+        // соединения, пока прежний IPv4-адрес остаётся на месте.
+        val prevV4 = previous.addresses.filterIsInstance<Inet4Address>()
+        val currV4 = addresses.filterIsInstance<Inet4Address>()
+        return if (prevV4.isNotEmpty()) {
+            currV4.isEmpty() || currV4.none { it in prevV4 }
+        } else {
+            previous.addresses.isNotEmpty() && addresses.none { it in previous.addresses }
+        }
     }
 }
 
@@ -399,6 +404,7 @@ class AndroidPlatformInterface(
         private var selected: Network? = null
         private var initialized = false
         private var lastPath: PhysicalPath? = null
+        private var lastReported: Triple<String, Int, Boolean>? = null
         private val refresh = Runnable {
             if (defaultNetworkCallback === this) publish()
         }
@@ -469,6 +475,7 @@ class AndroidPlatformInterface(
                 if (initialized && lastPath == null) return
                 defaultNetwork = null
                 lastPath = null
+                lastReported = null
                 initialized = true
                 applyUnderlyingNetwork(null)
                 listener.updateDefaultInterface("", -1, false, false)
@@ -495,13 +502,19 @@ class AndroidPlatformInterface(
             }
             initialized = true
             lastPath = path
-            listener.updateDefaultInterface(name, index, !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED), false)
+            val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            val current = Triple(name, index, metered)
+            if (current != lastReported) {
+                lastReported = current
+                listener.updateDefaultInterface(name, index, metered, false)
+            }
             if (changed && defaultNetworkCallback === this) {
                 onPhysicalNetworkChanged?.invoke(path.needsResetAfter(previous))
             }
         }
 
         fun close() {
+            lastReported = null
             runCatching { connectivityManager.unregisterNetworkCallback(this) }
             handler.removeCallbacksAndMessages(null)
             thread.quitSafely()
